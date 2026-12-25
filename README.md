@@ -20,6 +20,13 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
   An optional **hash cache** (`--cache`, automatic in the GUI) remembers hashes
   by path, size and modification time: searching the same place again only
   reads files that changed (a 461-group Steam library: 1.2 s → 0.1 s).
+- **Find by name** — `diskghost find iso D:\`: every file and folder whose name
+  holds a word, matches a glob or ends in something, over a whole drive in the
+  time of a scan — or, from a saved snapshot, in about a second without reading
+  the disk at all. Upper and lower case never count, in any alphabet.
+- **What `du` says** — `diskghost du <paths>`: the space set aside for folders and
+  files, the folders' own with it, a file with several names (hard links) counted
+  once — the figure of `du -s`, in milliseconds where `du` takes minutes.
 - **Reclaim duplicates** — delete, send to the **OS trash/recycle bin**, or
   replace a copy with a **hard link**. Dry-run by default.
 - **Delete a file or folder** — `diskghost rm <path>`, permanently or to the OS
@@ -91,6 +98,16 @@ diskghost scan . --exclude node_modules --exclude "*.tmp" --follow-symlinks
 # Read only 2 levels deep: faster, but folders below are not measured
 diskghost scan . --max-depth 2
 
+# Find by name: a part of it, a glob for the whole name, or an ending
+diskghost find setup D:\
+diskghost find "*.iso" D:\ --min-mb 100
+diskghost find .log D:\ --ending --files
+diskghost find "src/*.rs" .                  # with a separator: held against the path
+diskghost find node_modules --in last.dgs --dirs --at "D:\Projects"   # in a snapshot, no disk read
+
+# What `du -s` says of each path; --each: the folders right below too
+diskghost du D:\Projects D:\Media --each
+
 # Duplicates (ignore anything under 5 MB)
 diskghost dupes "D:\Media" --min-mb 5
 
@@ -120,6 +137,19 @@ was not read at all reads `?  … (not measured)`, one read only partly
 be saved or compared (`--save` / `--since`), since every folder it skipped
 would look emptied. For exact numbers, scan without it.
 
+`find` lists the largest hits first, 100 unless `--top` says otherwise, and
+counts the rest. It takes the scan's options (`--exclude`, `--threads`, `--mft`
+…); of a snapshot `--exclude` leaves out what the scan had not. A snapshot saved
+by 0.8 or earlier only knows folders, and says so. It looks at names, never into
+files.
+
+`du` counts every path in one go: `allocated` is `du -s`, `apparent` is
+`du -s --apparent-size`, `length` the sum of a listing's lengths, where each
+name of a file counts. Links are counted (`links`), never followed, only a path
+given is. `shared` says that a file has names in two of the parts told apart, so
+it counts in one of them; `skipped` and `odd` say what could not be read or is
+no file, folder or link.
+
 A scheduled task (cron, Task Scheduler) that runs
 `diskghost scan <dir> --since last.dgs --save last.dgs --json` gives you a
 daily "what grew" report with nothing else to set up. Snapshots saved by
@@ -133,6 +163,8 @@ Add `--json` to any command for machine-readable output:
 ```bash
 diskghost scan . --json          # total_size, children, top_files, root_files, skipped, cancelled …
 diskghost scan . --save last.dgs --json    # ...plus "snapshot_saved": the file written
+diskghost find iso . --json      # files, dirs, file_bytes, hits [{path, kind, size}], not_listed, links; taken_at with --in
+diskghost du . --json        # paths [{allocated, apparent, length, files, dirs, links, odd, skipped, children}], shared
 diskghost dupes . --min-mb 10 --json   # {"groups": [...]}: duplicate groups with reclaimable bytes
 diskghost dupes . --reclaim trash --json   # ...plus "reclaim": removed, reclaimed, errors, dry_run
 diskghost scan . --since old.json --json   # the report plus a "diff" object (grown/shrunk/added/removed)

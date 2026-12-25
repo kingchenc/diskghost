@@ -39,6 +39,26 @@ fn scan_json_is_valid() {
 }
 
 #[test]
+fn du_says_the_space_of_each_path() {
+    let dir = std::env::temp_dir().join(format!("diskghost-cli-du-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/a.bin"), vec![1u8; 100_000]).unwrap();
+    let run = |args: &[&str]| Command::new(bin()).arg("du").args(args).output().unwrap();
+    let (whole, sub) = (dir.to_str().unwrap(), dir.join("sub"));
+    let out = run(&[whole, sub.to_str().unwrap(), "--each", "--json"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(v["paths"][0]["length"], 100_000);
+    assert_eq!(v["paths"][0]["children"].as_array().unwrap().len(), 1);
+    assert_eq!(v["paths"][1]["files"], 1);
+    let text = run(&[whole, "--each"]);
+    assert_eq!(String::from_utf8_lossy(&text.stdout).lines().count(), 2);
+    let gone = run(&[whole, "nowhere-at-all", "--json"]);
+    assert!(!gone.status.success() && gone.stdout.is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn dupes_json_has_groups() {
     let out = Command::new(bin())
         .args(["dupes", sample_dir(), "--min-mb", "999999", "--json"])
@@ -578,4 +598,136 @@ fn max_depth_is_refused_where_it_would_mislead() {
     }
     assert!(!snap.exists(), "no snapshot of a partial scan");
     std::fs::remove_dir_all(&d).ok();
+}
+
+/// Runs `diskghost <args> --json`; its answer and what it said on stderr.
+fn json(args: &[&str]) -> (serde_json::Value, String) {
+    let out = Command::new(bin())
+        .args(args)
+        .arg("--json")
+        .output()
+        .expect("run diskghost");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{args:?}: {err}");
+    (
+        serde_json::from_slice(&out.stdout).expect("valid JSON"),
+        err,
+    )
+}
+
+#[test]
+fn find_on_the_disk_and_in_a_snapshot() {
+    let d = std::env::temp_dir().join(format!("diskghost-cli-find-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for (name, size) in [
+        ("a/Setup.exe", 3_000_000),
+        ("b/setup-old/readme.txt", 10),
+        ("b/x.setup", 2_000_000),
+    ] {
+        let f = d.join(name);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, vec![7u8; size]).unwrap();
+    }
+    let dir = d.to_str().unwrap();
+    let (live, err) = json(&["find", "setup", dir]);
+    assert_eq!(err, "");
+    assert_eq!((&live["files"], &live["dirs"]), (&2.into(), &1.into()));
+    assert_eq!(
+        live["hits"][0]["path"],
+        *d.join("a").join("Setup.exe").to_str().unwrap()
+    );
+    assert_eq!(live["hits"][0]["kind"], "file");
+    assert!(live["hits"][0].get("file_count").is_none());
+    assert_eq!(live["hits"][2]["kind"], "dir");
+    assert_eq!(live["hits"][2]["file_count"], 1);
+    assert_eq!(live["engine"], "walk");
+    assert!(live.get("taken_at").is_none() && live.get("complete").is_none());
+
+    // The same from a snapshot, after the folder itself is gone.
+    let snap = std::env::temp_dir().join(format!("diskghost-cli-find-{}.dgs", std::process::id()));
+    let file = snap.to_str().unwrap();
+    json(&["scan", dir, "--save", file]);
+    std::fs::remove_dir_all(&d).unwrap();
+    let (kept, _) = json(&["find", "setup", "--in", file]);
+    assert_eq!(kept["hits"], live["hits"]);
+    assert!(kept["taken_at"].as_u64().unwrap() > 1_600_000_000);
+    assert!(kept.get("engine").is_none() && kept.get("skipped").is_none());
+    let b = d.join("b");
+    let (below, _) = json(&["find", "setup", "--in", file, "--at", b.to_str().unwrap()]);
+    assert_eq!(below["hits"].as_array().unwrap().len(), 2);
+    let (some, _) = json(&[
+        "find", ".SETUP", "--in", file, "--ending", "--files", "--min-mb", "1",
+    ]);
+    assert_eq!(
+        (&some["files"], &some["not_listed"]),
+        (&1.into(), &0.into())
+    );
+    let (top, _) = json(&[
+        "find",
+        "setup",
+        "--in",
+        file,
+        "--top",
+        "1",
+        "--exclude",
+        "a",
+    ]);
+    assert_eq!((&top["files"], &top["not_listed"]), (&1.into(), &1.into()));
+
+    let out = Command::new(bin())
+        .args(["find", "setup", "--in", file])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("found: 2 file(s)") && text.contains("snapshot of "),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("setup-old{}", std::path::MAIN_SEPARATOR)),
+        "{text}"
+    );
+    std::fs::remove_file(&snap).ok();
+}
+
+#[test]
+fn find_refuses_what_it_cannot_search() {
+    for (args, why) in [
+        (vec!["find", "", sample_dir()], "is empty"),
+        (vec!["find", "[a", sample_dir()], "invalid glob"),
+        (
+            vec!["find", "a", "definitely-not-a-real-path-xyz-123"],
+            "not a directory",
+        ),
+        (
+            vec!["find", "a", sample_dir(), "--exclude", "[bad"],
+            "exclude glob",
+        ),
+        (
+            vec!["find", "a", "--in", "no-such-file.dgs"],
+            "cannot read snapshot",
+        ),
+        (
+            vec!["find", "a", sample_dir(), "--in", "x.dgs"],
+            "cannot be used with",
+        ),
+        (
+            vec!["find", "a", "--in", "x.dgs", "--threads", "2"],
+            "cannot be used with",
+        ),
+        (
+            vec!["find", "a", "--files", "--dirs"],
+            "cannot be used with",
+        ),
+        (vec!["find", "a", "--at", "x"], "--in"),
+    ] {
+        let out = Command::new(bin())
+            .args(&args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
+        assert!(err.contains(why), "{args:?}: {err}");
+    }
 }

@@ -164,7 +164,7 @@ fn cmp_key(a: &[u8], b: &[u8]) -> Ordering {
 
 /// The key of `path` relative to `root` (components joined by `/`), or
 /// `None` if `path` is not `root` or below it.
-fn key_of(root: &Path, path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn key_of(root: &Path, path: &Path) -> Option<Vec<u8>> {
     let rel = path.strip_prefix(root).ok()?;
     let mut key = Vec::new();
     for c in rel.components() {
@@ -179,7 +179,7 @@ fn key_of(root: &Path, path: &Path) -> Option<Vec<u8>> {
     Some(key)
 }
 
-fn path_of_key(root: &Path, key: &[u8]) -> PathBuf {
+pub(crate) fn path_of_key(root: &Path, key: &[u8]) -> PathBuf {
     let mut p = root.to_path_buf();
     if !key.is_empty() {
         for part in key.split(|&b| b == b'/') {
@@ -279,19 +279,19 @@ impl Encoder {
 }
 
 /// One decoded entry; `key` is reused between entries.
-struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     r: BufReader<zstd::stream::read::Decoder<'a, &'a [u8]>>,
     left: u64,
-    key: Vec<u8>,
+    pub(crate) key: Vec<u8>,
     kind: u8,
-    dir: bool,
-    size: u64,
-    files: u64,
-    done: bool,
+    pub(crate) dir: bool,
+    pub(crate) size: u64,
+    pub(crate) files: u64,
+    pub(crate) done: bool,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(s: &'a Snapshot) -> Result<Cursor<'a>, SnapshotError> {
+    pub(crate) fn new(s: &'a Snapshot) -> Result<Cursor<'a>, SnapshotError> {
         Ok(Cursor {
             r: BufReader::with_capacity(
                 1 << 16,
@@ -308,7 +308,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Move to the next entry; `done` is set after the last one.
-    fn advance(&mut self) -> Result<(), SnapshotError> {
+    pub(crate) fn advance(&mut self) -> Result<(), SnapshotError> {
         if self.left == 0 {
             self.done = true;
             return Ok(());
