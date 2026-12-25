@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use diskghost_core::{
-    diff, find_duplicates_cached, format_timestamp, human_delta, human_size, phase, reclaim,
-    remove_path, validate_globs, DiffReport, DupGroup, HashCache, Options, Progress, ReclaimAction,
-    ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot,
+    diff, du, find_duplicates_cached, format_timestamp, human_delta, human_size, phase, reclaim,
+    remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport, HashCache, Kind,
+    Options, Progress, Query, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport,
+    ScanTree, Snapshot,
 };
 use serde::Serialize;
 
@@ -117,6 +118,57 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
+    /// Find files and folders by name, on the disk or in a saved snapshot.
+    Find {
+        /// A part of the name, or a glob the whole name has to match
+        /// (`*.iso`, `setup-?.exe`). With a separator in it (`src/*.rs`) it is
+        /// held against the path. Upper and lower case never count.
+        pattern: String,
+        /// Directory to search.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Search a snapshot saved with `scan --save` instead of the disk.
+        #[arg(
+            long = "in",
+            value_name = "FILE",
+            conflicts_with_all = ["path", "max_depth", "follow_symlinks", "threads", "mft"]
+        )]
+        snapshot: Option<PathBuf>,
+        /// With --in: only below this folder of the snapshot.
+        #[arg(long, value_name = "DIR", requires = "snapshot")]
+        at: Option<PathBuf>,
+        /// The name has to end in the pattern, taken as it is written.
+        #[arg(long)]
+        ending: bool,
+        /// Only files.
+        #[arg(long, conflicts_with = "dirs")]
+        files: bool,
+        /// Only folders.
+        #[arg(long)]
+        dirs: bool,
+        /// Leave out what is smaller than this many megabytes (a folder counts
+        /// with everything below it).
+        #[arg(long, default_value_t = 0)]
+        min_mb: u64,
+        /// How many hits to list, the largest first; the rest is counted.
+        #[arg(long, default_value_t = 100)]
+        top: usize,
+        #[command(flatten)]
+        walk: WalkArgs,
+    },
+    /// What `du` says of folders and files: the space set aside for them, a file
+    /// with several names counted once, links never followed.
+    Du {
+        /// The folders and files, all of them in one count.
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// The folders right below each path too.
+        #[arg(long)]
+        each: bool,
+        /// Threads listing directories (default: twice the CPU cores).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     /// Find duplicate (byte-identical) files; optionally reclaim their space.
     Dupes {
         /// Directory to scan.
@@ -151,7 +203,7 @@ enum Command {
     },
 }
 
-/// Flags shared by scan + dupes that control how the tree is walked.
+/// Flags shared by scan, find + dupes that control how the tree is walked.
 #[derive(Args)]
 struct WalkArgs {
     /// Glob(s) to exclude (repeatable), matched on path/component/name.
@@ -318,6 +370,84 @@ fn main() -> ExitCode {
                 print_diff(&report);
             }
         }
+        Command::Find {
+            pattern,
+            path,
+            snapshot,
+            at,
+            ending,
+            files,
+            dirs,
+            min_mb,
+            top,
+            walk,
+        } => {
+            if !check_globs(&walk.exclude) {
+                return ExitCode::FAILURE;
+            }
+            let query = Query {
+                pattern,
+                ending,
+                only: match (files, dirs) {
+                    (true, _) => Some(Kind::File),
+                    (_, true) => Some(Kind::Dir),
+                    _ => None,
+                },
+                min_size: min_mb * 1024 * 1024,
+                exclude: walk.exclude.clone(),
+                top,
+            };
+            let started = std::time::Instant::now();
+            let mut tree = None;
+            let found = if let Some(file) = &snapshot {
+                match Snapshot::load(file) {
+                    Ok(snap) => snap.find_names(at.as_deref().unwrap_or(&snap.root), &query),
+                    Err(e) => {
+                        eprintln!("error: cannot read snapshot: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                if !path.is_dir() {
+                    eprintln!("error: not a directory: {}", path.display());
+                    return ExitCode::FAILURE;
+                }
+                // A bad pattern is said before the whole drive is read for it.
+                if let Err(e) = query.check() {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let opts = walk.to_options();
+                let built = with_progress(|p| ScanTree::build(&path, &opts, p));
+                let found = built.find_names(&query);
+                tree = Some(built);
+                found
+            };
+            let found = match found {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let skipped = tree.as_ref().map(|t| t.root_report(0).skipped);
+            let mft_fallback = tree.as_ref().and_then(|t| t.mft_fallback());
+            if cli.json {
+                let out = FindOutput {
+                    report: &found,
+                    skipped,
+                    engine: tree.as_ref().map(|t| t.engine()),
+                    mft_fallback,
+                };
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                print_find(&found, skipped.unwrap_or(0));
+                println!("\nSearched in {}", fmt_duration(started.elapsed()));
+                if let Some(why) = mft_fallback {
+                    eprintln!("note: --mft not used: {why}");
+                }
+            }
+        }
         Command::Dupes {
             path,
             min_mb,
@@ -366,6 +496,28 @@ fn main() -> ExitCode {
             }
             if reclaimed.is_some_and(|r| !r.errors.is_empty()) {
                 return ExitCode::FAILURE;
+            }
+        }
+        Command::Du {
+            paths,
+            each,
+            threads,
+        } => {
+            if let Some(gone) = paths.iter().find(|p| !p.exists()) {
+                eprintln!("error: no such path: {}", gone.display());
+                return ExitCode::FAILURE;
+            }
+            let report = match du(&paths, each, threads) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_du(&report);
             }
         }
         Command::Rm { path, trash, apply } => {
@@ -423,6 +575,23 @@ struct ScanOutput<'a> {
     /// Where `--save` wrote the snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_saved: Option<&'a Path>,
+}
+
+/// `find --json` output: the report's fields at the top level, plus how the disk
+/// was read where it was.
+#[derive(Serialize)]
+struct FindOutput<'a> {
+    #[serde(flatten)]
+    report: &'a FindReport,
+    /// Unreadable entries: what is in them was not searched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<u64>,
+    /// "walk" or "mft".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<&'a str>,
+    /// Why --mft was asked for but not used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mft_fallback: Option<&'a str>,
 }
 
 /// `dupes --json` output: the groups, plus `reclaim` when `--reclaim` was
@@ -595,6 +764,61 @@ fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
     println!("\nBiggest files:");
     for f in &r.top_files {
         println!("  {:>10}  {}", human_size(f.size), f.path.display());
+    }
+}
+
+fn print_find(r: &FindReport, skipped: u64) {
+    let when = r.taken_at.map_or(String::new(), |t| {
+        format!(" (snapshot of {})", format_timestamp(t))
+    });
+    println!("In {}{when}", r.root.display());
+    println!(
+        "  found: {} file(s), {}, and {} folder(s)",
+        r.files,
+        human_size(r.file_bytes),
+        r.dirs
+    );
+    if !r.files_searched {
+        println!("  this snapshot only knows folders: files were not searched");
+    }
+    if !r.complete {
+        println!("  not every folder was read: more may match");
+    }
+    if skipped > 0 {
+        println!("  skipped: {skipped} unreadable entries (permissions?)");
+    }
+    if !r.hits.is_empty() || !r.links.is_empty() {
+        println!();
+    }
+    for h in &r.hits {
+        // A folder is told from a file by the separator after its name.
+        let end = if h.kind == Kind::Dir {
+            std::path::MAIN_SEPARATOR_STR
+        } else {
+            ""
+        };
+        println!("  {:>10}  {}{end}", human_size(h.size), h.path.display());
+    }
+    if r.not_listed > 0 {
+        println!("  … and {} more (--top lists more)", r.not_listed);
+    }
+    for l in &r.links {
+        println!("  {:>10}  {}", "link", l.display());
+    }
+}
+
+fn print_du(r: &DuReport) {
+    for p in &r.paths {
+        for c in p.children.iter().flatten() {
+            println!("{:>10}  {}", human_size(c.allocated), c.path.display());
+        }
+        println!("{:>10}  {}", human_size(p.allocated), p.path.display());
+        if p.skipped > 0 {
+            println!("            ({} folders could not be read)", p.skipped);
+        }
+    }
+    if r.shared {
+        println!("  (some files have names in several of these, and count in one)");
     }
 }
 

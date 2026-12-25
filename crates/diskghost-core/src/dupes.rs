@@ -209,7 +209,7 @@ struct Cand {
 
 /// Identity of an open file: (volume, file index) / (device, inode).
 #[cfg(windows)]
-fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+pub(crate) fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     #[derive(Default)]

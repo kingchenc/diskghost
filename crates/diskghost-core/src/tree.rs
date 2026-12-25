@@ -68,6 +68,9 @@ pub struct ScanTree {
     /// Lower-cased file extensions, indexed by [`FileRec::ext`].
     exts: Vec<Box<str>>,
     skipped: u64,
+    /// Links, sockets, devices: seen by the directory walk, neither counted nor
+    /// followed. The MFT and a snapshot do not say them.
+    pub(crate) others: Vec<PathBuf>,
     cancelled: bool,
     engine: Engine,
     /// Why the MFT was asked for but the directory walk ran.
@@ -136,6 +139,7 @@ impl Builder {
         let id = self.dir_id(&batch.dir);
         self.pending.remove(&batch.dir);
         self.tree.skipped += batch.skipped;
+        self.tree.others.extend(batch.others);
 
         // Children already here were created early, by a batch from deeper
         // down that arrived first; don't create them twice.
@@ -373,6 +377,7 @@ impl ScanTree {
                 nodes: vec![Node::new(OsStr::new(""), None)],
                 exts: Vec::new(),
                 skipped: 0,
+                others: Vec::new(),
                 cancelled: false,
                 engine: Engine::Walk,
                 mft_fallback: None,
@@ -407,6 +412,7 @@ impl ScanTree {
                 nodes: vec![Node::new(OsStr::new(""), None)],
                 exts: Vec::new(),
                 skipped: 0,
+                others: Vec::new(),
                 cancelled: false,
                 engine: Engine::Walk,
                 mft_fallback: None,
@@ -1102,6 +1108,7 @@ mod tests {
                 nodes: vec![Node::new(OsStr::new(""), None)],
                 exts: Vec::new(),
                 skipped: 0,
+                others: Vec::new(),
                 cancelled: false,
                 engine: Engine::Walk,
                 mft_fallback: None,

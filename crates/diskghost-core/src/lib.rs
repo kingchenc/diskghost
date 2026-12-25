@@ -13,17 +13,27 @@
 //!   * [`Snapshot`] / [`diff`] — persist a scan and compare a later one against
 //!     it: what grew, what shrank, what is new, what is gone.
 //!
+//!   - [`ScanTree::find_names`] and [`Snapshot::find_names`] — files and folders
+//!     by a part of their name, a glob or an ending.
+//!
+//!   - [`du`] — the figures `du` itself would say: allocated space, each file once
+//!     however many names it has.
+//!
 //! [`Options`] controls the walk: exclude globs, max depth, follow-symlinks.
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
+mod du;
 mod dupes;
+mod find;
 #[cfg(windows)]
 mod mft;
 mod snapshot;
 mod tree;
 mod walk;
 
+pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, TRASH_DIRS};
+pub use find::{FindError, FindReport, Hit, Kind, Query};
 
 pub use snapshot::{
     diff, format_timestamp, DiffReport, DirDelta, FileDelta, Snapshot, SnapshotError,
