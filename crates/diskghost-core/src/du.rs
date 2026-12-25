@@ -299,7 +299,7 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
 use windows::{list, look};
 #[cfg(windows)]
 mod windows {
-    use super::{Item, ItemKind, Listing};
+    use super::{Id, Item, ItemKind, Listing};
     use std::ffi::{c_void, OsString};
     use std::fs::{File, OpenOptions};
     use std::io::{Error, ErrorKind, Read, Result};
@@ -350,6 +350,12 @@ mod windows {
         u64::try_from(bytes).unwrap_or(0).div_ceil(BLOCK) * BLOCK
     }
 
+    /// Volumes and shares that number no files say 0, or all ones: that names no
+    /// file, and taken for one all of them would count as a single file.
+    pub(super) fn numbered(volume: u64, number: u64) -> Option<Id> {
+        (number != 0 && number != u64::MAX).then_some((volume, number))
+    }
+
     fn standard(file: &File) -> Result<Standard> {
         let mut info = Standard::default();
         // SAFETY: the handle is open, and `info` is a FILE_STANDARD_INFO of the
@@ -396,7 +402,7 @@ mod windows {
             length,
             apparent: length,
             allocated: blocks(info.allocation),
-            id: (info.links > 1).then_some(id),
+            id: numbered(id.0, id.1).filter(|_| info.links > 1),
         };
         Ok((Some(item), id.0))
     }
@@ -526,7 +532,7 @@ mod windows {
                         id: None,
                     };
                     if kind == ItemKind::File {
-                        item.id = Some((volume, int(ID) as u64));
+                        item.id = numbered(volume, int(ID) as u64);
                         let touched = int(CREATED).max(int(WRITTEN)).max(int(CHANGED));
                         if attributes & ASKED != 0
                             || int(END) == 0
@@ -557,8 +563,8 @@ use portable::{list, look};
 #[cfg(not(windows))]
 mod portable {
     use super::{Id, Item, ItemKind, Listing};
-    use std::fs::Metadata;
-    use std::io::Result;
+    use std::fs::{DirEntry, Metadata};
+    use std::io::{ErrorKind, Result};
     use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
@@ -598,12 +604,21 @@ mod portable {
         Ok(((!meta.is_dir()).then(|| item(path.to_path_buf(), &meta)), 0))
     }
 
+    /// An entry with its figures, or nothing where it is gone since the folder
+    /// was read: what was beside it still counts.
+    pub(super) fn entry(e: &DirEntry) -> Result<Option<Item>> {
+        match e.metadata() {
+            Ok(meta) => Ok(Some(item(e.path(), &meta))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn list(dir: &Path, _volume: u64) -> Result<Listing> {
         let own = std::fs::metadata(dir)?;
         let mut items = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            items.push(item(entry.path(), &entry.metadata()?));
+        for e in std::fs::read_dir(dir)? {
+            items.extend(entry(&e?)?);
         }
         Ok(Listing {
             items,
@@ -724,6 +739,26 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         let kb: u64 = said.split_whitespace().next().unwrap().parse().unwrap();
         assert_eq!(one(&d, false).allocated.div_ceil(1024), kb);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_volume_that_numbers_no_files_names_none() {
+        use super::windows::numbered;
+        assert_eq!(numbered(7, 42), Some((7, 42)));
+        assert_eq!((numbered(7, 0), numbered(7, u64::MAX)), (None, None));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_file_gone_since_the_folder_was_read_is_passed_over() {
+        let d = tmpdir("vanished");
+        write(&d.join("gone.tmp"), 10);
+        let read = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap();
+        assert!(super::portable::entry(&read).unwrap().is_some());
+        std::fs::remove_file(d.join("gone.tmp")).unwrap();
+        assert!(super::portable::entry(&read).unwrap().is_none());
         std::fs::remove_dir_all(&d).ok();
     }
 

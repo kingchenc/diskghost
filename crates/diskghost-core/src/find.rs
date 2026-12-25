@@ -310,6 +310,12 @@ impl Glob {
     }
 }
 
+/// In lower case, and Greek's two small sigmas as one: which of them a capital
+/// becomes hangs on the letters after it, so a name would not match itself.
+fn folded(text: &str) -> String {
+    text.to_lowercase().replace('ς', "σ")
+}
+
 struct Matcher {
     test: Test,
     /// Compare the path below the searched folder, not the name alone.
@@ -318,7 +324,7 @@ struct Matcher {
 
 impl Matcher {
     fn new(q: &Query) -> Result<Matcher, FindError> {
-        let pattern = q.pattern.replace('\\', "/").to_lowercase();
+        let pattern = folded(&q.pattern.replace('\\', "/"));
         let pattern = pattern.trim_start_matches('/');
         if pattern.trim().is_empty() {
             return Err(FindError::Pattern("the name to find is empty".into()));
@@ -359,7 +365,7 @@ impl Matcher {
             // Nearly every name: no decoding, no allocation.
             lower.extend(text.iter().map(|b| b.to_ascii_lowercase() as char));
         } else {
-            lower.push_str(&String::from_utf8_lossy(text).to_lowercase());
+            lower.push_str(&folded(&String::from_utf8_lossy(text)));
         }
         match &self.test {
             Test::Part(p) => lower.contains(p.as_str()),
@@ -728,6 +734,7 @@ mod tests {
         for f in [
             "Übung/ÄRGER.txt",
             "ΣΟΦΙΑ.doc",
+            "ΟΔΟΣ.txt",
             "Отчёт.docx",
             "写真/猫.jpg",
             "🦊.png",
@@ -742,6 +749,10 @@ mod tests {
         assert_eq!(found("猫"), ["写真/猫.jpg"]);
         assert_eq!(found("?.png"), ["🦊.png"]);
         assert_eq!(found("φια").len(), 1);
+        // A sigma at the end of a word is written another way.
+        for p in ["ΟΔΟΣ", "οδος", "οδοσ", "ΟΔΟΣ.*", "*Σ.txt"] {
+            assert_eq!(found(p), ["ΟΔΟΣ.txt"], "{p}");
+        }
 
         // Deeper than MAX_PATH: 12 folders of 40 letters.
         let mut deep = if cfg!(windows) {
