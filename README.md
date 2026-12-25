@@ -26,7 +26,8 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
   the disk at all. Upper and lower case never count, in any alphabet.
 - **What `du` says** — `diskghost du <paths>`: the space set aside for folders and
   files, the folders' own with it, a file with several names (hard links) counted
-  once — the figure of `du -s`, in milliseconds where `du` takes minutes.
+  once — the figure of `du -s`. On Windows a folder is read in one go instead of
+  file by file, so the first run takes a fraction of the time `du` needs there.
 - **Reclaim duplicates** — delete, send to the **OS trash/recycle bin**, or
   replace a copy with a **hard link**. Dry-run by default.
 - **Delete a file or folder** — `diskghost rm <path>`, permanently or to the OS
