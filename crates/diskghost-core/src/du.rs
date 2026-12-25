@@ -94,8 +94,10 @@ struct Item {
 enum ItemKind {
     File,
     Dir,
-    FileLink,
-    DirLink,
+    /// `file`: to a file, as far as the entry says - elsewhere than on Windows it does not.
+    Link {
+        file: bool,
+    },
     Odd,
 }
 
@@ -192,10 +194,9 @@ impl Walk<'_> {
                     length += item.length;
                     files += 1;
                 }
-                ItemKind::FileLink | ItemKind::DirLink => {
+                ItemKind::Link { file } => {
                     self.links.fetch_add(1, Relaxed);
-                    let file = u64::from(item.kind == ItemKind::FileLink);
-                    self.file_links.fetch_add(file, Relaxed);
+                    self.file_links.fetch_add(u64::from(file), Relaxed);
                 }
                 ItemKind::Odd => {
                     self.odd.fetch_add(1, Relaxed);
@@ -414,11 +415,7 @@ mod windows {
         const COMPRESSED: u32 = 0x8000_0017;
         const DEDUPLICATED: u32 = 0x8000_0013;
         const CLOUD: u32 = 0x9000_001A;
-        let link = if dir {
-            ItemKind::DirLink
-        } else {
-            ItemKind::FileLink
-        };
+        let link = ItemKind::Link { file: !dir };
         match tag {
             SYMLINK => link,
             // A junction names a folder; a mounted volume is no link.
@@ -582,7 +579,7 @@ mod portable {
         } else if meta.is_file() {
             ItemKind::File
         } else if meta.is_symlink() {
-            ItemKind::FileLink
+            ItemKind::Link { file: true }
         } else {
             ItemKind::Odd
         };
