@@ -383,6 +383,14 @@ class Attempt(unittest.TestCase):
         self.assertIn("(500 ms … 500 ms), the same |", lines[2])
         self.assertTrue(lines[3].endswith("| fclones | 700 ms (700 ms … 700 ms) | 9.0 MB (9.0 MB … 9.0 MB) |"), lines[3])
 
+    def test_its_own_folders_hold_what_they_say(self):
+        for make in (attempt.middle, attempt.huge):
+            with tempfile.TemporaryDirectory() as d:
+                known = make(Path(d), True)
+                files = [f.read_bytes() for f in Path(d).iterdir()]
+                self.assertEqual((known["files"], known["bytes"]), (len(files), sum(map(len, files))))
+                self.assertEqual(known["redundant"], len(files) - len(set(files)))
+
     def test_what_is_tried_gets_into_no_result(self):
         flow = (Path(__file__).parents[1] / ".github/workflows/try.yml").read_text(encoding="utf-8")
         self.assertNotIn("contents: write", flow)
