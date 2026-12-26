@@ -35,18 +35,24 @@ mod listing;
 mod mft;
 mod mounts;
 mod names;
+mod plan;
 mod programs;
 mod snapshot;
 mod tree;
+mod volume;
 mod walk;
 
 pub use bounds::{NotEntered, Reason};
 pub use careful::{Seen, Why};
 pub use disk::is_hard_disk;
 pub use du::{du, DuChild, DuPath, DuReport};
-pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
+pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
 pub use mounts::{mounts, Mount};
+pub use plan::{
+    write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
+    PlanSummary, Stays,
+};
 pub use programs::{is_program, PROGRAM_LISTS};
 
 pub use snapshot::{
@@ -54,6 +60,7 @@ pub use snapshot::{
     DIFF_FILE_LIMIT, SNAPSHOT_FORMAT,
 };
 pub use tree::ScanTree;
+pub use volume::Volume;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -123,6 +130,8 @@ pub mod phase {
     pub const SAMPLE: u64 = 1;
     /// Hashing whole files that still look alike.
     pub const HASH: u64 = 2;
+    /// Comparing files and writing down the groups of a clean-up plan.
+    pub const PLAN: u64 = 3;
 }
 
 impl Progress {

@@ -18,6 +18,8 @@ use diskghost_core::{
 };
 use serde::Serialize;
 
+mod cleanup;
+
 /// Run `job` with a `Progress`, printing a live line to stderr while it works
 /// (only when stderr is a terminal, so JSON/pipe output stays clean).
 fn with_progress<T>(job: impl FnOnce(&Progress) -> T) -> T {
@@ -37,6 +39,13 @@ fn with_progress<T>(job: impl FnOnce(&Progress) -> T) -> T {
                 ),
                 phase::HASH => eprint!(
                     "\r  hashing… {} / {} files, {} / {}   ",
+                    p.files(),
+                    p.total_files(),
+                    human_size(p.bytes()),
+                    human_size(p.total_bytes())
+                ),
+                phase::PLAN => eprint!(
+                    "\r  comparing… {} / {} files, {} / {}   ",
                     p.files(),
                     p.total_files(),
                     human_size(p.bytes()),
@@ -195,6 +204,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         cache: Option<PathBuf>,
     },
+    /// Write a clean-up plan: which copies of a file go, which one stays, and how
+    /// much that frees. Changes nothing.
+    Plan(cleanup::PlanArgs),
     /// Delete a file or folder — permanently, or to the OS trash. Dry-run by default.
     Rm {
         /// File or directory to remove.
@@ -546,6 +558,7 @@ fn main() -> ExitCode {
                 print_du(&report);
             }
         }
+        Command::Plan(args) => return cleanup::plan(args, cli.json),
         Command::Rm { path, trash, apply } => {
             if !path.exists() {
                 eprintln!("error: no such path: {}", path.display());

@@ -49,6 +49,32 @@ pub const TRASH_DIRS: [&str; 6] = [
     ".Trash-*",
 ];
 
+/// The folder a clean-up plan's copies wait in until it is emptied. No search
+/// for duplicates goes into one: they are in there on purpose.
+pub const HELD_DIR: &str = ".diskghost-held";
+
+/// Whether `path` is one of [`TRASH_DIRS`], or a holding folder, or below one.
+pub(crate) fn thrown_away(path: &Path) -> bool {
+    path.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        let is = |known: &str| match known.strip_suffix('*') {
+            Some(start) => name.starts_with(start),
+            None => name.eq_ignore_ascii_case(known),
+        };
+        TRASH_DIRS.iter().any(|d| is(d)) || is(HELD_DIR)
+    })
+}
+
+/// `opts` for a search that stays out of those.
+pub(crate) fn without_thrown_away(opts: &Options) -> Options {
+    let own = opts.exclude.iter().cloned();
+    let dirs = TRASH_DIRS.iter().chain([&HELD_DIR]);
+    Options {
+        exclude: own.chain(dirs.map(|d| d.to_string())).collect(),
+        ..opts.clone()
+    }
+}
+
 /// Bytes read from each end of a candidate for the quick comparison.
 const SAMPLE: u64 = 16 * 1024;
 
@@ -330,9 +356,9 @@ fn sweep(dir: &Path, name: &OsStr) {
 }
 
 /// One same-size candidate.
-struct Cand {
-    path: PathBuf,
-    size: u64,
+pub(crate) struct Cand {
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
     modified: u64,
     /// A followed link leads to it; removing that would free nothing.
     by_link: bool,
@@ -342,6 +368,26 @@ struct Cand {
     /// The time it had when its content was looked at. A listing can say an older
     /// one of a file that is open, or has several names.
     seen: u64,
+}
+
+impl Cand {
+    pub(crate) fn new(
+        path: PathBuf,
+        size: u64,
+        modified: u64,
+        by_link: bool,
+        id: Option<Id>,
+    ) -> Cand {
+        Cand {
+            path,
+            size,
+            modified,
+            by_link,
+            id,
+            known: None,
+            seen: modified,
+        }
+    }
 }
 
 /// Identity of an open file: (volume, file index) / (device, inode).
@@ -534,30 +580,16 @@ fn find_watched(
 ) -> Vec<DupGroup> {
     // 1. Every file big enough; duplicates group by *logical* (content) size.
     // Trash folders hold what was just reclaimed: never duplicates to act on.
-    let opts = &Options {
-        exclude: opts
-            .exclude
-            .iter()
-            .cloned()
-            .chain(TRASH_DIRS.iter().map(|d| d.to_string()))
-            .collect(),
-        ..opts.clone()
-    };
+    let opts = &without_thrown_away(opts);
     let mut cands: Vec<Cand> = Vec::new();
     let mut left_out = Vec::new();
     let _ = walk(root, opts, progress, |b| {
         left_out.extend(b.not_entered);
         for ((f, modified), known) in b.files.into_iter().zip(b.modified).zip(b.known) {
             if f.logical_size >= min_size && f.logical_size > 0 {
-                cands.push(Cand {
-                    path: f.path,
-                    size: f.logical_size,
-                    modified,
-                    by_link: known.is_some_and(|k| k.by_link),
-                    id: known.map(|k| k.id),
-                    known: None,
-                    seen: modified,
-                });
+                let by_link = known.is_some_and(|k| k.by_link);
+                let id = known.map(|k| k.id);
+                cands.push(Cand::new(f.path, f.logical_size, modified, by_link, id));
             }
         }
     });
@@ -578,19 +610,96 @@ fn find_watched(
     // what is close by path is mostly close on the disk. A file's own names come
     // before links to it: the first stands for all of them.
     cands.sort_unstable_by(|a, b| (a.by_link, &a.path).cmp(&(b.by_link, &b.path)));
-    let threads = crate::disk::readers(opts.threads, root);
+    let how = Comparing {
+        threads: crate::disk::readers(opts.threads, root),
+        cache: Some(cache),
+        progress,
+        phases: true,
+        read,
+    };
+    let Some(alike) = compare(&mut cands, &how) else {
+        return Vec::new();
+    };
+    let there = cands
+        .iter()
+        .filter(|c| c.known.is_some())
+        .map(|c| c.path.as_path())
+        .collect();
+    cache.keep_only(root, &there, &left_out);
+
+    let mut groups: Vec<DupGroup> = alike
+        .into_iter()
+        .map(|same| {
+            let (files, modified): (Vec<_>, Vec<_>) = same
+                .files
+                .into_iter()
+                .map(|(i, time)| (cands[i].path.clone(), time))
+                .unzip();
+            DupGroup {
+                hash: blake3::Hash::from(same.hash).to_hex().to_string(),
+                size: same.size,
+                wasted: same.size.saturating_mul(files.len() as u64 - 1),
+                files,
+                modified,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| b.wasted.cmp(&a.wasted).then_with(|| a.files.cmp(&b.files)));
+    groups
+}
+
+/// How candidates are compared.
+pub(crate) struct Comparing<'a> {
+    /// So many files at once, on a hard disk.
+    pub(crate) threads: Option<usize>,
+    pub(crate) cache: Option<&'a HashCache>,
+    pub(crate) progress: &'a Progress,
+    /// Each of the two steps is one of the search's phases. Otherwise what is read
+    /// is only added to the bytes.
+    pub(crate) phases: bool,
+    /// Told of every file that was read from the disk.
+    pub(crate) read: &'a (dyn Fn(&Path) + Sync),
+}
+
+/// Files with one content: which of the candidates, each with its time when that
+/// was found, in the order of their paths.
+pub(crate) struct Same {
+    pub(crate) size: u64,
+    pub(crate) hash: [u8; 32],
+    pub(crate) files: Vec<(usize, u64)>,
+}
+
+/// Which of `cands` have the same content; nothing where that was cancelled.
+pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Same>> {
+    let (threads, progress, read) = (how.threads, how.progress, how.read);
+    let enter = |phase, files, bytes| {
+        if how.phases {
+            progress.enter(phase, files, bytes);
+        }
+    };
+    let count = |bytes| {
+        let file = u64::from(how.phases);
+        progress.files.fetch_add(file, Ordering::Relaxed);
+        progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+    };
+    let learn = |path: &Path, known| {
+        if let Some(cache) = how.cache {
+            cache.learn(path, known);
+        }
+    };
 
     // 2. Identity and both ends, file by file in parallel (cache first).
     let sample_bytes = cands.iter().map(|c| c.size.min(2 * SAMPLE)).sum();
-    progress.enter(phase::SAMPLE, cands.len() as u64, sample_bytes);
+    enter(phase::SAMPLE, cands.len() as u64, sample_bytes);
     let look = |c: &mut Cand| {
         if progress.cancelled() {
             return;
         }
-        c.known = cache.get(&c.path, c.size, c.modified);
+        let known = how.cache;
+        c.known = known.and_then(|k| k.get(&c.path, c.size, c.modified));
         if c.known.is_none() {
             if let Some((known, seen)) = sample(c) {
-                cache.learn(&c.path, known);
+                learn(&c.path, known);
                 read(&c.path);
                 (c.known, c.seen) = (Some(known), seen);
                 // The walk's word goes first: the file table counts files in its
@@ -600,14 +709,11 @@ fn find_watched(
         } else if c.id.is_none() {
             c.id = id_now(&c.path);
         }
-        progress.files.fetch_add(1, Ordering::Relaxed);
-        progress
-            .bytes
-            .fetch_add(c.size.min(2 * SAMPLE), Ordering::Relaxed);
+        count(c.size.min(2 * SAMPLE));
     };
     with_threads(threads, || cands.par_iter_mut().for_each(look));
     if progress.cancelled() {
-        return Vec::new();
+        return None;
     }
 
     // Collapse hard links (one physical file reached by several paths), then
@@ -635,7 +741,7 @@ fn find_watched(
         .filter(|&i| cands[i].known.is_some_and(|k| k.full.is_none()))
         .collect();
     let need_bytes = need.iter().map(|&i| cands[i].size).sum();
-    progress.enter(phase::HASH, need.len() as u64, need_bytes);
+    enter(phase::HASH, need.len() as u64, need_bytes);
     let hash = need.par_iter().map(|&i| {
         if progress.cancelled() {
             return (i, None);
@@ -643,11 +749,10 @@ fn find_watched(
         let c = &cands[i];
         let h = full_hash(&c.path, c.size, threads.is_some(), progress);
         if let (Some(k), Some(_)) = (c.known, h) {
-            cache.learn(&c.path, Known { full: h, ..k });
+            learn(&c.path, Known { full: h, ..k });
             read(&c.path);
         }
-        progress.files.fetch_add(1, Ordering::Relaxed);
-        progress.bytes.fetch_add(c.size, Ordering::Relaxed);
+        count(c.size);
         (i, h)
     });
     let fulls: Vec<(usize, Option<[u8; 32]>)> = with_threads(threads, || hash.collect());
@@ -658,14 +763,8 @@ fn find_watched(
     }
 
     if progress.cancelled() {
-        return Vec::new();
+        return None;
     }
-    let there = cands
-        .iter()
-        .filter(|c| c.known.is_some())
-        .map(|c| c.path.as_path())
-        .collect();
-    cache.keep_only(root, &there, &left_out);
 
     // Group by size and full hash.
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
@@ -676,31 +775,18 @@ fn find_watched(
         }
     }
     by_full.retain(|_, files| files.len() > 1);
-    let time = |i: &usize| {
-        let time = time_now(&cands[*i], threads.is_some(), progress)?;
-        Some((cands[*i].path.clone(), time))
-    };
-    let mut groups: Vec<DupGroup> = by_full
+    let cands = &*cands;
+    let time = |i: &usize| Some((*i, time_now(&cands[*i], threads.is_some(), progress)?));
+    let same = by_full
         .into_par_iter()
-        .map(|(key, files)| {
+        .map(|((size, hash), files)| {
             let mut files: Vec<_> = files.par_iter().filter_map(time).collect();
-            files.sort(); // stable order so "keep the first" is deterministic
-            (key, files)
+            // A stable order, so that "keep the first" is always the same one.
+            files.sort_by(|a, b| cands[a.0].path.cmp(&cands[b.0].path));
+            Same { size, hash, files }
         })
-        .filter(|(_, files)| files.len() > 1)
-        .map(|((size, full), files)| {
-            let (files, modified): (Vec<_>, Vec<_>) = files.into_iter().unzip();
-            DupGroup {
-                hash: blake3::Hash::from(full).to_hex().to_string(),
-                size,
-                wasted: size.saturating_mul(files.len() as u64 - 1),
-                files,
-                modified,
-            }
-        })
-        .collect();
-    groups.sort_by(|a, b| b.wasted.cmp(&a.wasted).then_with(|| a.files.cmp(&b.files)));
-    groups
+        .filter(|same| same.files.len() > 1);
+    Some(same.collect())
 }
 
 #[cfg(test)]
@@ -773,6 +859,8 @@ mod tests {
             &[3u8; 50_000],
         );
         write(&d.join(".Trash-1000/files/a.bin"), &[3u8; 50_000]);
+        // Nor is what a clean-up plan put aside.
+        write(&d.join(".diskghost-held/1/files/a.bin"), &[3u8; 50_000]);
         let g = find(
             &d,
             1,

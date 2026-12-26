@@ -54,6 +54,12 @@ pub enum Why {
     InUse,
     /// It is part of a program or a game.
     Protected,
+    /// It, or the kept file, is in a trash or a holding folder.
+    ThrownAway,
+    /// Its drive is not there.
+    NoSuchVolume,
+    /// Two drives have the number its drive is known by.
+    TwoVolumes,
     /// What the system says.
     System(String),
     /// The program was stopped here: only a test does that.
@@ -79,6 +85,9 @@ impl std::fmt::Display for Why {
             Why::OtherDrive => "is on another drive than the file to keep",
             Why::InUse => "is open in another program",
             Why::Protected => "belongs to a program or a game",
+            Why::ThrownAway => "is in a trash or a holding folder, or the file to keep is",
+            Why::NoSuchVolume => "its drive is not there",
+            Why::TwoVolumes => "two drives have its number: take one of them off",
             Why::System(e) => return f.write_str(e),
             Why::Stopped => "stopped",
         })
@@ -806,10 +815,14 @@ pub(crate) mod tests {
     }
 
     /// Where the tests with files work: a folder of another file system can be
-    /// named, to run them there.
+    /// named, to run them there. Not the system's own folder for such things: on
+    /// Windows and on a Mac that is among those of the programs.
     pub(crate) fn tmpdir(label: &str) -> PathBuf {
         let base = std::env::var_os("DISKGHOST_TEST_DIR").map(PathBuf::from);
-        let base = base.unwrap_or_else(std::env::temp_dir);
+        let base = base.unwrap_or_else(|| {
+            let built = std::env::current_exe().unwrap();
+            built.with_file_name("tests with files")
+        });
         let d = base.join(format!("diskghost-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

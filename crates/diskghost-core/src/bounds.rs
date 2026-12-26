@@ -395,7 +395,7 @@ mod system {
 }
 
 #[cfg(windows)]
-pub(crate) use system::device_at;
+pub(crate) use system::{device_at, on_network};
 #[cfg(windows)]
 mod system {
     use super::{Reason, Target};
@@ -406,7 +406,7 @@ mod system {
 
     /// Whether `path` names another machine: `\\server\share`, or a letter that
     /// stands for one.
-    pub(super) fn on_network(path: &Path) -> bool {
+    pub(crate) fn on_network(path: &Path) -> bool {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetDriveTypeW(root: *const u16) -> u32;
