@@ -731,3 +731,66 @@ fn find_refuses_what_it_cannot_search() {
         assert!(err.contains(why), "{args:?}: {err}");
     }
 }
+
+/// A network drive below the folder: `/proc` has none, so this one only runs
+/// where the machine has a mount to look at (Linux: `/dev/shm` below `/dev`).
+#[cfg(target_os = "linux")]
+#[test]
+fn one_file_system_names_what_it_left_out() {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    if !table.contains(" /dev/shm ") {
+        return;
+    }
+    let (v, text) = json(&["scan", "/dev", "-x", "--top", "1000"]);
+    let left_out = v["not_entered"].as_array().unwrap();
+    let shm = serde_json::json!({"path": "/dev/shm", "reason": "other_file_system"});
+    assert!(left_out.contains(&shm), "{text}");
+    let children = v["children"].as_array().unwrap();
+    let shown = children.iter().find(|c| c["path"] == "/dev/shm").unwrap();
+    assert_eq!(shown["complete"], false);
+    assert_eq!(shown["not_measured"], "other_file_system");
+    assert!(
+        v.get("complete").is_none(),
+        "what was to be read was: {text}"
+    );
+    let (all, _) = json(&["scan", "/dev"]);
+    assert!(all.get("not_entered").is_none());
+    let (found, _) = json(&["find", "shm", "/dev", "-x"]);
+    assert!(found["not_entered"].as_array().unwrap().contains(&shm));
+    let both = Command::new(bin())
+        .args(["scan", "/dev", "-x", "--network"])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+}
+
+#[test]
+fn a_file_with_two_names_counts_once_and_both_are_listed() {
+    let d = scratch("names");
+    let data = d.join("data");
+    std::fs::create_dir_all(data.join("b")).unwrap();
+    std::fs::write(data.join("a.bin"), vec![1u8; 300_000]).unwrap();
+    std::fs::hard_link(data.join("a.bin"), data.join("b/again.bin")).unwrap();
+    let path = data.to_str().unwrap();
+    let (v, _) = json(&["scan", path]);
+    let size = v["top_files"][0]["size"].as_u64().unwrap();
+    assert_eq!(
+        (v["total_size"].as_u64(), &v["total_files"]),
+        (Some(size), &1.into())
+    );
+    assert_eq!(v["other_names"], 1);
+    assert!(v["top_files"][0].get("counted").is_none());
+    assert_eq!(v["top_files"][1]["counted"], false);
+    assert_eq!(v["children"][0]["size"], 0);
+    let out = Command::new(bin()).args(["scan", path]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("another name of a file counted already"),
+        "{text}"
+    );
+    // Without such files the fields are not there.
+    std::fs::remove_file(data.join("b/again.bin")).unwrap();
+    let (v, _) = json(&["scan", path]);
+    assert!(v.get("other_names").is_none());
+    std::fs::remove_dir_all(&d).ok();
+}

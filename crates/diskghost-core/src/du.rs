@@ -17,7 +17,8 @@
 //!
 //! Links are never followed (the path given is). What makes the figures no
 //! longer `du`'s is counted instead of hidden: `skipped`, `odd`, `links`,
-//! `shared`.
+//! `shared`. Of paths that lie in each other, what is in both is in the figure of
+//! the one given first.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -26,6 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
+
+use crate::names::Id;
 
 /// The figures of one path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -69,13 +72,11 @@ pub struct DuChild {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DuReport {
     pub paths: Vec<DuPath>,
-    /// One file has names in two of the parts told apart here (two paths, or
-    /// two children): it is counted in one of them, which one is by chance.
+    /// One file is in two of the parts told apart here, by two names or because
+    /// one path lies in the other: it is counted in one of them - of two paths the
+    /// one given first, of two children one by chance.
     pub shared: bool,
 }
-
-/// A file's identity: the volume and its number there.
-type Id = (u64, u64);
 
 /// One entry of a folder, as its listing has it.
 struct Item {
@@ -86,7 +87,7 @@ struct Item {
     /// The length and the allocation as they are now.
     apparent: u64,
     allocated: u64,
-    /// Set where the file may have another name.
+    /// Set where the file may be met again.
     id: Option<Id>,
 }
 
@@ -153,6 +154,8 @@ struct Walk<'a> {
     /// The number of this path's own part; its children's come after it.
     first_part: u32,
     volume: u64,
+    /// A file can be met again without having another name.
+    every: bool,
     own: Part,
     /// Set once, as the path's own listing is there, before any child is read.
     children: OnceLock<Vec<(PathBuf, Part)>>,
@@ -176,7 +179,7 @@ impl Walk<'_> {
     }
 
     fn visit<'s>(&'s self, s: &rayon::Scope<'s>, dir: &Path, part: usize, root: bool) {
-        let Ok(listing) = list(dir, self.volume) else {
+        let Ok(listing) = list(dir, self.volume, self.every) else {
             self.skipped.fetch_add(1, Relaxed);
             return;
         };
@@ -226,6 +229,18 @@ impl Walk<'_> {
     }
 }
 
+/// Whether one of the paths lies in another, or is the same.
+fn overlap(paths: &[PathBuf]) -> bool {
+    if paths.len() < 2 {
+        return false;
+    }
+    let own = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    let mut all: Vec<PathBuf> = paths.iter().map(own).collect();
+    // Sorted, what lies in a path comes right after it.
+    all.sort();
+    all.windows(2).any(|two| two[1].starts_with(&two[0]))
+}
+
 /// Measure each of `paths` - a folder or a file - as `du` does. With `each`, the
 /// folders right below are told apart. A file with several names counts once
 /// over all of `paths`. Fails where a path is not there.
@@ -236,15 +251,17 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
         .thread_name(|i| format!("diskghost-du-{i}"))
         .build()
         .map_err(std::io::Error::other)?;
+    let every = overlap(paths);
     let seen = Seen::new();
     let mut report = DuReport::default();
     let mut parts = 0u32;
     for path in paths {
-        let (root, volume) = look(path)?;
+        let (root, volume) = look(path, every)?;
         let walk = Walk {
             seen: &seen,
             first_part: parts,
             volume,
+            every,
             own: Part::default(),
             children: OnceLock::new(),
             each,
@@ -296,26 +313,25 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
 }
 
 #[cfg(windows)]
+pub(crate) use windows::names_of;
+#[cfg(windows)]
 use windows::{list, look};
 #[cfg(windows)]
 mod windows {
-    use super::{Id, Item, ItemKind, Listing};
-    use std::ffi::{c_void, OsString};
-    use std::fs::{File, OpenOptions};
+    use super::{Item, ItemKind, Listing};
+    use crate::listing::{
+        opened, Entries, GetFileInformationByHandleEx, ATTRIBUTES, LIST, REPARSE_POINT, SYSTEM,
+    };
+    use crate::names::numbered;
+    use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Result};
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    const SYSTEM: u32 = 0x4;
-    const DIRECTORY: u32 = 0x10;
-    const REPARSE_POINT: u32 = 0x400;
     /// Sparse, reparse point, compressed, offline, recalled on open or on read:
     /// the listing's allocation is not the file's.
     const ASKED: u32 = 0x200 | REPARSE_POINT | 0x800 | 0x1000 | 0x4_0000 | 0x40_0000;
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// `du` counts blocks of 1 KB, one begun is one.
     const BLOCK: u64 = 1024;
@@ -333,27 +349,9 @@ mod windows {
         directory: u8,
     }
     const FILE_STANDARD_INFO: i32 = 1;
-    const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
-    const NO_MORE_FILES: i32 = 18;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: *mut c_void,
-            class: i32,
-            info: *mut c_void,
-            size: u32,
-        ) -> i32;
-    }
 
     fn blocks(bytes: i64) -> u64 {
         u64::try_from(bytes).unwrap_or(0).div_ceil(BLOCK) * BLOCK
-    }
-
-    /// Volumes and shares that number no files say 0, or all ones: that names no
-    /// file, and taken for one all of them would count as a single file.
-    pub(super) fn numbered(volume: u64, number: u64) -> Option<Id> {
-        (number != 0 && number != u64::MAX).then_some((volume, number))
     }
 
     fn standard(file: &File) -> Result<Standard> {
@@ -374,20 +372,15 @@ mod windows {
         Ok(info)
     }
 
-    /// Opened for its facts alone: no right to read it is asked, a link is
-    /// itself, and nothing kept in the cloud is fetched.
-    fn opened(path: &Path, access: u32, flags: u32) -> Result<File> {
-        OpenOptions::new()
-            .access_mode(access)
-            .custom_flags(BACKUP_SEMANTICS | flags)
-            .open(path)
+    /// How many names the file at `path` has.
+    pub(crate) fn names_of(path: &Path) -> Option<u64> {
+        let info = standard(&opened(path, ATTRIBUTES, OPEN_REPARSE_POINT).ok()?).ok()?;
+        Some(u64::from(info.links))
     }
-    const LIST: u32 = 1;
-    const ATTRIBUTES: u32 = 0x80;
 
     /// The path given: a file with its figures, or nothing for a folder - and
     /// the volume it lies on.
-    pub(super) fn look(path: &Path) -> Result<(Option<Item>, u64)> {
+    pub(super) fn look(path: &Path, _every: bool) -> Result<(Option<Item>, u64)> {
         let file = opened(path, ATTRIBUTES, 0)?;
         let id = crate::dupes::file_id(&file)
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "no file ids on this volume"))?;
@@ -452,109 +445,54 @@ mod windows {
     }
 
     /// Everything a folder says of itself and its entries.
-    pub(super) fn list(dir: &Path, volume: u64) -> Result<Listing> {
-        // Offsets in FILE_ID_BOTH_DIR_INFO.
-        const CREATED: usize = 8;
-        const WRITTEN: usize = 24;
-        const CHANGED: usize = 32;
-        const END: usize = 40;
-        const ALLOCATION: usize = 48;
-        const ATTRIBUTES_AT: usize = 56;
-        const NAME_LENGTH: usize = 60;
-        const TAG: usize = 64;
-        const ID: usize = 96;
-        const NAME: usize = 104;
-
-        let handle = opened(dir, LIST, 0)?;
-        let own = standard(&handle)?;
+    pub(super) fn list(dir: &Path, volume: u64, _every: bool) -> Result<Listing> {
+        let entries = Entries::of(dir, opened(dir, LIST, 0)?);
+        let own = standard(entries.file())?;
         let mut out = Listing {
             items: Vec::new(),
             apparent: 0,
             allocated: blocks(own.allocation),
         };
         let lately = moment(SystemTime::now() - LATELY);
-        // Of u64, so the entries lie aligned.
-        let mut buffer = vec![0u64; 8 * 1024];
-        let bytes = buffer.len() * 8;
-        loop {
-            // SAFETY: the handle is an open folder, the buffer is writable for
-            // the size said.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    handle.as_raw_handle(),
-                    FILE_ID_BOTH_DIRECTORY_INFO,
-                    buffer.as_mut_ptr().cast(),
-                    bytes as u32,
-                )
+        for entry in entries {
+            let e = entry?;
+            let kind = if e.is_reparse_point() {
+                reparse_kind(e.tag, &e.path, e.is_dir())
+            } else if e.is_dir() {
+                ItemKind::Dir
+            } else if e.attributes & SYSTEM != 0 && e.length <= 4096 && is_msys_link(&e.path) {
+                ItemKind::Odd
+            } else {
+                ItemKind::File
             };
-            if ok == 0 {
-                let error = Error::last_os_error();
-                if error.raw_os_error() == Some(NO_MORE_FILES) {
-                    return Ok(out);
-                }
-                return Err(error);
-            }
-            // SAFETY: the buffer's own memory, every byte of it initialised.
-            let raw = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes) };
-            let mut at = 0;
-            loop {
-                let entry = &raw[at..];
-                let int = |from: usize| {
-                    i64::from_le_bytes(entry[from..from + 8].try_into().unwrap_or_default())
-                };
-                let word = |from: usize| {
-                    u32::from_le_bytes(entry[from..from + 4].try_into().unwrap_or_default())
-                };
-                let name: Vec<u16> = entry[NAME..NAME + word(NAME_LENGTH) as usize]
-                    .chunks_exact(2)
-                    .map(|two| u16::from_le_bytes([two[0], two[1]]))
-                    .collect();
-                if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
-                    let path = dir.join(OsString::from_wide(&name));
-                    let attributes = word(ATTRIBUTES_AT);
-                    let is_dir = attributes & DIRECTORY != 0;
-                    let kind = if attributes & REPARSE_POINT != 0 {
-                        reparse_kind(word(TAG), &path, is_dir)
-                    } else if is_dir {
-                        ItemKind::Dir
-                    } else if attributes & SYSTEM != 0 && int(END) <= 4096 && is_msys_link(&path) {
-                        ItemKind::Odd
-                    } else {
-                        ItemKind::File
-                    };
-                    let length = u64::try_from(int(END)).unwrap_or(0);
-                    let mut item = Item {
-                        path,
-                        kind,
-                        length,
-                        apparent: length,
-                        allocated: blocks(int(ALLOCATION)),
-                        id: None,
-                    };
-                    if kind == ItemKind::File {
-                        item.id = numbered(volume, int(ID) as u64);
-                        let touched = int(CREATED).max(int(WRITTEN)).max(int(CHANGED));
-                        if attributes & ASKED != 0
-                            || int(END) == 0
-                            || int(ALLOCATION) == 0
-                            || touched > lately
-                        {
-                            let asked = opened(&item.path, ATTRIBUTES, OPEN_REPARSE_POINT)
-                                .and_then(|f| standard(&f));
-                            if let Ok(now) = asked {
-                                item.apparent = u64::try_from(now.end).unwrap_or(0);
-                                item.allocated = blocks(now.allocation);
-                            }
-                        }
+            let length = u64::try_from(e.length).unwrap_or(0);
+            let mut item = Item {
+                path: e.path,
+                kind,
+                length,
+                apparent: length,
+                allocated: blocks(e.allocation),
+                id: None,
+            };
+            if kind == ItemKind::File {
+                item.id = numbered(volume, e.number);
+                let touched = e.created.max(e.written).max(e.changed);
+                if e.attributes & ASKED != 0
+                    || e.length == 0
+                    || e.allocation == 0
+                    || touched > lately
+                {
+                    let asked = opened(&item.path, ATTRIBUTES, OPEN_REPARSE_POINT)
+                        .and_then(|f| standard(&f));
+                    if let Ok(now) = asked {
+                        item.apparent = u64::try_from(now.end).unwrap_or(0);
+                        item.allocated = blocks(now.allocation);
                     }
-                    out.items.push(item);
-                }
-                match word(0) as usize {
-                    0 => break,
-                    next => at += next,
                 }
             }
+            out.items.push(item);
         }
+        Ok(out)
     }
 }
 
@@ -568,18 +506,18 @@ mod portable {
     use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
-    fn figures(meta: &Metadata) -> (u64, Option<Id>) {
+    fn figures(meta: &Metadata, every: bool) -> (u64, Option<Id>) {
         use std::os::unix::fs::MetadataExt;
-        let id = (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()));
+        let id = (every || meta.nlink() > 1).then(|| (meta.dev(), meta.ino()));
         (meta.blocks() * 512, id)
     }
     #[cfg(not(unix))]
-    fn figures(meta: &Metadata) -> (u64, Option<Id>) {
+    fn figures(meta: &Metadata, _every: bool) -> (u64, Option<Id>) {
         (meta.len(), None)
     }
 
-    fn item(path: PathBuf, meta: &Metadata) -> Item {
-        let (allocated, id) = figures(meta);
+    fn item(path: PathBuf, meta: &Metadata, every: bool) -> Item {
+        let (allocated, id) = figures(meta, every);
         let kind = if meta.is_dir() {
             ItemKind::Dir
         } else if meta.is_file() {
@@ -599,31 +537,32 @@ mod portable {
         }
     }
 
-    pub(super) fn look(path: &Path) -> Result<(Option<Item>, u64)> {
+    pub(super) fn look(path: &Path, every: bool) -> Result<(Option<Item>, u64)> {
         let meta = std::fs::metadata(path)?;
-        Ok(((!meta.is_dir()).then(|| item(path.to_path_buf(), &meta)), 0))
+        let file = !meta.is_dir();
+        Ok((file.then(|| item(path.to_path_buf(), &meta, every)), 0))
     }
 
     /// An entry with its figures, or nothing where it is gone since the folder
     /// was read: what was beside it still counts.
-    pub(super) fn entry(e: &DirEntry) -> Result<Option<Item>> {
+    pub(super) fn entry(e: &DirEntry, every: bool) -> Result<Option<Item>> {
         match e.metadata() {
-            Ok(meta) => Ok(Some(item(e.path(), &meta))),
+            Ok(meta) => Ok(Some(item(e.path(), &meta, every))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    pub(super) fn list(dir: &Path, _volume: u64) -> Result<Listing> {
+    pub(super) fn list(dir: &Path, _volume: u64, every: bool) -> Result<Listing> {
         let own = std::fs::metadata(dir)?;
         let mut items = Vec::new();
         for e in std::fs::read_dir(dir)? {
-            items.extend(entry(&e?)?);
+            items.extend(entry(&e?, every)?);
         }
         Ok(Listing {
             items,
             apparent: own.len(),
-            allocated: figures(&own).0,
+            allocated: figures(&own, false).0,
         })
     }
 }
@@ -689,6 +628,46 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// Every system alike: what lies in two of the paths is in the figure of the
+    /// one given first, and `shared` says so.
+    #[test]
+    fn a_path_and_one_inside_it() {
+        let d = tmpdir("inside");
+        write(&d.join("own.bin"), 200_000);
+        write(&d.join("in/deep/big.bin"), 300_000);
+        let inside = d.join("in");
+        let outer = one(&d, false);
+        let inner = one(&inside, false);
+        // Room for the folders' own space, which each path has.
+        let about = |figure: u64, bytes: u64| (bytes..bytes + 60_000).contains(&figure);
+        let both = |paths: &[&Path]| {
+            let paths: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+            let r = du(&paths, false, None).unwrap();
+            assert!(r.shared, "{paths:?}");
+            // What is there, and how much of it by name, is said of each path.
+            for (p, path) in r.paths.iter().zip(&paths) {
+                let alone = if path.ends_with("in") { &inner } else { &outer };
+                assert_eq!((p.files, p.length), (alone.files, alone.length));
+            }
+            (r.paths[0].allocated, r.paths[1].allocated)
+        };
+        let (first, second) = both(&[&d, &inside]);
+        assert_eq!(first, outer.allocated);
+        assert!(about(second, 0), "{second}");
+        let (first, second) = both(&[&inside, &d]);
+        assert_eq!(first, inner.allocated);
+        assert!(about(second, 200_000), "{second}");
+        // The same path twice, and one spelled in another way.
+        let (first, second) = both(&[&d, &d]);
+        assert!(first == outer.allocated && about(second, 0), "{second}");
+        let (_, second) = both(&[&d, &d.join("in/../in")]);
+        assert!(about(second, 0), "{second}");
+        // Side by side nothing is shared.
+        let apart = du(&[inside, d.join("own.bin")], false, None).unwrap();
+        assert!(!apart.shared && about(apart.paths[1].allocated, 200_000));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn each_folder_right_below_with_all_it_holds() {
         let d = tmpdir("each");
@@ -742,23 +721,15 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_volume_that_numbers_no_files_names_none() {
-        use super::windows::numbered;
-        assert_eq!(numbered(7, 42), Some((7, 42)));
-        assert_eq!((numbered(7, 0), numbered(7, u64::MAX)), (None, None));
-    }
-
     #[cfg(not(windows))]
     #[test]
     fn a_file_gone_since_the_folder_was_read_is_passed_over() {
         let d = tmpdir("vanished");
         write(&d.join("gone.tmp"), 10);
         let read = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap();
-        assert!(super::portable::entry(&read).unwrap().is_some());
+        assert!(super::portable::entry(&read, false).unwrap().is_some());
         std::fs::remove_file(d.join("gone.tmp")).unwrap();
-        assert!(super::portable::entry(&read).unwrap().is_none());
+        assert!(super::portable::entry(&read, false).unwrap().is_none());
         std::fs::remove_dir_all(&d).ok();
     }
 

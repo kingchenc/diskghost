@@ -30,7 +30,7 @@
 | ♻️ **Get the space back** | To the recycle bin, for good, or replaced by a hard link. One copy always stays. |
 | 📈 **See what grew** | Every scan can be kept. Compare two of them, down to the single file. |
 | 🔎 **Find by name** | Search a whole drive, or a scan from last week without touching the disk. |
-| 📏 **Exact sizes** | The space folders really take, as `du` counts it. |
+| 📏 **Exact sizes** | Every file counts once, even one with several names. `du` says what folders take, block by block. |
 | 🤖 **Made for scripts too** | Every command answers in JSON with `--json`. |
 
 ## Download
@@ -82,8 +82,8 @@ Drop folders onto the window, click a drive or press **Scan all drives**. Severa
 <details>
 <summary><b>Scan engines: Fast, Gentle and Ultra</b></summary>
 
-- **Fast** reads many folders at once. Right for SSDs.
-- **Gentle** reads few at once. Better for hard disks, network drives, or while you work.
+- **Fast** reads many folders at once. A hard disk is recognised and read gently by itself.
+- **Gentle** always reads few at once. Better for network drives, or while you work.
 - **Ultra** (Windows, NTFS) reads the drive's file table instead of opening every folder. Windows asks once for administrator rights, for a small helper; the window itself never has them. Without rights, or on another file system, the normal scan runs and the app says why.
 
 </details>
@@ -136,7 +136,10 @@ diskghost find invoice --in monday.dgs                # search a kept scan, no d
 
 - `--exclude node_modules --exclude "*.tmp"` leaves out names and patterns. A pattern that is not valid is an error, never skipped without a word.
 - `--max-depth 2` reads only two levels. Folders below are shown as *not measured* or with `≥`, never as empty. Such a scan cannot be kept or compared.
-- `--threads 2` is kinder to a hard disk. The default is twice the number of CPU cores.
+- **Network drives** below the folder are not entered: they are named as *not measured*, and one whose server is gone holds nothing up. `--network` goes in all the same. Choose a network drive itself and it is scanned as ever.
+- `-x` stays on one file system, like `du -x`.
+- **Files with several names** (hard links) count once, in the folder of their first name by path. The other names are listed and marked.
+- **Hard disks** are read gently by themselves, SSDs with all there is. `--threads` overrules it.
 - `--mft` (Windows, NTFS, as administrator) reads the drive's file table. On one system drive this took a user folder from 196 to 37 seconds. If it cannot be used, the normal scan runs and says why.
 - `--follow-symlinks` follows links and junctions; otherwise they are left alone.
 
@@ -164,7 +167,7 @@ diskghost find invoice --in monday.dgs                # search a kept scan, no d
 <details>
 <summary><b>More about dupes</b></summary>
 
-- `--cache hashes.bin` remembers what was read, so the next search only reads files that changed.
+- `--cache hashes.bin` remembers what was read, so the next search only reads files that changed. It is written every minute: a search that was stopped, or crashed, goes on where it was. The app does this by itself.
 - Hard links of one file are never called duplicates: they would free nothing.
 - Recycle bins and trash folders are never searched.
 
@@ -184,7 +187,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 
 | Command | What the JSON holds |
 |---|---|
-| `scan` | `total_size`, `total_files`, `children`, `top_files`, `root_files`, `skipped`, `cancelled`, … |
+| `scan` | `total_size`, `total_files`, `children`, `top_files`, `root_files`, `skipped`, `cancelled`, `other_names`, `not_entered`, … |
 | `scan --save` | also `snapshot_saved`, the file written |
 | `scan --since` | also `diff`, the same as the command `diff` |
 | `diff` | what grew, shrank, was added and removed: folders and files |
@@ -193,9 +196,11 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 | `dupes` | `groups` (`hash`, `size`, `files`, `wasted`), with `--reclaim` also `reclaim` |
 
 - Notes are fields too: `mft_fallback`, `warnings`.
+- Files with several names count once in every total. `other_names` says how many further names there are, and `"counted": false` marks a name that no total has. In `find`, `file_bytes` has every name and `file_bytes_again` the part that is only further names.
+- `not_entered` lists the folders left out on purpose, each with its `reason`: `network`, `other_file_system`, `first_use` (a drive that is mounted when first opened) or `loop`.
 - `"complete": false` marks a scan, or a folder in it, that was not read to the end; its sizes are at least that much.
 - `rm` and `dupes --reclaim` still print their report when a file could not be removed, with the reasons in `errors`.
-- Kept scans from version 0.8 and before only know folders.
+- Kept scans from version 0.8 and before only know folders. Those before 0.14 counted every name of a file: compared with one of them, both sides are counted that way, and `each_name_counted` says so.
 
 </details>
 
@@ -230,6 +235,10 @@ node --test gui/ui/lib.test.js
 </details>
 
 Found a bug or have an idea? [Open an issue](https://github.com/kingchenc/diskghost/issues).
+
+## Thanks
+
+Counting files with several names once, the list of real drives, the stop at network drives, the kept progress of a duplicate search and the gentle reading of hard disks build on work by [bepcyc](https://github.com/bepcyc/diskghost).
 
 ## License
 

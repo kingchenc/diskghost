@@ -224,6 +224,7 @@ h2 { margin: 0; font-size: 13px; color: var(--muted); text-transform: uppercase;
 .kpi.shrink .v { color: var(--ok); }
 
 .notice { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); padding: 10px 14px; border-radius: 12px; font-size: 13.5px; }
+.notice.calm { color: var(--text-2); background: var(--panel-2); border-color: var(--border); }
 .error { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); padding: 14px 16px; border-radius: var(--radius); }
 
 /* treemap: level-1 folders frame their own biggest sub-folders */
