@@ -23,12 +23,13 @@
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
 mod bounds;
-#[allow(dead_code)] // its moves are for the clean-up plan
 mod careful;
 mod disk;
 mod du;
 mod dupes;
 mod find;
+mod held;
+mod journal;
 #[cfg(windows)]
 mod listing;
 #[cfg(windows)]
@@ -48,6 +49,10 @@ pub use disk::is_hard_disk;
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
+pub use held::{
+    apply_plan, data_dir, empty_held, held_plans, undo, ApplyReport, EmptyReport, HeldPlan,
+    HeldState, HoldOptions, Left, UndoReport,
+};
 pub use mounts::{mounts, Mount};
 pub use plan::{
     write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
@@ -132,6 +137,8 @@ pub mod phase {
     pub const HASH: u64 = 2;
     /// Comparing files and writing down the groups of a clean-up plan.
     pub const PLAN: u64 = 3;
+    /// Moving files into a holding folder, back out of it, or deleting them there.
+    pub const HELD: u64 = 4;
 }
 
 impl Progress {

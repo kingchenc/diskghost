@@ -1,0 +1,507 @@
+//! The journal of a holding folder: what was moved into it from where.
+//!
+//! It lies in the folder itself, so that a drive takes it along, and says all that
+//! is needed without the plan: of each group the files that stay, of each copy its
+//! old place. One JSON object a line, only ever added to.
+//!
+//! Before anything is moved, brought back or deleted the intent is written and
+//! brought to the disk, some hundred at once; after it, what came of them. When a
+//! run ends in between, the next one looks at both places of each file whose
+//! intent has no outcome: the disk says what happened, not the journal.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::careful::{self, look, unwatched, Facts};
+use crate::plan::{failed, PlanError, PlanFile};
+
+/// Of a holding folder of one plan.
+pub(crate) const JOURNAL: &str = "journal.jsonl";
+const LOCK: &str = "lock";
+pub(crate) const FILES: &str = "files";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Record {
+    /// The first line.
+    Held {
+        form: u32,
+        plan: String,
+        made: u64,
+    },
+    Group(GroupRecord),
+    /// A copy is to be moved here. The files count from 0 in the order of these.
+    Move(MoveRecord),
+    /// They are here - also what could not be brought back or deleted.
+    Here(Vec<u32>),
+    /// They are to be brought back.
+    Back(Vec<u32>),
+    /// They are at their old place, again or still.
+    Home(Vec<u32>),
+    /// They are to be deleted.
+    Drop(Vec<u32>),
+    /// They are gone for good.
+    Dropped(Vec<u32>),
+    /// They are at neither place.
+    Lost(Vec<u32>),
+}
+
+/// The files that stay while a group's copies are here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GroupRecord {
+    pub(crate) size: u64,
+    pub(crate) hash: String,
+    pub(crate) keep: Vec<PlanFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MoveRecord {
+    pub(crate) group: u32,
+    /// The space that comes free with it.
+    pub(crate) disk: u64,
+    #[serde(flatten)]
+    pub(crate) file: PlanFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Intents without an outcome.
+    Moving,
+    Returning,
+    Dropping,
+    /// It is here.
+    Held,
+    /// At its old place: never moved, or brought back.
+    Home,
+    Dropped,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Entry {
+    /// Where its record is in the journal.
+    at: u64,
+    pub(crate) state: State,
+}
+
+/// What a journal says.
+#[derive(Default)]
+pub(crate) struct Contents {
+    pub(crate) plan: String,
+    pub(crate) made: u64,
+    pub(crate) files: Vec<Entry>,
+    groups: Vec<u64>,
+    /// Lines that cannot be read, with others after them.
+    pub(crate) damaged: u64,
+    /// The end of the last line that can.
+    end: u64,
+}
+
+impl Contents {
+    pub(crate) fn read(journal: &File) -> std::io::Result<Contents> {
+        let mut c = Contents::default();
+        let mut lines = BufReader::with_capacity(1 << 16, journal);
+        lines.seek(SeekFrom::Start(0))?;
+        let (mut at, mut line, mut bad) = (0u64, Vec::new(), 0);
+        loop {
+            line.clear();
+            let n = lines.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            let whole = line.last() == Some(&b'\n');
+            match serde_json::from_slice::<Record>(&line) {
+                Ok(record) if whole => {
+                    c.add(at, &record);
+                    c.damaged += std::mem::take(&mut bad);
+                    c.end = at + n as u64;
+                }
+                _ => bad += 1,
+            }
+            at += n as u64;
+        }
+        Ok(c)
+    }
+
+    fn add(&mut self, at: u64, record: &Record) {
+        let (all, state) = match record {
+            Record::Held { plan, made, .. } => {
+                (self.plan, self.made) = (plan.clone(), *made);
+                return;
+            }
+            Record::Group(_) => return self.groups.push(at),
+            Record::Move(_) => {
+                let state = State::Moving;
+                return self.files.push(Entry { at, state });
+            }
+            Record::Here(all) => (all, State::Held),
+            Record::Home(all) => (all, State::Home),
+            Record::Back(all) => (all, State::Returning),
+            Record::Drop(all) => (all, State::Dropping),
+            Record::Dropped(all) => (all, State::Dropped),
+            Record::Lost(all) => (all, State::Lost),
+        };
+        for n in all {
+            if let Some(f) = self.files.get_mut(*n as usize) {
+                f.state = state;
+            }
+        }
+    }
+
+    pub(crate) fn any(&self, state: State) -> bool {
+        self.files.iter().any(|f| f.state == state)
+    }
+}
+
+/// A line of the journal by its place.
+fn record_at(mut journal: &File, at: u64) -> std::io::Result<Record> {
+    journal.seek(SeekFrom::Start(at))?;
+    let mut line = Vec::new();
+    BufReader::with_capacity(2048, journal).read_until(b'\n', &mut line)?;
+    Ok(serde_json::from_slice(&line)?)
+}
+
+pub(crate) fn move_at(journal: &File, entry: &Entry) -> std::io::Result<MoveRecord> {
+    match record_at(journal, entry.at)? {
+        Record::Move(m) => Ok(m),
+        _ => Err(std::io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// The holding folder of one plan on one volume, while this program works in it.
+pub(crate) struct Held {
+    /// `.diskghost-held/<plan>`.
+    pub(crate) dir: PathBuf,
+    /// The root of the volume.
+    pub(crate) root: PathBuf,
+    pub(crate) contents: Contents,
+    journal: File,
+    /// What is to be written next.
+    pending: Vec<u8>,
+    by_place: HashMap<u64, u32>,
+    lock: File,
+}
+
+impl Held {
+    /// Take the folder `dir`, a new one or one from before, for this program alone.
+    /// What a run before left open is settled.
+    pub(crate) fn take(dir: &Path, root: &Path, plan: &str, made: u64) -> Result<Held, PlanError> {
+        let bad = |e: std::io::Error| failed(crate::volume::readable(dir), e);
+        let open = |name: &str| {
+            let mut how = OpenOptions::new();
+            how.read(true).write(true).create(true).truncate(false);
+            how.open(dir.join(name)).map_err(bad)
+        };
+        let lock = open(LOCK)?;
+        match fs4::FileExt::try_lock(&lock) {
+            Ok(()) => {}
+            Err(fs4::TryLockError::WouldBlock) => {
+                let why = "another diskghost is at work in it";
+                return Err(failed(crate::volume::readable(dir), why));
+            }
+            Err(fs4::TryLockError::Error(e)) => return Err(bad(e)),
+        }
+        let journal = open(JOURNAL)?;
+        let contents = Contents::read(&journal).map_err(bad)?;
+        // A line that was only half written is cut off: nothing was done on the
+        // ground of it. One with others after it is left, and passed over.
+        journal.set_len(contents.end).map_err(bad)?;
+        let mut held = Held {
+            dir: dir.to_path_buf(),
+            root: root.to_path_buf(),
+            contents,
+            journal,
+            pending: Vec::new(),
+            by_place: HashMap::new(),
+            lock,
+        };
+        if held.contents.end == 0 {
+            let head = Record::Held {
+                form: 1,
+                plan: plan.to_string(),
+                made,
+            };
+            held.write(&head)?;
+            held.sync()?;
+            (held.contents.plan, held.contents.made) = (plan.to_string(), made);
+        } else if held.contents.plan != plan {
+            return Err(failed(crate::volume::readable(dir), "is of another plan"));
+        }
+        held.settle()?;
+        for n in 0..held.contents.files.len() {
+            if held.contents.files[n].state == State::Held {
+                let key = key(&held.record(n as u32)?.file);
+                held.by_place.insert(key, n as u32);
+            }
+        }
+        Ok(held)
+    }
+
+    fn bad(&self, e: impl std::fmt::Display) -> PlanError {
+        failed(crate::volume::readable(&self.dir.join(JOURNAL)), e)
+    }
+
+    /// Put a line at the end; [`Held::sync`] or [`Held::flush`] writes it.
+    pub(crate) fn write(&mut self, record: &Record) -> Result<(), PlanError> {
+        let at = self.contents.end + self.pending.len() as u64;
+        serde_json::to_writer(&mut self.pending, record).map_err(|e| self.bad(e))?;
+        self.pending.push(b'\n');
+        self.contents.add(at, record);
+        Ok(())
+    }
+
+    /// Of all these files the same, if there are any.
+    pub(crate) fn note(
+        &mut self,
+        files: Vec<u32>,
+        what: impl Fn(Vec<u32>) -> Record,
+    ) -> Result<(), PlanError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.write(&what(files))
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), PlanError> {
+        let done = self
+            .journal
+            .seek(SeekFrom::Start(self.contents.end))
+            .and_then(|_| self.journal.write_all(&self.pending));
+        done.map_err(|e| self.bad(e))?;
+        self.contents.end += self.pending.len() as u64;
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// Written, and on the disk.
+    pub(crate) fn sync(&mut self) -> Result<(), PlanError> {
+        self.flush()?;
+        self.journal.sync_data().map_err(|e| self.bad(e))
+    }
+
+    /// Say that a copy is to come here, and get its number.
+    pub(crate) fn intend(&mut self, m: MoveRecord) -> Result<u32, PlanError> {
+        let key = key(&m.file);
+        // It was here before and is at its old place again, if the disk says so.
+        if let Some(before) = self.by_place.get(&key).copied() {
+            if self.record(before)?.file.place.path == m.file.place.path {
+                self.write(&Record::Home(vec![before]))?;
+            }
+        }
+        let n = self.contents.files.len() as u32;
+        self.write(&Record::Move(m))?;
+        self.by_place.insert(key, n);
+        Ok(n)
+    }
+
+    pub(crate) fn groups(&self) -> u32 {
+        self.contents.groups.len() as u32
+    }
+
+    pub(crate) fn record(&mut self, n: u32) -> Result<MoveRecord, PlanError> {
+        if !self.pending.is_empty() {
+            self.flush()?;
+        }
+        let entry = self.contents.files[n as usize];
+        move_at(&self.journal, &entry).map_err(|e| self.bad(e))
+    }
+
+    pub(crate) fn group(&self, nth: u32) -> Result<GroupRecord, PlanError> {
+        let at = self.contents.groups.get(nth as usize);
+        let at = *at.ok_or_else(|| self.bad("a group is missing"))?;
+        match record_at(&self.journal, at) {
+            Ok(Record::Group(g)) => Ok(g),
+            Ok(_) => Err(self.bad("a group is missing")),
+            Err(e) => Err(self.bad(e)),
+        }
+    }
+
+    /// The old place of a file, and the one it has here. Nothing where the journal
+    /// names none: somebody wrote into it.
+    pub(crate) fn places(&self, file: &PlanFile) -> Option<(PathBuf, PathBuf)> {
+        let below = file.place.below()?;
+        below.file_name()?;
+        let here = self.dir.join(FILES).join(&below);
+        Some((self.root.join(below), here))
+    }
+
+    /// Whether the file is here already, moved by a run before.
+    pub(crate) fn has(&mut self, file: &PlanFile) -> bool {
+        let Some(n) = self.by_place.get(&key(file)).copied() else {
+            return false;
+        };
+        let held = self.contents.files[n as usize].state == State::Held;
+        let there = |p: (PathBuf, PathBuf)| look(&p.1).is_ok() && look(&p.0).is_err();
+        held && self.places(file).is_some_and(there)
+    }
+
+    /// Every intent without an outcome gets one, by what is on the disk.
+    fn settle(&mut self) -> Result<(), PlanError> {
+        let open = |s| {
+            matches!(
+                s,
+                State::Moving | State::Returning | State::Dropping | State::Lost
+            )
+        };
+        let all: Vec<u32> = (0..self.contents.files.len() as u32)
+            .filter(|n| open(self.contents.files[*n as usize].state))
+            .collect();
+        self.outcome(&all)?;
+        self.sync()
+    }
+
+    /// Look where these files are, and write it down.
+    pub(crate) fn outcome(&mut self, files: &[u32]) -> Result<(), PlanError> {
+        let (mut here, mut home, mut dropped, mut lost) =
+            <(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>::default();
+        for &n in files {
+            let before = self.contents.files[n as usize].state;
+            let list = match self.whereabouts(n, before)? {
+                State::Held => &mut here,
+                State::Home => &mut home,
+                State::Dropped => &mut dropped,
+                _ if before == State::Lost => continue,
+                _ => &mut lost,
+            };
+            list.push(n);
+        }
+        self.note(here, Record::Here)?;
+        self.note(home, Record::Home)?;
+        self.note(dropped, Record::Dropped)?;
+        self.note(lost, Record::Lost)
+    }
+
+    fn whereabouts(&mut self, n: u32, was: State) -> Result<State, PlanError> {
+        let m = self.record(n)?;
+        let size = self.group(m.group)?.size;
+        let Some((old, new)) = self.places(&m.file) else {
+            return Ok(State::Lost);
+        };
+        let time = Some(m.file.modified).filter(|t| *t != 0);
+        let ours = |now: &Facts| now.as_found(size, time);
+        // Its place here first: nobody else puts a file there.
+        if look(&new).is_ok() {
+            return Ok(finish(&old, &new, was == State::Returning));
+        }
+        // Deleting gives a file another name first.
+        if let Some((aside, facts)) =
+            careful::left_aside(&new, ours).and_then(|p| Some((p.clone(), look(&p).ok()?)))
+        {
+            // Its old place has it already: this was the last of two names here.
+            if look(&old).is_ok_and(|now| now.id == facts.id) {
+                let gone = std::fs::remove_file(&aside).is_ok();
+                return Ok(if gone { State::Home } else { State::Lost });
+            }
+            return Ok(match careful::move_new(&aside, &new, &facts, &unwatched) {
+                Ok(()) => finish(&old, &new, false),
+                Err(_) => State::Lost,
+            });
+        }
+        if was == State::Dropping {
+            return Ok(State::Dropped);
+        }
+        Ok(match look(&old) {
+            Ok(now) if ours(&now) => State::Home,
+            _ => State::Lost,
+        })
+    }
+
+    /// Take away what is no longer needed: folders that are empty, and with the
+    /// last file the whole of it. Says whether that is so.
+    pub(crate) fn close(mut self) -> Result<bool, PlanError> {
+        self.sync()?;
+        let files = self.dir.join(FILES);
+        prune(&files);
+        let done = |f: &Entry| matches!(f.state, State::Home | State::Dropped);
+        // Something the journal does not name keeps it all.
+        if !self.contents.files.iter().all(done) || std::fs::symlink_metadata(&files).is_ok() {
+            return Ok(false);
+        }
+        let dir = self.dir.clone();
+        drop(self.journal);
+        let journal = std::fs::remove_file(dir.join(JOURNAL));
+        drop(self.lock);
+        journal.map_err(|e| failed(crate::volume::readable(&dir), e))?;
+        let _ = std::fs::remove_file(dir.join(LOCK));
+        // Only where they are empty: others may wait beside it.
+        let _ = std::fs::remove_dir(&dir);
+        if let Some(above) = dir.parent() {
+            let _ = std::fs::remove_dir(above);
+        }
+        Ok(true)
+    }
+}
+
+/// `new` is the file's place here and it is there. A move in two steps may have
+/// left more names of it: they go. Where the file is then.
+#[cfg(unix)]
+fn finish(old: &Path, new: &Path, returning: bool) -> State {
+    let Ok(here) = look(new) else {
+        return State::Lost;
+    };
+    let same = |now: &Facts| now.id == here.id;
+    // Deleting it was broken off when it had a second name in this folder.
+    while let Some(aside) = careful::left_aside(new, same) {
+        if std::fs::remove_file(aside).is_err() {
+            break;
+        }
+    }
+    if look(old).is_ok_and(|now| same(&now)) {
+        // Both names are there: it goes on the way it went.
+        if returning {
+            let gone = careful::drop_name(new, old).is_ok();
+            return if gone { State::Home } else { State::Held };
+        }
+        if careful::drop_name(old, new).is_err() && look(old).is_ok_and(|now| same(&now)) {
+            let gone = std::fs::remove_file(new).is_ok();
+            return if gone { State::Home } else { State::Held };
+        }
+        return State::Held;
+    }
+    // The name was put aside already.
+    let going = if returning { new } else { old };
+    if let Some(aside) = careful::left_aside(going, same) {
+        let _ = std::fs::remove_file(aside);
+    }
+    State::Held
+}
+#[cfg(not(unix))]
+fn finish(_old: &Path, _new: &Path, _returning: bool) -> State {
+    // A move is one step here.
+    State::Held
+}
+
+/// Remove the folders below `dir` that are empty, and `dir` itself then. Never a
+/// file: a folder that holds one stays.
+fn prune(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            prune(&e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// A number for a place, the same for the same one.
+fn key(file: &PlanFile) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one((&file.place.path, &file.place.bytes))
+}
+
+/// Read a journal without taking the folder: somebody may be at work in it.
+pub(crate) fn peek(dir: &Path) -> std::io::Result<(File, Contents)> {
+    let journal = File::open(dir.join(JOURNAL))?;
+    let contents = Contents::read(&journal)?;
+    Ok((journal, contents))
+}
+
+/// Not more than this is read of a small file of ours.
+pub(crate) fn read_small(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(1 << 20).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}

@@ -46,6 +46,12 @@ const FORM: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanError(pub(crate) String);
 
+impl PlanError {
+    pub fn new(why: impl Into<String>) -> PlanError {
+        PlanError(why.into())
+    }
+}
+
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)

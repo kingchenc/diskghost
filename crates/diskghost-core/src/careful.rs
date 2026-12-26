@@ -17,8 +17,11 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
+
+use crate::Progress;
 
 /// Why a file was left as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +63,12 @@ pub enum Why {
     NoSuchVolume,
     /// Two drives have the number its drive is known by.
     TwoVolumes,
+    /// No folder on its drive can be made for it to wait in.
+    NoHoldingFolder,
+    /// The holding folder there is a link, or belongs to somebody else.
+    NotOurHoldingFolder,
+    /// What the plan names is no path of a file.
+    NoPath,
     /// What the system says.
     System(String),
     /// The program was stopped here: only a test does that.
@@ -88,6 +97,11 @@ impl std::fmt::Display for Why {
             Why::ThrownAway => "is in a trash or a holding folder, or the file to keep is",
             Why::NoSuchVolume => "its drive is not there",
             Why::TwoVolumes => "two drives have its number: take one of them off",
+            Why::NoHoldingFolder => "no holding folder can be made on its drive",
+            Why::NotOurHoldingFolder => {
+                "the holding folder on its drive is a link or somebody else's"
+            }
+            Why::NoPath => "is no path of a file",
             Why::System(e) => return f.write_str(e),
             Why::Stopped => "stopped",
         })
@@ -175,7 +189,7 @@ impl Facts {
         self.length == length && modified.is_none_or(|m| m == self.modified)
     }
 
-    fn unchanged(&self, now: &Facts) -> bool {
+    pub(crate) fn unchanged(&self, now: &Facts) -> bool {
         self.id == now.id && self.length == now.length && self.modified == now.modified
     }
 }
@@ -280,6 +294,98 @@ pub(crate) fn destroy(
     system::end(kept, copy, open, end, watch)
 }
 
+/// A file that stays, read whole and held open: what is equal to it can go.
+pub(crate) struct Witness {
+    path: PathBuf,
+    facts: Facts,
+    file: File,
+    hash: [u8; 32],
+}
+
+impl Witness {
+    pub(crate) fn read(path: &Path, progress: &Progress) -> Result<Witness, Why> {
+        let facts = look(path).map_err(of_kept)?;
+        let mut file = system::hold(path).map_err(|e| of_kept(e.into()))?;
+        let hash = hash_of(&mut file, &facts, progress).map_err(of_kept)?;
+        Ok(Witness {
+            path: path.to_path_buf(),
+            facts,
+            file,
+            hash,
+        })
+    }
+
+    /// Read `copy` whole; if it is equal, it goes. What that frees: nothing where
+    /// it has further names.
+    pub(crate) fn destroy(
+        &self,
+        copy: &Path,
+        progress: &Progress,
+        watch: Watch<'_>,
+    ) -> Result<u64, Why> {
+        let facts = look(copy)?;
+        if facts.id == self.facts.id {
+            return Err(Why::SameFile);
+        }
+        let disk = std::fs::symlink_metadata(copy).map(|m| crate::on_disk_size(&m, copy));
+        let mut open = system::take(copy)?;
+        if hash_of(&mut open, &facts, progress)? != self.hash {
+            return Err(Why::Different);
+        }
+        if !self.facts.unchanged(&system::facts(&self.file)?) {
+            return Err(Why::KeptChanged);
+        }
+        step(watch, Step::Looked, copy)?;
+        let kept = (&*self.path, &self.facts);
+        system::end(kept, (copy, &facts), open, End::Delete, watch)?;
+        Ok(if facts.names > 1 { 0 } else { disk? })
+    }
+}
+
+/// BLAKE3 of the open file, which has to be the one looked at before and after.
+fn hash_of(file: &mut File, facts: &Facts, progress: &Progress) -> Result<[u8; 32], Why> {
+    if !facts.unchanged(&system::facts(file)?) {
+        return Err(Why::Changed);
+    }
+    let mut hash = blake3::Hasher::new();
+    let mut piece = vec![0u8; 4 << 20];
+    loop {
+        match file.read(&mut piece) {
+            Ok(0) => break,
+            Ok(n) if n == piece.len() => {
+                hash.update_rayon(&piece);
+                progress.bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Ok(n) => {
+                hash.update(&piece[..n]);
+                progress.bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if hash.count() != facts.length || !facts.unchanged(&system::facts(file)?) {
+        return Err(Why::Changed);
+    }
+    Ok(*hash.finalize().as_bytes())
+}
+
+/// What a step that was broken off left beside `path`: the file with that content
+/// under a name for the moment.
+pub(crate) fn left_aside(path: &Path, found: impl Fn(&Facts) -> bool) -> Option<PathBuf> {
+    let fits = |p: &Path| look(p).is_ok_and(|now| found(&now));
+    let first = beside(path, 0);
+    if fits(&first) {
+        return Some(first);
+    }
+    let all = std::fs::read_dir(path.parent()?).ok()?.flatten();
+    let short = all.map(|e| e.path()).filter(|p| {
+        let name = p.file_name().unwrap_or_default().as_encoded_bytes();
+        name.starts_with(b".") && name.ends_with(b".dghtmp")
+    });
+    short.into_iter().find(|p| fits(p))
+}
+
 /// Whether both files have these very bytes, `length` of them.
 fn equal(a: &mut File, b: &mut File, length: u64) -> std::io::Result<bool> {
     // Pieces so big that the head of a hard disk is not sent to and fro.
@@ -333,16 +439,16 @@ fn beside(path: &Path, n: u32) -> PathBuf {
 /// Try [`beside`]'s names until `rename` finds one free and fitting.
 fn put_aside(
     path: &Path,
-    mut rename: impl FnMut(&Path) -> std::io::Result<()>,
-) -> std::io::Result<PathBuf> {
+    mut rename: impl FnMut(&Path) -> Result<(), Why>,
+) -> Result<PathBuf, Why> {
     let mut n = 0;
     loop {
         let to = beside(path, n);
         match rename(&to) {
             Ok(()) => return Ok(to),
             // Taken, or too long with the ending.
-            Err(_) if n < 9 => n += 1,
-            Err(e) => return Err(e),
+            Err(why) if n < 9 && why != Why::Stopped => n += 1,
+            Err(why) => return Err(why),
         }
     }
 }
@@ -544,7 +650,7 @@ mod system {
         if end == End::Delete {
             return Ok(delete(&file)?);
         }
-        let beside = put_aside(copy.0, |to| rename(&file, to))?;
+        let beside = put_aside(copy.0, |to| Ok(rename(&file, to)?))?;
         step(watch, Step::Aside, &beside)?;
         if let Err(e) = std::fs::hard_link(kept.0, copy.0) {
             rename(&file, copy.0).map_err(|_| stranded(copy.0, &beside))?;
@@ -634,15 +740,14 @@ mod system {
     pub(super) fn end(
         kept: (&Path, &Facts),
         copy: (&Path, &Facts),
-        _file: File,
+        file: File,
         end: End,
         watch: Watch<'_>,
     ) -> std::result::Result<(), Why> {
-        let beside = put_aside(copy.0, |to| match rename_new(copy.0, to, watch) {
-            Ok(()) => Ok(()),
-            Err(Why::PlaceTaken) => Err(ErrorKind::AlreadyExists.into()),
-            Err(why) => Err(Error::other(why.to_string())),
-        })?;
+        // Where the files are another system's, one that is open is not found under
+        // its new name.
+        drop(file);
+        let beside = put_aside(copy.0, |to| rename_new(copy.0, to, watch))?;
         let back = |why: Why| {
             let done = rename_new(&beside, copy.0, watch);
             Err(done.map_or_else(|_| stranded(copy.0, &beside), |()| why))
@@ -745,18 +850,22 @@ mod system {
             _ => e.into(),
         })?;
         step(watch, Step::Linked, to)?;
-        match drop_name(from, to, watch) {
+        let why = match drop_name(from, to, watch) {
             // Another file had come to `from`, and is there again: this one moved.
-            Err(Why::Changed) => Ok(()),
-            Err(Why::PlaceTaken) => {
-                let one = look(from)?.id == look(to)?.id;
-                if one {
-                    std::fs::remove_file(to)?;
-                }
-                Err(Why::NoSafeMove)
+            Ok(()) | Err(Why::Changed) => return Ok(()),
+            Err(Why::Stopped) => return Err(Why::Stopped),
+            Err(why) => why,
+        };
+        // The first name stays: then the second one goes again.
+        if let (Ok(a), Ok(b)) = (look(from), look(to)) {
+            if a.id == b.id {
+                std::fs::remove_file(to)?;
             }
-            done => done,
         }
+        Err(match why {
+            Why::PlaceTaken => Why::NoSafeMove,
+            why => why,
+        })
     }
 
     /// `path` and `other` are one file: the name `path` goes.
@@ -787,11 +896,6 @@ mod system {
 #[cfg(not(windows))]
 pub(crate) fn drop_name(path: &Path, other: &Path) -> Result<(), Why> {
     system::drop_name(path, other, &unwatched)
-}
-#[cfg(windows)]
-pub(crate) fn drop_name(_path: &Path, _other: &Path) -> Result<(), Why> {
-    // No move here makes a second name.
-    Err(Why::SameFile)
 }
 
 /// It could not go back: where it is now has to be said.
@@ -848,7 +952,7 @@ pub(crate) mod tests {
     }
 
     /// Whether this file system can give a file a second name.
-    fn links(d: &Path) -> bool {
+    pub(crate) fn links(d: &Path) -> bool {
         let (a, b) = (d.join("one"), d.join("two"));
         std::fs::write(&a, b"x").unwrap();
         let can = std::fs::hard_link(&a, &b).is_ok();
@@ -860,27 +964,33 @@ pub(crate) mod tests {
     fn what_is_equal_goes_and_nothing_is_left_beside_it() {
         let d = tmpdir("destroy");
         let can_link = links(&d);
-        for end in [End::Delete, End::Link] {
-            let (k, kf, c, cf) = two(&d);
-            let done = destroy((&k, &kf), (&c, &cf), end, &unwatched);
-            if end == End::Link && !can_link {
-                assert!(done.is_err());
-                assert_eq!(std::fs::read(&c).unwrap(), [1u8; 9000]);
-            } else {
-                assert_eq!(done, Ok(()));
-                match end {
-                    End::Delete => assert!(!c.exists()),
-                    End::Link => assert_eq!(look(&c).unwrap().id, look(&k).unwrap().id),
-                }
+        each_way(|| {
+            // In two steps it is a second name that is given.
+            if !can_link && two_steps() {
+                return;
             }
-            assert!(
-                names(&d).iter().all(|n| n == "k" || n == "c"),
-                "{:?}",
-                names(&d)
-            );
-            std::fs::remove_file(&k).unwrap();
-            let _ = std::fs::remove_file(&c);
-        }
+            for end in [End::Delete, End::Link] {
+                let (k, kf, c, cf) = two(&d);
+                let done = destroy((&k, &kf), (&c, &cf), end, &unwatched);
+                if end == End::Link && !can_link {
+                    assert!(done.is_err());
+                    assert_eq!(std::fs::read(&c).unwrap(), [1u8; 9000]);
+                } else {
+                    assert_eq!(done, Ok(()));
+                    match end {
+                        End::Delete => assert!(!c.exists()),
+                        End::Link => assert_eq!(look(&c).unwrap().id, look(&k).unwrap().id),
+                    }
+                }
+                assert!(
+                    names(&d).iter().all(|n| n == "k" || n == "c"),
+                    "{:?}",
+                    names(&d)
+                );
+                std::fs::remove_file(&k).unwrap();
+                let _ = std::fs::remove_file(&c);
+            }
+        });
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -890,29 +1000,36 @@ pub(crate) mod tests {
     fn stopped_anywhere_no_content_is_lost() {
         let d = tmpdir("stopped");
         let can_link = links(&d);
-        for end in [End::Delete, End::Link] {
-            for at in [Step::Looked, Step::Aside, Step::Linked] {
-                let (k, kf, c, cf) = two(&d);
-                let reached = Mutex::new(false);
-                let watch = |s: Step, _: &Path| {
-                    *reached.lock().unwrap() |= s == at;
-                    s != at
-                };
-                let done = destroy((&k, &kf), (&c, &cf), end, &watch);
-                if reached.into_inner().unwrap() {
-                    assert_eq!(done, Err(Why::Stopped), "{end:?} {at:?}");
-                    let copies = names(&d).into_iter().filter(|n| n != "k");
-                    let whole = copies.filter(|n| std::fs::read(d.join(n)).unwrap() == [1u8; 9000]);
-                    assert!(whole.count() > 0, "{end:?} {at:?}: {:?}", names(&d));
-                } else {
-                    assert!(done.is_ok() || !can_link, "{end:?} {at:?} {done:?}");
-                }
-                assert_eq!(std::fs::read(&k).unwrap(), [1u8; 9000]);
-                for n in names(&d) {
-                    std::fs::remove_file(d.join(n)).unwrap();
+        each_way(|| {
+            // In two steps it is a second name that is given.
+            if !can_link && two_steps() {
+                return;
+            }
+            for end in [End::Delete, End::Link] {
+                for at in [Step::Looked, Step::Aside, Step::Linked] {
+                    let (k, kf, c, cf) = two(&d);
+                    let reached = Mutex::new(false);
+                    let watch = |s: Step, _: &Path| {
+                        *reached.lock().unwrap() |= s == at;
+                        s != at
+                    };
+                    let done = destroy((&k, &kf), (&c, &cf), end, &watch);
+                    if reached.into_inner().unwrap() {
+                        assert_eq!(done, Err(Why::Stopped), "{end:?} {at:?}");
+                        let copies = names(&d).into_iter().filter(|n| n != "k");
+                        let whole =
+                            copies.filter(|n| std::fs::read(d.join(n)).unwrap() == [1u8; 9000]);
+                        assert!(whole.count() > 0, "{end:?} {at:?}: {:?}", names(&d));
+                    } else {
+                        assert!(done.is_ok() || !can_link, "{end:?} {at:?} {done:?}");
+                    }
+                    assert_eq!(std::fs::read(&k).unwrap(), [1u8; 9000]);
+                    for n in names(&d) {
+                        std::fs::remove_file(d.join(n)).unwrap();
+                    }
                 }
             }
-        }
+        });
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -953,6 +1070,14 @@ pub(crate) mod tests {
             }
         }
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Whether a move is made in two steps now.
+    fn two_steps() -> bool {
+        #[cfg(unix)]
+        return WITHOUT_EXCLUSIVE.get();
+        #[cfg(not(unix))]
+        return false;
     }
 
     /// Each way a file can be moved without replacing another.

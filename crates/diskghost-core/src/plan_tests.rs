@@ -10,7 +10,7 @@ fn put(d: &Path, name: &str, content: &[u8]) -> PathBuf {
 }
 
 fn at(path: &Path, secs: u64) {
-    let time = UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    let time = UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000 + secs);
     let file = File::options().write(true).open(path).unwrap();
     file.set_modified(time).unwrap();
 }
@@ -79,8 +79,10 @@ fn the_largest_saving_comes_first_and_every_line_says_all() {
     let volume = head.volumes[0].locate().unwrap();
     for f in groups.iter().flat_map(|g| g.keep.iter().chain(&g.remove)) {
         let seen = f.seen(&volume).unwrap();
-        assert_eq!(seen.modified, Some(look(&seen.path).unwrap().modified));
-        assert_eq!(readable(&seen.path), f.place.shown);
+        let facts = look(&seen.path).unwrap();
+        assert_eq!(seen.modified, Some(facts.modified));
+        // On a Mac the volume shows it at another path.
+        assert_eq!(look(Path::new(&f.place.shown)).unwrap(), facts);
     }
     // One JSON object a line, and nothing else.
     let text = std::fs::read_to_string(&file).unwrap();

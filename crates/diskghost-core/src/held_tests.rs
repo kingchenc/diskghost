@@ -1,0 +1,895 @@
+use super::*;
+#[cfg(unix)]
+use crate::careful::tests::WITHOUT_EXCLUSIVE;
+use crate::careful::tests::{links, tmpdir};
+use crate::plan::{write_plan, Keep, PlanOptions};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+thread_local! {
+    /// Folders nothing can be made in.
+    pub(crate) static NOT_WRITABLE: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A folder of the test's own with equal files in `root`, a plan for them, and what
+/// was there. Everything stays below `d`: the holding folder too.
+struct Case {
+    d: PathBuf,
+    plan: PathBuf,
+    opts: HoldOptions,
+    before: Tree,
+}
+
+/// Every file by its path below `root`: content, time, rights.
+type Tree = BTreeMap<String, (Vec<u8>, u64, u32)>;
+
+fn tree(root: &Path) -> Tree {
+    let mut out = Tree::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for e in std::fs::read_dir(folder).unwrap().flatten() {
+            let (path, meta) = (e.path(), std::fs::symlink_metadata(e.path()).unwrap());
+            if meta.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            #[cfg(unix)]
+            let mode = std::os::unix::fs::MetadataExt::mode(&meta);
+            #[cfg(windows)]
+            let mode = std::os::windows::fs::MetadataExt::file_attributes(&meta);
+            let name = path.strip_prefix(root).unwrap().to_string_lossy();
+            let content = std::fs::read(&path).unwrap_or_default();
+            let time = crate::walk::modified_ns(&meta);
+            out.insert(name.replace('\\', "/"), (content, time, mode));
+        }
+    }
+    out
+}
+
+fn put(path: &Path, content: &[u8], secs: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    // FAT has no time before 1980, and none between two seconds.
+    let time = std::time::Duration::from_secs(1_500_000_000 + 2 * secs);
+    file.set_modified(UNIX_EPOCH + time).unwrap();
+}
+
+const FILES: [(&str, u8); 9] = [
+    ("a", 1),
+    ("copies/a", 1),
+    ("copies/deeper/a again", 1),
+    ("b", 2),
+    ("copies/b", 2),
+    ("copies/deeper/c", 3),
+    ("c", 3),
+    ("copies/d", 4),
+    ("alone", 5),
+];
+
+impl Case {
+    fn new(label: &str) -> Case {
+        let d = tmpdir(&format!("held-{label}"));
+        for (i, (name, byte)) in FILES.iter().enumerate() {
+            let size = 5_000 * usize::from(*byte);
+            put(
+                &d.join("root").join(name),
+                &vec![*byte; size],
+                1_000 + i as u64,
+            );
+        }
+        Case::of(d)
+    }
+
+    /// A plan for what is in `d/root`.
+    fn of(d: PathBuf) -> Case {
+        let plan = d.join("plan.jsonl");
+        let _ = std::fs::remove_file(&plan);
+        let opts = PlanOptions {
+            keep: Keep::Shortest,
+            ..Default::default()
+        };
+        let roots = [d.join("root")];
+        write_plan(&roots, &plan, &opts, &Progress::default(), None).unwrap();
+        std::fs::create_dir_all(d.join("hold")).unwrap();
+        Case {
+            before: tree(&d.join("root")),
+            plan,
+            opts: HoldOptions {
+                data: d.join("data"),
+                held_in: Some(d.join("hold")),
+                dry_run: false,
+            },
+            d,
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.d.join("root")
+    }
+
+    fn apply(&self, watch: Watch<'_>) -> Result<ApplyReport, PlanError> {
+        apply_watched(&self.plan, &self.opts, &Progress::default(), watch)
+    }
+
+    fn undo(&self, watch: Watch<'_>) -> Result<UndoReport, PlanError> {
+        undo_watched(None, None, &self.opts.data, &Progress::default(), watch)
+    }
+
+    fn empty(&self, watch: Watch<'_>) -> Result<EmptyReport, PlanError> {
+        empty_watched(None, &self.opts.data, false, &Progress::default(), watch)
+    }
+
+    fn held(&self) -> u64 {
+        held_plans(&self.opts.data).iter().map(|h| h.files).sum()
+    }
+
+    /// Every content that was there is there still, at its place or held.
+    fn nothing_is_lost(&self, at: &str) {
+        let now = tree(&self.d);
+        for (name, (content, ..)) in &self.before {
+            let whole = |(path, (c, ..)): (&String, &(Vec<u8>, u64, u32))| {
+                c == content && (path == &format!("root/{name}") || path.starts_with("hold/"))
+            };
+            assert!(
+                now.iter().any(whole),
+                "{at}: {name} is lost: {:?}",
+                now.keys()
+            );
+        }
+    }
+
+    fn done(self) {
+        std::fs::remove_dir_all(&self.d).ok();
+    }
+}
+
+fn whys(left: &[Left]) -> Vec<(String, String)> {
+    let name = |l: &Left| l.path.replace('\\', "/");
+    let name = |l: &Left| name(l).rsplit("root/").next().unwrap().to_string();
+    left.iter().map(|l| (name(l), l.why.clone())).collect()
+}
+
+fn can_link() -> bool {
+    let d = tmpdir(&format!("links-{:?}", std::thread::current().id()));
+    let can = links(&d);
+    std::fs::remove_dir_all(&d).ok();
+    can
+}
+
+/// Each way a file can be moved without replacing another.
+fn each_way(test: impl Fn(&str)) {
+    test("one step");
+    // The second way needs a file system that gives a file two names.
+    #[cfg(unix)]
+    if can_link() {
+        WITHOUT_EXCLUSIVE.set(true);
+        test("two steps");
+        WITHOUT_EXCLUSIVE.set(false);
+    }
+}
+
+#[test]
+fn carried_out_and_taken_back_all_is_as_before() {
+    each_way(|way| {
+        let c = Case::new("round");
+        let dry = HoldOptions {
+            dry_run: true,
+            ..c.opts.clone()
+        };
+        let would = apply_plan(&c.plan, &dry, &Progress::default()).unwrap();
+        assert_eq!((would.moved, tree(&c.root()) == c.before), (4, true));
+        assert!(!c.opts.data.exists() && !c.d.join("hold").join(HELD_DIR).exists());
+
+        let done = c.apply(&unwatched).unwrap();
+        assert_eq!((done.moved, done.bytes), (4, would.bytes), "{way}");
+        assert!(done.left.is_empty(), "{:?}", done.left);
+        assert!(done.bytes >= 35_000);
+        let now = tree(&c.root());
+        let names: Vec<_> = now.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a", "alone", "b", "c", "copies/d"]);
+        let all = held_plans(&c.opts.data);
+        assert_eq!(
+            (all.len(), all[0].files, all[0].state),
+            (1, 4, HeldState::Here)
+        );
+        assert_eq!(all[0].bytes, done.bytes);
+        assert_eq!(done.held, [all[0].folder.clone()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = |p: PathBuf| std::fs::metadata(p).unwrap().mode() & 0o777;
+            // Where a file system has no rights all folders have the same.
+            let base = mode(c.d.join("hold").join(HELD_DIR));
+            let own = mode(c.d.join("hold"));
+            assert!(base == 0o700 || base == own && own != 0o755 || !can_link());
+        }
+        // Once more: all of it is there already.
+        let again = c.apply(&unwatched).unwrap();
+        assert_eq!((again.moved, again.before, again.left.len()), (0, 4, 0));
+        let dry = apply_plan(&c.plan, &dry, &Progress::default()).unwrap();
+        assert_eq!((dry.moved, dry.before), (0, 4));
+
+        // A folder that is gone is made again.
+        std::fs::remove_dir(c.root().join("copies/deeper")).unwrap();
+        let back = c.undo(&unwatched).unwrap();
+        assert_eq!((back.returned, back.left.len()), (4, 0));
+        assert_eq!(tree(&c.root()), c.before, "{way}");
+        // Nothing is left of it.
+        assert!(!c.d.join("hold").join(HELD_DIR).exists());
+        assert!(held_plans(&c.opts.data).is_empty());
+        assert!(c
+            .undo(&unwatched)
+            .unwrap_err()
+            .to_string()
+            .contains("nothing to undo"));
+        // And it can be carried out again.
+        assert_eq!(c.apply(&unwatched).unwrap().moved, 4);
+        c.done();
+    });
+}
+
+#[test]
+fn emptied_what_is_equal_is_gone_for_good() {
+    let c = Case::new("empty");
+    let moved = c.apply(&unwatched).unwrap();
+    let data = &c.opts.data;
+    let dry = empty_held(None, data, true, &Progress::default()).unwrap();
+    assert_eq!((dry.deleted, dry.bytes), (4, moved.bytes));
+    assert_eq!(c.held(), 4);
+    let done = c.empty(&unwatched).unwrap();
+    assert_eq!((done.deleted, done.bytes), (4, moved.bytes));
+    assert!(done.left.is_empty(), "{:?}", done.left);
+    assert!(!c.d.join("hold").join(HELD_DIR).exists());
+    assert_eq!(tree(&c.root()).len(), 5);
+    assert!(held_plans(data).is_empty());
+    // Undo says why there is nothing to bring back.
+    let which = c.plan.to_str().unwrap().to_string();
+    let gone = undo(Some(&which), None, data, &Progress::default());
+    assert!(gone.unwrap_err().to_string().contains("gone for good"));
+    c.done();
+}
+
+/// A program that is stopped dead at any point: nothing is lost, and the next run
+/// takes it up from there.
+fn stopped_at_each_point(
+    label: &str,
+    before: impl Fn(&Case),
+    run: impl Fn(&Case, Watch<'_>) -> Result<(), PlanError>,
+    after: impl Fn(&Case, &str),
+) {
+    each_way(|way| {
+        for point in 0.. {
+            let c = Case::new(label);
+            before(&c);
+            let (count, seen) = (Cell::new(0), RefCell::new(None));
+            // Only this thread asks.
+            struct Here<T>(T);
+            // SAFETY: the watch is called by the thread that made it alone.
+            unsafe impl<T> Sync for Here<T> {}
+            let state = Here((&count, &seen));
+            let watch = move |s: Step, at: &Path| {
+                let Here((count, seen)) = &state;
+                count.set(count.get() + 1);
+                let stop = count.get() == point + 1;
+                if stop {
+                    *seen.borrow_mut() = Some(format!("{s:?} {}", at.display()));
+                }
+                !stop
+            };
+            let ended = run(&c, &watch);
+            let Some(at) = seen.take() else {
+                ended.unwrap();
+                assert!(point > 5, "{point} points alone");
+                c.done();
+                return;
+            };
+            assert_eq!(ended.unwrap_err().to_string(), "stopped");
+            let at = format!("{way}, stopped at {at}");
+            after(&c, &at);
+            c.done();
+        }
+    });
+}
+
+#[test]
+fn a_run_stopped_anywhere_is_taken_up() {
+    stopped_at_each_point(
+        "stop-apply",
+        |_| {},
+        |c, watch| c.apply(watch).map(|_| ()),
+        |c, at| {
+            c.nothing_is_lost(at);
+            let done = c.apply(&unwatched).unwrap();
+            assert!(done.left.is_empty(), "{at}: {:?}", done.left);
+            assert_eq!(done.moved + done.before, 4, "{at}");
+            assert_eq!(c.held(), 4, "{at}");
+            assert_eq!(tree(&c.root()).len(), 5, "{at}");
+            assert_eq!(c.undo(&unwatched).unwrap().returned, 4, "{at}");
+            assert_eq!(tree(&c.root()), c.before, "{at}");
+            assert!(!c.d.join("hold").join(HELD_DIR).exists(), "{at}");
+        },
+    );
+}
+
+#[test]
+fn a_run_stopped_anywhere_can_be_undone_at_once() {
+    stopped_at_each_point(
+        "stop-back",
+        |_| {},
+        |c, watch| c.apply(watch).map(|_| ()),
+        |c, at| {
+            let back = c.undo(&unwatched).unwrap();
+            assert!(back.left.is_empty(), "{at}: {:?}", back.left);
+            assert_eq!(tree(&c.root()), c.before, "{at}");
+            assert!(!c.d.join("hold").join(HELD_DIR).exists(), "{at}");
+        },
+    );
+}
+
+#[test]
+fn an_undo_stopped_anywhere_is_taken_up() {
+    stopped_at_each_point(
+        "stop-undo",
+        |c| assert_eq!(c.apply(&unwatched).unwrap().moved, 4),
+        |c, watch| c.undo(watch).map(|_| ()),
+        |c, at| {
+            c.nothing_is_lost(at);
+            // The last point is after the last file: then nothing is held any more.
+            let _ = c.undo(&unwatched);
+            assert_eq!(tree(&c.root()), c.before, "{at}");
+            assert!(!c.d.join("hold").join(HELD_DIR).exists(), "{at}");
+        },
+    );
+}
+
+#[test]
+fn an_emptying_stopped_anywhere_is_taken_up() {
+    stopped_at_each_point(
+        "stop-empty",
+        |c| assert_eq!(c.apply(&unwatched).unwrap().moved, 4),
+        |c, watch| c.empty(watch).map(|_| ()),
+        |c, at| {
+            let kept = |c: &Case| {
+                let now = tree(&c.root());
+                assert_eq!(now.len(), 5, "{at}");
+                for (name, was) in &now {
+                    assert_eq!(was, &c.before[name], "{at}: {name}");
+                }
+            };
+            kept(c);
+            let _ = c.empty(&unwatched).unwrap();
+            kept(c);
+            assert!(!c.d.join("hold").join(HELD_DIR).exists(), "{at}");
+            assert!(held_plans(&c.opts.data).is_empty(), "{at}");
+        },
+    );
+}
+
+/// What stays is gone, changed, a link or the copy itself - before the run, and
+/// between the look and the move.
+#[test]
+fn without_the_file_that_stays_nothing_moves() {
+    type Change = fn(&Path);
+    let changes: [(Change, &str); 5] = [
+        (|a| std::fs::remove_file(a).unwrap(), "not there any more"),
+        (|a| std::fs::write(a, b"new").unwrap(), "changed"),
+        // As long as before, and another time.
+        (|a| std::fs::write(a, [9; 5_000]).unwrap(), "changed"),
+        (
+            |a| {
+                std::fs::remove_file(a).unwrap();
+                std::fs::create_dir(a).unwrap();
+            },
+            "changed",
+        ),
+        (
+            |a| {
+                let copies = a.with_file_name("copies");
+                std::fs::remove_file(a).unwrap();
+                std::fs::hard_link(copies.join("a"), a).unwrap();
+                std::fs::remove_file(copies.join("deeper/a again")).unwrap();
+                std::fs::hard_link(a, copies.join("deeper/a again")).unwrap();
+            },
+            "kept file itself",
+        ),
+    ];
+    let can_link = can_link();
+    for (nth, (change, why)) in changes.into_iter().enumerate() {
+        if why.starts_with("kept") && !can_link {
+            continue;
+        }
+        // Before the run, and when the intent of the first batch is written.
+        for late in [false, true] {
+            let c = Case::new(&format!("kept-{nth}-{late}"));
+            let a = c.root().join("a");
+            if !late {
+                change(&a);
+            }
+            let once = std::sync::Once::new();
+            let watch = |s: Step, _: &Path| {
+                if late && s == Step::Intended {
+                    // `a` has the second-largest saving: its copies come first or
+                    // in the second batch, and are not moved yet in either.
+                    once.call_once(|| change(&a));
+                }
+                true
+            };
+            let done = c.apply(&watch).unwrap();
+            let left = whys(&done.left);
+            let of_a = left
+                .iter()
+                .filter(|(name, _)| name.contains("/a") || name.ends_with("a again"));
+            let of_a: Vec<_> = of_a.collect();
+            assert_eq!(of_a.len(), 2, "{nth} {late}: {left:?}");
+            assert!(
+                of_a.iter().all(|l| l.1.contains(why)),
+                "{nth} {late}: {left:?}"
+            );
+            assert_eq!(done.moved, 2);
+            for name in ["copies/a", "copies/deeper/a again"] {
+                assert_eq!(std::fs::read(c.root().join(name)).unwrap(), [1; 5_000]);
+            }
+            assert_eq!(c.undo(&unwatched).unwrap().returned, 2);
+            c.done();
+        }
+    }
+}
+
+/// The file that stays goes away with the copy: one file at two paths, which no
+/// number told. It is put back at once.
+#[test]
+fn a_file_seen_at_two_paths_goes_back() {
+    each_way(|way| {
+        let c = Case::new("twopaths");
+        let (b, aside) = (c.root().join("b"), c.d.join("b aside"));
+        let watch = |s: Step, at: &Path| {
+            let is_b = |p: &Path| p.ends_with("copies/b");
+            if s == Step::Moved && is_b(at) {
+                let held = at.components().any(|c| c.as_os_str() == HELD_DIR);
+                let (from, to) = if held { (&b, &aside) } else { (&aside, &b) };
+                std::fs::rename(from, to).unwrap();
+            }
+            true
+        };
+        let done = c.apply(&watch).unwrap();
+        let left = whys(&done.left);
+        // In two steps nobody says when the first one is done.
+        if way == "one step" {
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(left[0].1.contains("put back"), "{left:?}");
+            assert_eq!((done.moved, c.held()), (3, 3));
+            assert_eq!(
+                std::fs::read(c.root().join("copies/b")).unwrap().len(),
+                10_000
+            );
+        }
+        c.undo(&unwatched).unwrap();
+        assert_eq!(tree(&c.root()), c.before);
+        c.done();
+    });
+}
+
+#[test]
+fn a_copy_that_changed_stays() {
+    let c = Case::new("copies");
+    let root = c.root();
+    std::fs::write(root.join("copies/a"), b"new").unwrap();
+    std::fs::remove_file(root.join("copies/deeper/a again")).unwrap();
+    let done = c.apply(&unwatched).unwrap();
+    let mut left = whys(&done.left);
+    left.sort();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left[0].0 == "copies/a" && left[0].1.contains("changed"));
+    assert!(left[1].0.ends_with("a again") && left[1].1.contains("not there"));
+    assert_eq!(std::fs::read(root.join("copies/a")).unwrap(), b"new");
+    c.done();
+}
+
+#[test]
+fn something_new_at_the_old_place_is_never_replaced() {
+    each_way(|_| {
+        let c = Case::new("newthere");
+        c.apply(&unwatched).unwrap();
+        put(&c.root().join("copies/b"), b"mine", 5_000);
+        let back = c.undo(&unwatched).unwrap();
+        assert_eq!(back.returned, 3);
+        let left = whys(&back.left);
+        assert_eq!(left.len(), 1);
+        assert!(
+            left[0].0 == "copies/b" && left[0].1.contains("in its place"),
+            "{left:?}"
+        );
+        assert_eq!(std::fs::read(c.root().join("copies/b")).unwrap(), b"mine");
+        assert_eq!(c.held(), 1);
+        // It comes while the file is on its way.
+        std::fs::remove_file(c.root().join("copies/b")).unwrap();
+        let watch = |s: Step, _: &Path| {
+            if s == Step::Intended {
+                put(&c.root().join("copies/b"), b"mine", 5_000);
+            }
+            true
+        };
+        assert_eq!(c.undo(&watch).unwrap().returned, 0);
+        assert_eq!(c.held(), 1);
+        std::fs::remove_file(c.root().join("copies/b")).unwrap();
+        assert_eq!(c.undo(&unwatched).unwrap().returned, 1);
+        assert_eq!(tree(&c.root()), c.before);
+        c.done();
+    });
+}
+
+#[test]
+fn one_file_or_one_folder_comes_back() {
+    let c = Case::new("single");
+    c.apply(&unwatched).unwrap();
+    let undo = |path: &str| {
+        let path = c.root().join(path);
+        undo(None, Some(&path), &c.opts.data, &Progress::default())
+    };
+    assert_eq!(undo("copies/b").unwrap().returned, 1);
+    assert_eq!(c.held(), 3);
+    assert!(c.root().join("copies/b").exists());
+    assert!(undo("copies/b")
+        .unwrap_err()
+        .to_string()
+        .contains("no file from there"));
+    assert!(undo("nowhere/x").is_err());
+    assert_eq!(undo("copies/deeper").unwrap().returned, 2);
+    assert_eq!(c.held(), 1);
+    assert_eq!(undo("copies").unwrap().returned, 1);
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+/// Emptying reads both: what is not equal any more stays held.
+#[test]
+fn emptying_deletes_only_what_is_equal_now() {
+    let c = Case::new("unequal");
+    c.apply(&unwatched).unwrap();
+    // Changed, gone, and only its time is another one.
+    std::fs::write(c.root().join("a"), [7; 5_000]).unwrap();
+    std::fs::remove_file(c.root().join("b")).unwrap();
+    put(&c.root().join("c"), &[3; 15_000], 9_000);
+    let done = c.empty(&unwatched).unwrap();
+    assert_eq!(done.deleted, 1);
+    let mut left = whys(&done.left);
+    left.sort();
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert!(left[0].1.contains("not equal") && left[2].1.contains("not equal"));
+    assert!(left[1].1.contains("file to keep is not there"), "{left:?}");
+    // They come back whole, and undo says nothing of the one that is gone.
+    let back = c.undo(&unwatched).unwrap();
+    assert_eq!((back.returned, back.left.len()), (3, 0));
+    let now = tree(&c.root());
+    assert_eq!(now["copies/b"], c.before["copies/b"]);
+    assert!(!now.contains_key("copies/deeper/c"));
+    assert!(!c.d.join("hold").join(HELD_DIR).exists());
+    c.done();
+}
+
+#[test]
+fn a_held_file_that_is_the_kept_one_is_not_deleted() {
+    if !can_link() {
+        return;
+    }
+    let c = Case::new("linked");
+    c.apply(&unwatched).unwrap();
+    let held = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let find = |name: &str| {
+        let all = tree(&held);
+        held.join(all.keys().find(|k| k.ends_with(name)).unwrap())
+    };
+    let b = c.root().join("b");
+    std::fs::remove_file(&b).unwrap();
+    std::fs::hard_link(find("copies/b"), &b).unwrap();
+    let done = c.empty(&unwatched).unwrap();
+    let left = whys(&done.left);
+    assert_eq!((done.deleted, left.len()), (3, 1), "{left:?}");
+    assert!(left[0].1.contains("under another name"));
+    assert_eq!(std::fs::read(&b).unwrap().len(), 10_000);
+    c.done();
+}
+
+#[test]
+fn two_runs_at_once_are_one() {
+    let c = Case::new("two");
+    let second = RefCell::new(Vec::new());
+    struct Here<T>(T);
+    // SAFETY: the watch is called by the thread that made it alone.
+    unsafe impl<T> Sync for Here<T> {}
+    let here = Here((&c, &second));
+    let watch = move |s: Step, _: &Path| {
+        let Here((c, second)) = &here;
+        if s == Step::Intended {
+            let all = [
+                c.apply(&unwatched).err(),
+                c.undo(&unwatched).err(),
+                c.empty(&unwatched).err(),
+            ];
+            second.borrow_mut().extend(all);
+            // To look is allowed.
+            assert_eq!(held_plans(&c.opts.data).len(), 1);
+        }
+        true
+    };
+    let done = c.apply(&watch).unwrap();
+    assert_eq!(done.moved, 4);
+    let second = second.into_inner();
+    assert!(second.len() >= 6);
+    for e in second {
+        assert!(e.unwrap().to_string().contains("another diskghost"));
+    }
+    assert_eq!(c.undo(&unwatched).unwrap().returned, 4);
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+#[test]
+fn a_plan_that_is_not_whole_or_not_true_is_refused() {
+    let c = Case::new("notwhole");
+    let text = std::fs::read_to_string(&c.plan).unwrap();
+    let with = |text: &str| {
+        std::fs::write(&c.plan, text).unwrap();
+        c.apply(&unwatched)
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let cut = lines[..lines.len() - 1].join("\n") + "\n";
+    assert!(with(&cut).unwrap_err().to_string().contains("not whole"));
+    // The last line is there, a byte of it is not.
+    assert!(with(text.trim_end())
+        .unwrap_err()
+        .to_string()
+        .contains("not whole"));
+    let mut less = lines.clone();
+    less.remove(1);
+    let less = less.join("\n") + "\n";
+    assert!(with(&less).unwrap_err().to_string().contains("groups"));
+    assert_eq!(tree(&c.root()), c.before);
+    // Paths that lead somewhere else, and a program's file.
+    let wrong = |from: &str, to: &str| {
+        let d = c.root();
+        put(&d.join("steamapps/b"), &[2; 10_000], 1_004);
+        let done = with(&text.replace(from, to)).unwrap();
+        let left = done.left.iter().map(|l| l.why.clone()).collect::<Vec<_>>();
+        c.undo(&unwatched).unwrap();
+        std::fs::remove_dir_all(d.join("steamapps")).unwrap();
+        left
+    };
+    assert!(wrong("root/copies/b", "root/../root/copies/b")[0].contains("no path"));
+    assert!(wrong("root/copies/b", "root/steamapps/b")[0].contains("program"));
+    let held = wrong("root/copies/b", "root/.diskghost-held/b");
+    assert!(held[0].contains("holding folder"), "{held:?}");
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+#[test]
+fn the_holding_folder_is_the_topmost_that_can_be_made() {
+    let c = Case::new("topmost");
+    let (top, folder) = (c.d.clone(), c.root().join("copies/deeper"));
+    let make = || make_topmost(&top, &folder, "p");
+    assert_eq!(make(), Ok(top.join(HELD_DIR).join("p")));
+    NOT_WRITABLE.set(vec![top.clone()]);
+    // It is there from before: nothing has to be made.
+    std::fs::create_dir_all(top.join(HELD_DIR).join("p")).unwrap();
+    assert_eq!(make(), Ok(top.join(HELD_DIR).join("p")));
+    std::fs::remove_dir_all(top.join(HELD_DIR)).unwrap();
+    assert_eq!(make(), Ok(c.root().join(HELD_DIR).join("p")));
+    std::fs::remove_dir_all(c.root().join(HELD_DIR)).unwrap();
+    let all = folder.ancestors().map(Path::to_path_buf);
+    NOT_WRITABLE.set(all.collect());
+    assert_eq!(make(), Err(Why::NoHoldingFolder));
+    // By its own path: on a Mac that is one on the data volume.
+    let mut volumes = Volumes::default();
+    let (_, below) = volumes.of(&c.d.join("hold")).unwrap();
+    NOT_WRITABLE.set(vec![volumes.all[0].1.join(below)]);
+    // Then every copy stays, and is named.
+    let done = c.apply(&unwatched).unwrap();
+    assert_eq!((done.moved, done.left.len()), (0, 4));
+    assert!(done
+        .left
+        .iter()
+        .all(|l| l.why.contains("no holding folder")));
+    assert_eq!(tree(&c.root()), c.before);
+    NOT_WRITABLE.set(Vec::new());
+    // What has its name and is none is not used.
+    std::fs::write(c.d.join("hold").join(HELD_DIR), b"a file").unwrap();
+    let done = c.apply(&unwatched).unwrap();
+    assert!(done.left.len() == 4 && done.left[0].why.contains("somebody else"));
+    #[cfg(unix)]
+    if can_link() {
+        std::fs::remove_file(c.d.join("hold").join(HELD_DIR)).unwrap();
+        std::os::unix::fs::symlink(c.root(), c.d.join("hold").join(HELD_DIR)).unwrap();
+        let done = c.apply(&unwatched).unwrap();
+        assert!(done.left.len() == 4 && done.left[0].why.contains("a link"));
+    }
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+/// The end of the journal as a power cut may leave it.
+#[test]
+fn a_torn_journal_is_read_as_far_as_it_goes() {
+    let c = Case::new("torn");
+    c.apply(&unwatched).unwrap();
+    let journal = PathBuf::from(&held_plans(&c.opts.data)[0].folder).join(JOURNAL);
+    let whole = std::fs::read(&journal).unwrap();
+    let last = whole[..whole.len() - 1].iter().rposition(|b| *b == b'\n');
+    // The last line says what came of the last batch: any part of it can be there.
+    for end in last.unwrap() + 1..whole.len() {
+        std::fs::write(&journal, &whole[..end]).unwrap();
+        assert_eq!(c.apply(&unwatched).unwrap().before, 4, "cut at {end}");
+        let again = std::fs::read(&journal).unwrap();
+        assert!(again.starts_with(&whole[..=last.unwrap()]));
+        assert!(again
+            .split(|b| *b == b'\n')
+            .all(|l| l.is_empty() || l[0] == b'{'));
+    }
+    // Blocks that never came to the disk read as zeros.
+    let mut zeros = whole.clone();
+    zeros[last.unwrap() + 1..].fill(0);
+    std::fs::write(&journal, &zeros).unwrap();
+    assert_eq!(c.apply(&unwatched).unwrap().before, 4);
+    // A line in the middle is no reason to forget those after it: what is in there
+    // is not deleted, and its file is still found.
+    let lines: Vec<&[u8]> = whole.split_inclusive(|b| *b == b'\n').collect();
+    let nth = lines
+        .iter()
+        .position(|l| l.starts_with(b"{\"here\""))
+        .unwrap();
+    let mut broken = lines.concat();
+    let start: usize = lines[..nth].iter().map(|l| l.len()).sum();
+    broken[start + 2] = b'x';
+    std::fs::write(&journal, &broken).unwrap();
+    assert_eq!(c.undo(&unwatched).unwrap().returned, 4);
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+/// A power cut can take back a move the journal already says: the disk is asked.
+#[test]
+fn the_disk_is_believed_before_the_journal() {
+    let c = Case::new("behind");
+    c.apply(&unwatched).unwrap();
+    let held = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let all = tree(&held);
+    let b = all.keys().find(|k| k.ends_with("copies/b")).unwrap();
+    std::fs::rename(held.join(b), c.root().join("copies/b")).unwrap();
+    let again = c.apply(&unwatched).unwrap();
+    assert_eq!((again.moved, again.before), (1, 3));
+    std::fs::rename(held.join(b), c.root().join("copies/b")).unwrap();
+    let back = c.undo(&unwatched).unwrap();
+    assert_eq!((back.returned, back.left.len()), (3, 0));
+    assert_eq!(tree(&c.root()), c.before);
+    assert!(!held.exists());
+    c.done();
+}
+
+/// The data folder is lost, or another machine has the drive: the folder says all.
+#[test]
+fn the_holding_folder_needs_nothing_else() {
+    let c = Case::new("alone");
+    c.apply(&unwatched).unwrap();
+    let folder = held_plans(&c.opts.data)[0].folder.clone();
+    std::fs::remove_dir_all(&c.opts.data).unwrap();
+    std::fs::remove_file(&c.plan).unwrap();
+    let progress = Progress::default();
+    assert!(undo(None, None, &c.opts.data, &progress).is_err());
+    assert!(undo(Some("nobody"), None, &c.opts.data, &progress).is_err());
+    let back = undo(Some(&folder), None, &c.opts.data, &progress).unwrap();
+    assert_eq!(back.returned, 4);
+    assert_eq!(tree(&c.root()), c.before);
+    // By the plan's file: above the folder that was searched.
+    let mut c = Case::of(c.d);
+    c.opts.held_in = Some(c.root());
+    c.apply(&unwatched).unwrap();
+    std::fs::remove_dir_all(&c.opts.data).unwrap();
+    let again = c.apply(&unwatched).unwrap();
+    assert_eq!((again.moved, again.before, again.left.len()), (0, 4, 0));
+    std::fs::remove_dir_all(&c.opts.data).unwrap();
+    let plan = c.plan.to_str().unwrap().to_string();
+    assert_eq!(
+        undo(Some(&plan), None, &c.opts.data, &progress)
+            .unwrap()
+            .returned,
+        4
+    );
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+/// Files the journal does not name are not deleted with the folder.
+#[test]
+fn what_somebody_else_put_there_stays() {
+    let c = Case::new("strange");
+    c.apply(&unwatched).unwrap();
+    let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let strange = folder.join("files/mine");
+    std::fs::write(&strange, b"mine").unwrap();
+    assert_eq!(c.empty(&unwatched).unwrap().deleted, 4);
+    assert_eq!(std::fs::read(&strange).unwrap(), b"mine");
+    c.done();
+}
+
+#[test]
+fn odd_names_come_back_as_they_were() {
+    let d = tmpdir("held-odd");
+    let mut deep = d.join("root");
+    // Each its own name: on a network drive the same ones over and over are a loop.
+    for n in 0.. {
+        deep.push(format!("a folder with a long name {n}"));
+        if deep.as_os_str().len() > 330 {
+            break;
+        }
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    names.extend(["dot.", "space ", "ünï ☃ 名", "x"].map(Into::into));
+    #[cfg(windows)]
+    names.push(std::os::windows::ffi::OsStringExt::from_wide(&[
+        0x61, 0xD800,
+    ]));
+    #[cfg(target_os = "linux")]
+    names.push(std::os::unix::ffi::OsStringExt::from_vec(vec![0x61, 0xFF]));
+    let mut made = 0;
+    for name in &names {
+        made += u64::from(std::fs::write(deep.join(name), b"the same").is_ok());
+    }
+    std::fs::write(d.join("root/k"), b"the same").unwrap();
+    let c = Case::of(d);
+    let done = c.apply(&unwatched).unwrap();
+    assert_eq!((done.moved, done.left.len()), (made, 0), "{:?}", done.left);
+    assert_eq!(tree(&c.root()).len(), 1);
+    // The names in the journal lead back.
+    std::fs::remove_dir_all(c.root().join("a folder with a long name 0")).unwrap();
+    assert_eq!(c.undo(&unwatched).unwrap().returned, made);
+    for name in &names {
+        if c.before.len() as u64 == names.len() as u64 + 1 {
+            assert_eq!(std::fs::read(deep.join(name)).unwrap(), b"the same");
+        }
+    }
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+/// Two names of one copy, and one of another that has a name elsewhere.
+#[test]
+fn a_copy_with_several_names_is_moved_with_them() {
+    let d = tmpdir("held-names");
+    let of = |name: &str| d.join("root").join(name);
+    put(&of("k"), &[1; 20_000], 1);
+    put(&of("one"), &[1; 20_000], 2);
+    put(&of("two"), &[1; 20_000], 3);
+    if links(&d) {
+        std::fs::hard_link(of("one"), of("one again")).unwrap();
+        std::fs::hard_link(of("two"), d.join("elsewhere")).unwrap();
+        let c = Case::of(d.clone());
+        let done = c.apply(&unwatched).unwrap();
+        assert_eq!((done.moved, done.left.len()), (3, 0), "{:?}", done.left);
+        // Only the first one's space comes free.
+        assert!((20_000..40_000).contains(&done.bytes), "{}", done.bytes);
+        assert_eq!(held_plans(&c.opts.data)[0].bytes, done.bytes);
+        c.undo(&unwatched).unwrap();
+        assert_eq!(tree(&c.root()), c.before);
+        let id = |p: PathBuf| look(&p).unwrap().id;
+        assert_eq!(id(of("one")), id(of("one again")));
+        assert_eq!(id(of("two")), id(d.join("elsewhere")));
+        c.apply(&unwatched).unwrap();
+        assert_eq!(c.empty(&unwatched).unwrap().bytes, done.bytes);
+        assert_eq!(std::fs::read(d.join("elsewhere")).unwrap(), [1; 20_000]);
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_of_somebody_else_is_not_used() {
+    let d = tmpdir("held-owner");
+    assert!(is_ours(&d));
+    // Windows' own folder is that of its installer.
+    let windows = std::env::var_os("SystemRoot").unwrap();
+    assert!(!is_ours(Path::new(&windows)));
+    assert!(!is_ours(&d.join("nowhere")));
+    std::fs::remove_dir_all(&d).ok();
+}

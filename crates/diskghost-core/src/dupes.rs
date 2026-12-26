@@ -306,7 +306,7 @@ impl HashCache {
 
 /// Put `bytes` in the place of the file `path` in one step: written beside it
 /// under a name no other saving uses, brought to the disk, then renamed.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()

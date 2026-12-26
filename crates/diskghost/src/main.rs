@@ -51,6 +51,7 @@ fn with_progress<T>(job: impl FnOnce(&Progress) -> T) -> T {
                     human_size(p.bytes()),
                     human_size(p.total_bytes())
                 ),
+                phase::HELD => eprint!("\r  {} / {} files…   ", p.files(), p.total_files()),
                 _ => eprint!(
                     "\r  working… {} files, {}   ",
                     p.files(),
@@ -207,6 +208,13 @@ enum Command {
     /// Write a clean-up plan: which copies of a file go, which one stays, and how
     /// much that frees. Changes nothing.
     Plan(cleanup::PlanArgs),
+    /// Carry a clean-up plan out: move the copies that are to go into a holding
+    /// folder on their own drive. Frees nothing yet. Dry-run by default.
+    Apply(cleanup::ApplyArgs),
+    /// Bring files back from a holding folder to where they were.
+    Undo(cleanup::UndoArgs),
+    /// List what waits in holding folders, or empty them for good.
+    Held(cleanup::HeldArgs),
     /// Delete a file or folder — permanently, or to the OS trash. Dry-run by default.
     Rm {
         /// File or directory to remove.
@@ -559,6 +567,9 @@ fn main() -> ExitCode {
             }
         }
         Command::Plan(args) => return cleanup::plan(args, cli.json),
+        Command::Apply(args) => return cleanup::apply(args, cli.json),
+        Command::Undo(args) => return cleanup::undo(args, cli.json),
+        Command::Held(args) => return cleanup::held(args, cli.json),
         Command::Rm { path, trash, apply } => {
             if !path.exists() {
                 eprintln!("error: no such path: {}", path.display());
