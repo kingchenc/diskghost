@@ -60,6 +60,39 @@ fn a_plan_is_written_and_nothing_changed() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `dupes --reclaim` lets the same file stay as a plan does.
+#[test]
+fn what_is_named_as_a_copy_goes_first() {
+    let d = scratch("original");
+    for name in ["a - Kopie.bin", "a.bin"] {
+        std::fs::write(d.join("root/copies").join(name), [7; 80_000]).unwrap();
+    }
+    let plan = ["plan", "root", "-o", "p.jsonl", "--min-mb", "0"];
+    assert!(run(&d, &plan).status.success());
+    let text_of = std::fs::read_to_string(d.join("p.jsonl")).unwrap();
+    let largest = text_of.lines().nth(1).unwrap();
+    let group: serde_json::Value = serde_json::from_str(largest).unwrap();
+    let kept = group["keep"][0]["path"].as_str().unwrap();
+    assert!(kept.ends_with("copies/a.bin"), "{kept}");
+    let out = run(
+        &d,
+        &[
+            "dupes",
+            "root",
+            "--min-mb",
+            "0",
+            "--reclaim",
+            "delete",
+            "--apply",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(d.join("root/copies/a.bin").exists());
+    assert!(!d.join("root/copies/a - Kopie.bin").exists());
+    assert!(d.join("root/one").exists() && !d.join("root/copies/one").exists());
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn the_ignore_list_is_kept_and_gone_by() {
     let d = scratch("ignore");

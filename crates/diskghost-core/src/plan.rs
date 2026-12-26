@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::careful::{look, Facts, FileId, Seen, Why};
 use crate::dupes::{compare, thrown_away, without_thrown_away, Cand, Comparing};
 use crate::ignore::LeftOut;
+use crate::original::named_as_copies;
 use crate::volume::{readable, Volume, Volumes};
 use crate::walk::walk;
 use crate::{format_timestamp, phase, HashCache, NotEntered, Options, Progress};
@@ -67,13 +68,38 @@ pub(crate) fn failed(what: impl std::fmt::Display, why: impl std::fmt::Display) 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Keep {
-    /// The one with the shortest path.
+    /// The likely original: not one in the user's Downloads folder, nor one named as
+    /// a copy of another; of what is left the one with the shortest path.
     #[default]
+    Original,
+    /// The one with the shortest path.
     Shortest,
     /// The one changed longest ago.
     Oldest,
     /// The one changed last.
     Newest,
+}
+
+/// How [`Keep`] puts the files of a group in order: the first of them stays.
+pub(crate) type Rank = (u64, bool, bool, usize, String);
+
+impl Keep {
+    pub(crate) fn rank(self, downloaded: bool, copied: bool, time: u64, shown: String) -> Rank {
+        let original = self == Keep::Original;
+        let first = match self {
+            Keep::Original | Keep::Shortest => 0,
+            Keep::Oldest => time,
+            Keep::Newest => u64::MAX - time,
+        };
+        let long = shown.chars().count();
+        (
+            first,
+            original && downloaded,
+            original && copied,
+            long,
+            shown,
+        )
+    }
 }
 
 /// What a plan is made of.
@@ -85,6 +111,9 @@ pub struct PlanOptions {
     /// Every copy below the first of these folders that has any stays. Where none
     /// has one, `keep` says it.
     pub keep_in: Vec<PathBuf>,
+    /// The user's Downloads folder, for [`Keep::Original`]. Asked of the system where
+    /// it is not said.
+    pub downloads: Option<PathBuf>,
     /// What is searched. Links are never followed, whatever this says.
     pub walk: Options,
 }
@@ -291,6 +320,9 @@ pub struct PlanHead {
     pub keep: Keep,
     #[serde(default)]
     pub keep_in: Vec<Place>,
+    /// The user's Downloads folder, where some of it was searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<Place>,
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -542,6 +574,7 @@ fn write_watched(
             .zip(&search.keep_in)
             .map(|(r, at)| at.place(r))
             .collect(),
+        downloads: search.downloads.as_ref().map(|(own, at)| at.place(own)),
         exclude: opts.walk.exclude.clone(),
     };
     out.line(&head)?;
@@ -689,6 +722,8 @@ struct Search<'a> {
     folders: Vec<Folder>,
     roots: Vec<At>,
     keep_in: Vec<At>,
+    /// With its own path.
+    downloads: Option<(PathBuf, At)>,
     skipped: u64,
     not_entered: Vec<NotEntered>,
     ignored: Option<LeftOut>,
@@ -702,6 +737,7 @@ impl<'a> Search<'a> {
             let (volume, below) = volumes.of(own).map_err(|e| failed(folder.display(), e))?;
             Ok(At { volume, below })
         };
+        let own_roots = roots;
         let roots = roots.iter().map(|r| at(r, r)).collect::<Result<_, _>>()?;
         let mut keep_in = Vec::new();
         for folder in &opts.keep_in {
@@ -711,6 +747,21 @@ impl<'a> Search<'a> {
             }
             keep_in.push(at(folder, &own)?);
         }
+        let downloads = match &opts.downloads {
+            Some(folder) => std::fs::canonicalize(folder).ok(),
+            None => crate::original::downloads(),
+        };
+        let downloads = downloads.and_then(|own| {
+            let known = volumes.all.len();
+            let (volume, below) = volumes.of(&own).ok()?;
+            let near = |r: &PathBuf| r.starts_with(&own) || own.starts_with(r);
+            if volume as usize == known && !own_roots.iter().any(near) {
+                // Of a drive that is not searched.
+                volumes.all.pop();
+                return None;
+            }
+            Some((own, At { volume, below }))
+        });
         Ok(Search {
             opts,
             walk: Options {
@@ -721,6 +772,7 @@ impl<'a> Search<'a> {
             folders: Vec::new(),
             roots,
             keep_in,
+            downloads,
             skipped: 0,
             not_entered: Vec::new(),
             ignored: None,
@@ -965,18 +1017,20 @@ impl<'a> Search<'a> {
             .iter()
             .find(|at| every().any(|(_, n)| below(at, n)));
         let shown = |n: &Name| readable(&self.path(n));
-        let rank = |&(i, n): &(usize, &Name)| {
-            let time = group.copies[i].facts.modified;
-            let first = match self.opts.keep {
-                Keep::Shortest => 0,
-                Keep::Oldest => time,
-                Keep::Newest => u64::MAX - time,
-            };
-            let shown = shown(n);
-            (first, shown.chars().count(), shown)
+        let name = |(_, n): (usize, &Name)| n.name.to_string_lossy().into_owned();
+        let mut copied = match self.opts.keep {
+            Keep::Original => named_as_copies(&every().map(name).collect::<Vec<_>>()),
+            _ => Vec::new(),
         };
-        let (chosen, best) = every()
-            .filter(|(_, n)| kept_in.is_none_or(|at| below(at, n)))
+        copied.resize(every().count(), false);
+        let rank = |&((i, n), copied): &((usize, &Name), bool)| {
+            let downloaded = self.downloads.as_ref().is_some_and(|(_, at)| below(at, n));
+            let time = group.copies[i].facts.modified;
+            self.opts.keep.rank(downloaded, copied, time, shown(n))
+        };
+        let ((chosen, best), _) = every()
+            .zip(copied)
+            .filter(|((_, n), _)| kept_in.is_none_or(|at| below(at, n)))
             .min_by_key(rank)?;
         let in_there = |c: &Copy| kept_in.is_some_and(|at| c.names.iter().any(|n| below(at, n)));
         let file = |i: usize, n: &Name, why| {

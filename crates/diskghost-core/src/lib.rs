@@ -39,6 +39,7 @@ mod listing;
 mod mft;
 mod mounts;
 mod names;
+mod original;
 mod owner;
 mod plan;
 mod preview;
@@ -60,6 +61,7 @@ pub use held::{
 };
 pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
 pub use mounts::{mounts, Mount};
+pub use original::Originals;
 pub use plan::{
     write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
     PlanSummary, Stays,

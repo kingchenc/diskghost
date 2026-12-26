@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use diskghost_core::{
     diff, du, find_duplicates_cached, format_timestamp, held_left_out, human_delta, human_size,
     phase, reclaim, remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport,
-    HashCache, HeldLeftOut, Kind, LeftOut, NotEntered, Options, Progress, Query, Reason,
+    HashCache, HeldLeftOut, Kind, LeftOut, NotEntered, Options, Originals, Progress, Query, Reason,
     ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot,
     HASH_SAVE_INTERVAL,
 };
@@ -197,7 +197,8 @@ enum Command {
         min_mb: u64,
         #[command(flatten)]
         walk: WalkArgs,
-        /// Reclaim redundant copies (one file per group is always kept).
+        /// Reclaim redundant copies. One file per group is always kept: the likely
+        /// original, as with `plan --keep original`.
         /// Nothing is changed unless you also pass --apply.
         #[arg(long, value_enum)]
         reclaim: Option<ReclaimArg>,
@@ -998,7 +999,7 @@ fn print_dupes(groups: &[DupGroup]) {
     }
 }
 
-/// Reclaim space across all groups, keeping the first file of each group.
+/// Reclaim space across all groups, keeping the likely original of each.
 fn run_reclaim(
     root: &Path,
     groups: &[DupGroup],
@@ -1012,12 +1013,15 @@ fn run_reclaim(
         left: Vec::new(),
         dry_run,
     };
+    let originals = Originals::below(root);
     for g in groups {
         if g.files.len() < 2 {
             continue;
         }
-        let copies: Vec<Seen> = (1..g.files.len()).map(|i| g.seen(i)).collect();
-        let report = reclaim(root, &g.seen(0), &copies, g.size, action, dry_run);
+        let kept = originals.of(&g.files);
+        let copies = (0..g.files.len()).filter(|i| *i != kept);
+        let copies: Vec<Seen> = copies.map(|i| g.seen(i)).collect();
+        let report = reclaim(root, &g.seen(kept), &copies, g.size, action, dry_run);
         total.removed += report.removed;
         total.reclaimed += report.reclaimed;
         total.errors.extend(report.errors);

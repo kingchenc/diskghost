@@ -130,7 +130,7 @@ function dupesFollow() {
 function foundIt(j, found) {
   j.found = found;
   j.notEntered = found.not_entered;
-  j.choose = { sort: "saves" };
+  j.choose = { sort: "saves", asPlanned: j.kind === "plan" };
   j.outcome = null;
   j.sifted = null;
 }

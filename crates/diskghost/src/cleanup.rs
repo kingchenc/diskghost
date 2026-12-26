@@ -27,7 +27,7 @@ pub struct PlanArgs {
     #[arg(long, default_value_t = 1)]
     min_mb: u64,
     /// Which copy of a file stays.
-    #[arg(long, value_enum, default_value_t = KeepArg::Shortest)]
+    #[arg(long, value_enum, default_value_t = KeepArg::Original)]
     keep: KeepArg,
     /// Copies in this folder stay, all of them (repeatable: the first folder that
     /// has any copy counts). Where none has one, --keep says which stays.
@@ -60,6 +60,9 @@ pub struct PlanArgs {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum KeepArg {
+    /// The likely original: not one in your Downloads folder, nor one named as a copy
+    /// of another ("a (1).jpg" beside "a.jpg"), then the one with the shortest path.
+    Original,
     /// The one with the shortest path.
     Shortest,
     /// The one changed longest ago.
@@ -71,6 +74,7 @@ enum KeepArg {
 impl From<KeepArg> for Keep {
     fn from(k: KeepArg) -> Keep {
         match k {
+            KeepArg::Original => Keep::Original,
             KeepArg::Shortest => Keep::Shortest,
             KeepArg::Oldest => Keep::Oldest,
             KeepArg::Newest => Keep::Newest,
@@ -97,6 +101,7 @@ pub fn plan(args: PlanArgs, json: bool) -> ExitCode {
         min_size: args.min_mb.saturating_mul(1024 * 1024),
         keep: args.keep.into(),
         keep_in: args.keep_in,
+        downloads: None,
         walk: Options {
             exclude: args.exclude,
             ignore,
