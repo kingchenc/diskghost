@@ -110,6 +110,8 @@ const WAIT_MOST: usize = if cfg!(test) { 64 } else { 1 << 17 };
 struct Room {
     waiting: Mutex<Waiting>,
     freed: Condvar,
+    #[cfg(test)]
+    order: tests::Order,
 }
 
 #[derive(Default)]
@@ -278,9 +280,21 @@ fn walk_in(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) {
+    walk_into(&Room::default(), root, real, opts, bounds, progress, sink)
+}
+
+/// [`walk_in`], with the room its batches wait in.
+fn walk_into(
+    room: &Room,
+    root: &Path,
+    real: PathBuf,
+    opts: &Options,
+    bounds: &Bounds,
+    progress: &Progress,
+    sink: &mut dyn FnMut(Batch),
+) {
     let threads = crate::disk::listers(opts.threads, root);
     let (tx, rx) = mpsc::channel();
-    let room = Room::default();
     let ctx = Ctx {
         root,
         rules: Rules::new(root, opts),
@@ -289,7 +303,7 @@ fn walk_in(
         bounds,
         progress,
         tx,
-        room: &room,
+        room,
         seen: Mutex::default(),
         links: Mutex::default(),
     };
@@ -318,7 +332,7 @@ fn walk_in(
             }
             // `ctx` (and with it the sender) drops here, ending the receiver loop.
         });
-        let taking = Taking(&room);
+        let taking = Taking(room);
         for batch in rx {
             taking.0.leave(batch.entries());
             sink(batch);
@@ -354,6 +368,8 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: Dir) {
             ..Batch::new(dir.path)
         },
     };
+    #[cfg(test)]
+    let _passed = ctx.room.order.turn(b.dir == ctx.root);
     ctx.room.enter(b.entries());
     let _ = ctx.tx.send(b);
 }
@@ -1015,10 +1031,43 @@ mod tests {
         assert!(dirs.iter().any(|d| d == "Users"));
     }
 
-    /// A caller that is slower than the walk: it waits, and nothing is lost.
-    #[test]
-    fn what_waits_for_a_slow_caller_is_bounded() {
-        let d = tmpdir("slow");
+    /// Which batch is the first to be handed over, the root's or a folder's below it:
+    /// that hangs on which thread is faster, so a test says it. Else nobody waits.
+    #[derive(Default)]
+    pub(super) struct Order {
+        root_first: Option<bool>,
+        begun: Mutex<bool>,
+        go: Condvar,
+    }
+
+    /// The first is handed over when this goes.
+    pub(super) struct Passed<'a>(&'a Order);
+
+    impl Order {
+        pub(super) fn turn(&self, root: bool) -> Passed<'_> {
+            if self.root_first == Some(!root) {
+                let begun = self.begun.lock().unwrap();
+                drop(self.go.wait_while(begun, |begun| !*begun).unwrap());
+            }
+            Passed(self)
+        }
+    }
+
+    impl Drop for Passed<'_> {
+        fn drop(&mut self) {
+            if self.0.root_first.is_some() {
+                *self.0.begun.lock().unwrap() = true;
+                self.0.go.notify_all();
+            }
+        }
+    }
+
+    /// A walk over 100 folders of 4 files by 2 threads, whose caller has taken one batch
+    /// and takes no more until the room is full. It always gets full, whichever batch
+    /// that was: the root's has 101 entries, the others 500, and the room 64. The room is
+    /// full with the batch that fills it, so at least one thread waits or will.
+    fn walk_until_full(name: &str, root_first: bool, mut then: impl FnMut(Batch, &Progress)) {
+        let d = tmpdir(name);
         for i in 0..400 {
             write(&d.join(format!("{}/{i}.bin", i % 100)));
         }
@@ -1027,43 +1076,55 @@ mod tests {
             threads: Some(2),
             ..Options::default()
         };
-        let (mut taken, mut most) = (0, 0);
-        walk_in(&d, d.clone(), &opts, &bounds, &progress, &mut |b| {
-            if taken == 0 {
-                // The walk goes on until there is no room for it.
-                while progress.files() < 40 {
+        let room = Room {
+            order: Order {
+                root_first: Some(root_first),
+                ..Order::default()
+            },
+            ..Room::default()
+        };
+        let mut first = true;
+        walk_into(&room, &d, d.clone(), &opts, &bounds, &progress, &mut |b| {
+            if std::mem::take(&mut first) {
+                assert_eq!(b.dir == d, root_first);
+                while room.lock().entries < WAIT_MOST {
                     std::thread::yield_now();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            taken += b.files.len() as u64;
-            most = most.max(progress.files().saturating_sub(taken));
+            then(b, &progress);
         });
-        assert_eq!(taken, 400);
-        // What waits, and the folder each of the two has just listed.
-        assert!(most <= WAIT_MOST as u64 + 2 * 5, "{most} waited");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A caller that is slower than the walk: it waits, and nothing is lost.
+    #[test]
+    fn what_waits_for_a_slow_caller_is_bounded() {
+        for root_first in [true, false] {
+            let (mut taken, mut most) = (0, 0);
+            walk_until_full("slow", root_first, |b, progress| {
+                if taken == 0 {
+                    // Without a bound the walk would go on now.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                taken += b.files.len() as u64;
+                most = most.max(progress.files().saturating_sub(taken));
+            });
+            assert_eq!(taken, 400);
+            // What waits, and the folder each of the two has just listed.
+            assert!(most <= WAIT_MOST as u64 + 2 * 5, "{most} waited");
+        }
     }
 
     /// One that fails does not leave the walk waiting for it.
     #[test]
     fn a_caller_that_fails_ends_the_walk() {
-        let d = tmpdir("fails");
-        for i in 0..400 {
-            write(&d.join(format!("{}/{i}.bin", i % 100)));
-        }
-        let (progress, bounds) = (Progress::default(), Bounds::with_network(&[], false));
-        let opts = Options::default();
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            walk_in(&d, d.clone(), &opts, &bounds, &progress, &mut |_| {
-                while progress.files() < 40 {
-                    std::thread::yield_now();
-                }
-                panic!("on purpose");
+        for root_first in [true, false] {
+            let failed = std::panic::catch_unwind(|| {
+                walk_until_full("fails", root_first, |_, _| panic!("on purpose"));
             });
-        }));
-        assert!(failed.is_err());
-        std::fs::remove_dir_all(&d).ok();
+            let why = failed.unwrap_err();
+            assert_eq!(why.downcast_ref(), Some(&"on purpose"));
+        }
     }
 
     #[test]
