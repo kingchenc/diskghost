@@ -123,6 +123,15 @@ struct Waiting {
     entries: usize,
     /// Nobody takes any more.
     closed: bool,
+    /// How many found no room and were not called since.
+    #[cfg(test)]
+    standing: usize,
+}
+
+impl Waiting {
+    fn full(&self) -> bool {
+        self.entries >= WAIT_MOST && !self.closed
+    }
 }
 
 impl Room {
@@ -133,8 +142,10 @@ impl Room {
     /// Wait until there is room, and take it. A batch is never cut, so the last one in
     /// may take more than there is.
     fn enter(&self, entries: usize) {
-        let full = |w: &mut Waiting| w.entries >= WAIT_MOST && !w.closed;
-        let waiting = self.freed.wait_while(self.lock(), full);
+        let waiting = self.lock();
+        #[cfg(test)]
+        let waiting = tests::counted(waiting);
+        let waiting = self.freed.wait_while(waiting, |w| w.full());
         waiting.unwrap_or_else(|e| e.into_inner()).entries += entries;
     }
 
@@ -144,6 +155,10 @@ impl Room {
         waiting.entries -= entries;
         // Once for all of them, and not for each batch.
         if before >= WAIT_MOST / 2 && waiting.entries < WAIT_MOST / 2 {
+            #[cfg(test)]
+            {
+                waiting.standing = 0;
+            }
             self.freed.notify_all();
         }
     }
@@ -343,6 +358,8 @@ fn walk_into(
         });
         let taking = Taking(room);
         for batch in rx {
+            #[cfg(test)]
+            room.before_taking();
             taking.0.leave(batch.entries());
             sink(batch);
         }
@@ -378,7 +395,7 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: Dir) {
         },
     };
     #[cfg(test)]
-    let _passed = ctx.room.order.turn(b.dir == ctx.root);
+    let _passed = ctx.room.turn(b.dir == ctx.root);
     ctx.room.enter(b.entries());
     let _ = ctx.tx.send(b);
 }
@@ -882,6 +899,7 @@ pub(crate) fn modified_ns(meta: &std::fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     /// A folder that goes with the test, also where that fails or ends early.
     struct Folder(PathBuf);
@@ -1131,42 +1149,83 @@ mod tests {
         assert!(dirs.iter().any(|d| d == "Users"));
     }
 
-    /// Which batch is the first to be handed over, the root's or a folder's below it:
-    /// that hangs on which thread is faster, so a test says it. Else nobody waits.
+    /// Who is the first to hand its batch over: that hangs on which thread is faster, so
+    /// a test says it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum First {
+        Root,
+        Folder,
+        /// So many folders that the room is full. Then the root comes, and the caller
+        /// takes nothing before both threads stand at the door.
+        Full,
+    }
+
+    /// What is in the folder of `walk_until_full`: 100 folders of 4 files and itself.
+    const ALL: usize = 100 * 5 + 101;
+
+    const ORDERS: [First; 3] = [First::Root, First::Folder, First::Full];
+
+    /// Where no test says it, nobody waits.
     #[derive(Default)]
     pub(super) struct Order {
-        root_first: Option<bool>,
-        begun: Mutex<bool>,
-        go: Condvar,
+        first: Option<First>,
+        passed: AtomicBool,
+        taken: AtomicBool,
     }
 
     /// The first is handed over when this goes.
     pub(super) struct Passed<'a>(&'a Order);
 
-    impl Order {
-        pub(super) fn turn(&self, root: bool) -> Passed<'_> {
-            if self.root_first == Some(!root) {
-                let begun = self.begun.lock().unwrap();
-                drop(self.go.wait_while(begun, |begun| !*begun).unwrap());
-            }
-            Passed(self)
+    impl Drop for Passed<'_> {
+        fn drop(&mut self) {
+            self.0.passed.store(true, Ordering::Release);
         }
     }
 
-    impl Drop for Passed<'_> {
-        fn drop(&mut self) {
-            if self.0.root_first.is_some() {
-                *self.0.begun.lock().unwrap() = true;
-                self.0.go.notify_all();
+    /// One more stands at the door, if there is no room.
+    pub(super) fn counted(mut waiting: MutexGuard<'_, Waiting>) -> MutexGuard<'_, Waiting> {
+        waiting.standing += usize::from(waiting.full());
+        waiting
+    }
+
+    fn wait_until(so: impl Fn() -> bool) {
+        while !so() {
+            std::thread::yield_now();
+        }
+    }
+
+    impl Room {
+        pub(super) fn turn(&self, root: bool) -> Passed<'_> {
+            match self.order.first {
+                Some(First::Full) if root => {
+                    wait_until(|| self.lock().entries >= WAIT_MOST);
+                }
+                Some(first) if first != First::Full && root != (first == First::Root) => {
+                    wait_until(|| self.order.passed.load(Ordering::Acquire));
+                }
+                _ => {}
+            }
+            Passed(&self.order)
+        }
+
+        pub(super) fn before_taking(&self) {
+            let first = !self.order.taken.swap(true, Ordering::Relaxed);
+            if first && self.order.first == Some(First::Full) {
+                wait_until(|| {
+                    let waiting = self.lock();
+                    waiting.standing == 2 || waiting.entries == ALL
+                });
             }
         }
     }
 
     /// A walk over 100 folders of 4 files by 2 threads, whose caller has taken one batch
-    /// and takes no more until the room is full. It always gets full, whichever batch
-    /// that was: the root's has 101 entries, the others 500, and the room 64. The room is
-    /// full with the batch that fills it, so at least one thread waits or will.
-    fn walk_until_full(name: &str, root_first: bool, mut then: impl FnMut(Batch, &Progress)) {
+    /// and takes no more until a thread stands at the door, which only the caller can
+    /// open. One always comes to stand there, whoever was first: the root has 101
+    /// entries, the others have 500, and the room 64. That the room is full is no such
+    /// thing: it can have been before the first was taken, and has 60 from then on.
+    /// Without a bound nobody stands there: then all is waiting, and that is seen.
+    fn walk_until_full(name: &str, first: First, mut then: impl FnMut(Batch, &Progress)) {
         let d = tmpdir(name);
         for i in 0..400 {
             write(&d.join(format!("{}/{i}.bin", i % 100)));
@@ -1178,18 +1237,19 @@ mod tests {
         };
         let room = Room {
             order: Order {
-                root_first: Some(root_first),
+                first: Some(first),
                 ..Order::default()
             },
             ..Room::default()
         };
-        let mut first = true;
+        let mut begun = false;
         walk_into(&room, &d, d.clone(), &opts, &bounds, &progress, &mut |b| {
-            if std::mem::take(&mut first) {
-                assert_eq!(b.dir == *d, root_first);
-                while room.lock().entries < WAIT_MOST {
-                    std::thread::yield_now();
-                }
+            if !std::mem::replace(&mut begun, true) {
+                assert_eq!(b.dir == *d, first == First::Root);
+                wait_until(|| {
+                    let waiting = room.lock();
+                    waiting.standing > 0 || waiting.entries + b.entries() == ALL
+                });
             }
             then(b, &progress);
         });
@@ -1198,9 +1258,9 @@ mod tests {
     /// A caller that is slower than the walk: it waits, and nothing is lost.
     #[test]
     fn what_waits_for_a_slow_caller_is_bounded() {
-        for root_first in [true, false] {
+        for first in ORDERS {
             let (mut taken, mut most) = (0, 0);
-            walk_until_full("slow", root_first, |b, progress| {
+            walk_until_full("slow", first, |b, progress| {
                 if taken == 0 {
                     // Without a bound the walk would go on now.
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1217,9 +1277,9 @@ mod tests {
     /// One that fails does not leave the walk waiting for it.
     #[test]
     fn a_caller_that_fails_ends_the_walk() {
-        for root_first in [true, false] {
+        for first in ORDERS {
             let failed = std::panic::catch_unwind(|| {
-                walk_until_full("fails", root_first, |_, _| panic!("on purpose"));
+                walk_until_full("fails", first, |_, _| panic!("on purpose"));
             });
             let why = failed.unwrap_err();
             assert_eq!(why.downcast_ref(), Some(&"on purpose"));

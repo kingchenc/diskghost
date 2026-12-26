@@ -494,6 +494,15 @@ fn what_was_learned_last_does_not_vanish() {
     std::fs::write(&more, &two[..two.len() - 1]).unwrap();
     assert!(!damaged());
     assert_eq!(find(), (1, 0));
+    // The next scan says what lies there, also where it finds nothing new: from then on
+    // the second piece is missed too.
+    let ((one, said), two) = begin();
+    std::fs::write(&about, &said).unwrap();
+    c.scan(&c.root, &Options::default());
+    assert_eq!(std::fs::read(&more).unwrap(), two);
+    std::fs::write(&more, &one).unwrap();
+    assert!(damaged());
+    assert_eq!(find(), (0, 1));
     // What a search has read is written down the same way.
     begin();
     let (plan, opts) = (c.d.join("plan"), PlanOptions::default());
