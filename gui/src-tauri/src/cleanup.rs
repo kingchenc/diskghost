@@ -431,14 +431,25 @@ pub async fn ignore_list(app: tauri::AppHandle) -> Result<Vec<Entry>, String> {
     blocking(move || entries(&data_dir(&app)?)).await
 }
 
+/// The list, and what was put on it as it stands there.
+#[derive(Serialize)]
+pub struct Added {
+    what: String,
+    entries: Vec<Entry>,
+}
+
 /// Put a path or a pattern on the list, as somebody wrote it.
 #[tauri::command]
-pub async fn ignore_add(app: tauri::AppHandle, what: String) -> Result<Vec<Entry>, String> {
+pub async fn ignore_add(app: tauri::AppHandle, what: String) -> Result<Added, String> {
     blocking(move || {
         let data = data_dir(&app)?;
-        let new = Ignored::of(what.trim()).map_err(text)?;
+        let new = Ignored::of_whole(what.trim()).map_err(text)?;
+        // The page has the words for it.
+        let new = new.ok_or("not whole")?;
+        let what = new.what.clone();
         IgnoreList::change(&data, |list| Ok(list.add(new))).map_err(text)?;
-        entries(&data)
+        let entries = entries(&data)?;
+        Ok(Added { what, entries })
     })
     .await
 }

@@ -349,6 +349,9 @@ async function told(j, name, args) {
 const turn = (j, which, on) => told(j, "switch_dupes", { which, on });
 const letStay = (j, which) => told(j, "keep_dupe", { which });
 
+// A path or a pattern has to say where it begins: nobody knows the app's folder.
+const ignoreErr = (e) => (errText(e) === "not whole" ? t("ignoreNotWhole") : errText(e));
+
 // What can be done with a file and the folders above it.
 function fileMenu(j, r) {
   const dlg = $("menu-dlg");
@@ -382,7 +385,7 @@ function fileMenu(j, r) {
         el("div", { class: "menurow" }, act(`🙈 ${t("ignoreFile")}`, () => ignore({ up: null })))),
       section(t("ignorePattern"), el("div", { class: "desc", text: t("ignorePatternD") }),
         el("div", { class: "addrow" }, pattern, act(`🙈 ${t("ignoreIt")}`, async () => {
-          try { await invoke("ignore_add", { what: pattern.value }); await ignored(pattern.value); } catch (e) { status(errText(e), true); }
+          try { await ignored((await invoke("ignore_add", { what: pattern.value })).what); } catch (e) { status(ignoreErr(e), true); }
         }))))));
   dlg.showModal();
 }
@@ -639,11 +642,12 @@ function ignoreSection() {
       el("button", { type: "button", class: "del", title: t("ignoreOff"), "aria-label": `${t("ignoreOff")}: ${e.what}`, onclick: () => change("ignore_remove", e.what) }, "✕"))));
     if (!entries.length) list.append(el("div", { class: "muted", text: t("ignoreEmpty") }));
   };
-  const failed = (e) => { said.textContent = errText(e); said.style.color = "var(--danger)"; };
+  const failed = (e) => { said.textContent = ignoreErr(e); said.style.color = "var(--danger)"; };
   const change = async (name, what) => {
     said.textContent = "";
     try {
-      show(await invoke(name, { what }));
+      const done = await invoke(name, { what });
+      show(Array.isArray(done) ? done : done.entries);
       if (name === "ignore_add") input.value = "";
       ignoreRound++;
       dupesFollow();

@@ -134,6 +134,23 @@ impl Ignored {
         Ignored::pattern(with(named), own.map(with))
     }
 
+    /// [`Ignored::of`] for a program whose current folder no user knows: what has a
+    /// separator in it must say where it begins, by a drive, a share, a `/`, or by a
+    /// `*` for anywhere. Nothing where it does not.
+    pub fn of_whole(text: &str) -> Result<Option<Ignored>> {
+        let bytes = text.as_bytes();
+        let drive = cfg!(windows) && bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic();
+        if drive && bytes.len() == 2 {
+            return Ignored::of(&format!("{text}{MAIN_SEPARATOR}")).map(Some);
+        }
+        let name = !text.contains(is_separator) && !(cfg!(windows) && text.contains(':'));
+        let name = name && text != "." && text != "..";
+        if name || text.starts_with('*') || Path::new(text).is_absolute() {
+            return Ignored::of(text).map(Some);
+        }
+        Ok(None)
+    }
+
     fn pattern(what: String, own: Option<String>) -> Result<Ignored> {
         if !validate_globs(std::slice::from_ref(&what)).is_empty() {
             return Err(refused(&what, "is not a valid pattern"));
