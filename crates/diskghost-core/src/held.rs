@@ -27,6 +27,7 @@ use crate::dupes::{replace_file, thrown_away};
 use crate::journal::{
     has_journal, move_at, peek, read_small, GroupRecord, Held, MoveRecord, Record, State,
 };
+use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
 use crate::volume::{readable, Volume, Volumes};
 use crate::{format_timestamp, is_program, phase, NotEntered, Progress, Reason, HELD_DIR};
@@ -128,7 +129,7 @@ pub enum HeldState {
     DriveAway,
     /// Its drive is there, the folder is not.
     Gone,
-    /// It cannot be read now.
+    /// It cannot be read now, or is somebody else's.
     Unreadable,
 }
 
@@ -243,7 +244,7 @@ fn named(which: Option<&str>, data: &Path) -> Result<Vec<Note>, PlanError> {
     if has_journal(path).map_err(|why| failed(which, why))? {
         let bad = |e: std::io::Error| failed(which, e);
         let own = std::fs::canonicalize(path).map_err(bad)?;
-        let (_, contents) = peek(&own).map_err(bad)?;
+        let (_, contents) = peek(&own).map_err(|why| failed(which, why))?;
         return Ok(vec![
             note_of(&own, &contents.plan, contents.made).map_err(bad)?.0,
         ]);
@@ -256,7 +257,7 @@ fn named(which: Option<&str>, data: &Path) -> Result<Vec<Note>, PlanError> {
     };
     let mut found: Vec<Note> = all.into_iter().filter(|n| n.plan == id).collect();
     if let (true, Some(head)) = (found.is_empty(), head) {
-        found = beside_roots(&head);
+        found = beside_roots(&head)?;
     }
     if found.is_empty() {
         return Err(failed(which, "nothing of this plan is held"));
@@ -265,8 +266,9 @@ fn named(which: Option<&str>, data: &Path) -> Result<Vec<Note>, PlanError> {
 }
 
 /// Where a plan's folder may be, when the data folder knows nothing of it: above
-/// one of the folders that were searched.
-fn beside_roots(head: &PlanHead) -> Vec<Note> {
+/// one of the folders that were searched. One that is somebody else's, or cannot be
+/// read, is no answer: nobody knows then what is held.
+fn beside_roots(head: &PlanHead) -> Result<Vec<Note>, PlanError> {
     let mut out = Vec::new();
     for at in &head.roots {
         let root = head.volumes.get(at.volume as usize).map(Volume::locate);
@@ -275,13 +277,16 @@ fn beside_roots(head: &PlanHead) -> Vec<Note> {
         };
         for above in root.join(below).ancestors() {
             let dir = above.join(HELD_DIR).join(&head.id);
-            if let Ok((_, c)) = peek(&dir) {
-                out.extend(note_of(&dir, &c.plan, c.made).map(|(n, _)| n));
+            let bad = |why: Why| failed(readable(&dir), why);
+            if has_journal(&dir).map_err(bad)? {
+                let (_, c) = peek(&dir).map_err(bad)?;
+                let note = note_of(&dir, &c.plan, c.made);
+                out.push(note.map_err(|e| bad(e.into()))?.0);
             }
         }
     }
     out.dedup_by(|a, b| a.place == b.place);
-    out
+    Ok(out)
 }
 
 /// Every plan that is held.
@@ -333,7 +338,7 @@ pub fn held_left_out(left_out: &[NotEntered]) -> Option<HeldLeftOut> {
 }
 
 /// How many files wait in a folder, and their size.
-fn sums(dir: &Path) -> std::io::Result<(u64, u64)> {
+fn sums(dir: &Path) -> Result<(u64, u64), Why> {
     let (journal, contents) = peek(dir)?;
     let (mut files, mut bytes) = (0, 0u64);
     for f in contents.files.iter().filter(|f| waits(f.state)) {
@@ -365,102 +370,6 @@ fn make_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir(dir)
 }
 
-/// A folder of that name was there before. It has to be a real one and this
-/// user's: files are put into it.
-fn is_ours(dir: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: only asks who runs this.
-        if meta.uid() != unsafe { libc::geteuid() } {
-            return false;
-        }
-        // For this user alone again. A file system without such rights leaves
-        // them as they are.
-        if meta.mode() & 0o077 != 0 {
-            let _ = std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700));
-        }
-        true
-    }
-    #[cfg(windows)]
-    return owner::is_ours(dir);
-    #[cfg(not(any(unix, windows)))]
-    true
-}
-
-/// Anybody can make a folder in the root of a drive of Windows, and may then delete
-/// what others put into it.
-#[cfg(windows)]
-mod owner {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-
-    type Sid = *mut c_void;
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn GetNamedSecurityInfoW(
-            name: *const u16,
-            kind: i32,
-            what: u32,
-            owner: *mut Sid,
-            group: *mut Sid,
-            access: *mut *mut c_void,
-            audit: *mut *mut c_void,
-            all: *mut *mut c_void,
-        ) -> u32;
-        fn CheckTokenMembership(token: *mut c_void, sid: Sid, is: *mut i32) -> i32;
-        fn IsWellKnownSid(sid: Sid, which: i32) -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LocalFree(what: *mut c_void) -> *mut c_void;
-    }
-
-    /// Whether the folder is this user's, an administrator's or the system's - or
-    /// nobody's, on a file system that knows no owners.
-    pub(super) fn is_ours(dir: &Path) -> bool {
-        const FILE: i32 = 1;
-        const OWNER: u32 = 1;
-        const SYSTEM: i32 = 22;
-        const ADMINISTRATORS: i32 = 26;
-        let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let (mut owner, mut all) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let none: *mut *mut c_void = std::ptr::null_mut();
-        // SAFETY: a text that ends with a zero; what is not wanted may be null.
-        // `owner` points into `all`, which is given back after its last use.
-        unsafe {
-            if GetNamedSecurityInfoW(
-                name.as_ptr(),
-                FILE,
-                OWNER,
-                &mut owner,
-                none,
-                none,
-                none,
-                &mut all,
-            ) != 0
-            {
-                return false;
-            }
-            let mut mine = 0;
-            let ours = owner.is_null()
-                || CheckTokenMembership(std::ptr::null_mut(), owner, &mut mine) != 0 && mine != 0
-                || IsWellKnownSid(owner, SYSTEM) != 0
-                || IsWellKnownSid(owner, ADMINISTRATORS) != 0;
-            LocalFree(all);
-            ours
-        }
-    }
-}
-
 /// The folder `.diskghost-held/<plan>` in `above`.
 fn make_in(above: &Path, plan: &str) -> Result<PathBuf, Why> {
     let base = above.join(HELD_DIR);
@@ -469,8 +378,16 @@ fn make_in(above: &Path, plan: &str) -> Result<PathBuf, Why> {
         match make_private(dir) {
             Ok(()) => {}
             Err(_) if std::fs::symlink_metadata(dir).is_ok() => {
-                if !is_ours(dir) {
+                // It was there before, and files are to be put into it.
+                if !is_ours(dir)? {
                     return Err(Why::NotOurHoldingFolder);
+                }
+                // For this user alone again. A file system without such rights
+                // leaves them as they are.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700));
                 }
             }
             Err(_) => return Err(Why::NoHoldingFolder),
@@ -669,7 +586,7 @@ impl Applying<'_> {
         let mut unknown = false;
         if all.is_empty() {
             // The data folder may be another one, or lost.
-            all = beside_roots(&self.head);
+            all = beside_roots(&self.head)?;
             unknown = true;
         }
         for note in all.iter().filter(|n| n.emptied.is_none()) {
@@ -681,8 +598,9 @@ impl Applying<'_> {
                 continue;
             }
             if self.opts.dry_run {
-                let bad = |e| failed(readable(&dir), e);
-                let (journal, contents) = peek(&dir).map_err(bad)?;
+                let bad = |e: std::io::Error| failed(readable(&dir), e);
+                let read = peek(&dir).map_err(|why| failed(readable(&dir), why));
+                let (journal, contents) = read?;
                 for f in contents.files.iter().filter(|f| f.state == State::Held) {
                     let place = move_at(&journal, f).map_err(bad)?.file.place;
                     self.already.insert(place.path);
@@ -1013,6 +931,9 @@ pub(crate) fn undo_watched(
     for note in found {
         let there = note.locate().and_then(|(root, dir)| {
             let there = has_journal(&dir)?;
+            if there {
+                trusted(&dir)?;
+            }
             there.then_some((root, dir)).ok_or(Why::Gone)
         });
         let (root, dir) = match there {
@@ -1186,7 +1107,7 @@ pub(crate) fn empty_watched(
             }
         };
         let there = has_journal(&dir).and_then(|there| match there {
-            true => Ok(sums(&dir)?),
+            true => sums(&dir),
             false => Err(Why::Gone),
         });
         let (files, bytes) = match there {

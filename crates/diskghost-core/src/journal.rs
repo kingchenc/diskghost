@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use crate::careful;
 use crate::careful::{is_at, look, Facts, Why};
+use crate::owner::trusted;
 use crate::plan::{failed, PlanError, PlanFile};
 
 /// Of a holding folder of one plan.
@@ -204,6 +205,8 @@ impl Held {
     /// Take the folder `dir`, a new one or one from before, for this program alone.
     /// What a run before left open is settled.
     pub(crate) fn take(dir: &Path, root: &Path, plan: &str, made: u64) -> Result<Held, PlanError> {
+        let trusted = || trusted(dir).map_err(|w| failed(crate::volume::readable(dir), w));
+        trusted()?;
         let bad = |e: std::io::Error| failed(crate::volume::readable(dir), e);
         let open = |name: &str| {
             let mut how = OpenOptions::new();
@@ -236,6 +239,8 @@ impl Held {
                 return Err(busy());
             }
         };
+        // Nothing of it was read yet: it is still the same folder.
+        trusted()?;
         let journal = open(JOURNAL)?;
         match std::fs::create_dir(dir.join(ASIDE)) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(bad(e)),
@@ -562,7 +567,8 @@ fn key(file: &PlanFile) -> u64 {
 }
 
 /// Read a journal without taking the folder: somebody may be at work in it.
-pub(crate) fn peek(dir: &Path) -> std::io::Result<(File, Contents)> {
+pub(crate) fn peek(dir: &Path) -> Result<(File, Contents), Why> {
+    trusted(dir)?;
     let journal = File::open(dir.join(JOURNAL))?;
     let contents = Contents::read(&journal)?;
     Ok((journal, contents))

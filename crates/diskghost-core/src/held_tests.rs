@@ -3,6 +3,7 @@ use super::*;
 use crate::careful::tests::WITHOUT_EXCLUSIVE;
 use crate::careful::tests::{links, tmpdir, UNREADABLE};
 use crate::journal::JOURNAL;
+use crate::owner::tests::FOREIGN;
 use crate::plan::{write_plan, Keep, PlanOptions};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -883,18 +884,6 @@ fn a_copy_with_several_names_is_moved_with_them() {
     std::fs::remove_dir_all(&d).ok();
 }
 
-#[cfg(windows)]
-#[test]
-fn a_folder_of_somebody_else_is_not_used() {
-    let d = tmpdir("held-owner");
-    assert!(is_ours(&d));
-    // Windows' own folder is that of its installer.
-    let windows = std::env::var_os("SystemRoot").unwrap();
-    assert!(!is_ours(Path::new(&windows)));
-    assert!(!is_ours(&d.join("nowhere")));
-    std::fs::remove_dir_all(&d).ok();
-}
-
 /// A scan shows the holding folder, or leaves it out and says how much it is.
 #[test]
 fn a_scan_can_leave_the_holding_folder_out() {
@@ -1052,4 +1041,69 @@ fn own_path(path: &Path) -> PathBuf {
     let own = std::fs::canonicalize(path).unwrap();
     let (_, below) = volumes.of(&own).unwrap();
     volumes.all[0].1.join(below)
+}
+
+/// A journal of somebody else could say anything of where files are to go.
+#[test]
+fn a_holding_folder_of_somebody_else_is_not_used() {
+    let mut c = Case::new("foreign");
+    c.opts.held_in = Some(c.root());
+    c.apply(&unwatched).unwrap();
+    let held = tree(&c.root());
+    let (plan, none) = (c.plan.to_str().unwrap().to_string(), c.d.join("no data"));
+    let folder = held_plans(&c.opts.data)[0].folder.clone();
+    let progress = Progress::default();
+    // Known by its note; found beside the folder that was searched; named itself.
+    let refused = |what: &str| {
+        for (which, data) in [
+            (None, &c.opts.data),
+            (Some(plan.as_str()), &c.opts.data),
+            (Some(plan.as_str()), &none),
+            (Some(folder.as_str()), &none),
+        ] {
+            let opts = |dry_run| HoldOptions {
+                data: data.clone(),
+                dry_run,
+                ..c.opts.clone()
+            };
+            let all = [
+                undo(which, None, data, &progress).map(|r| (r.returned, r.left)),
+                empty_held(which, data, false, &progress).map(|r| (r.deleted, r.left)),
+                empty_held(which, data, true, &progress).map(|r| (r.deleted, r.left)),
+                apply_plan(&c.plan, &opts(false), &progress).map(|r| (r.moved, r.left)),
+                apply_plan(&c.plan, &opts(true), &progress).map(|r| (r.moved, r.left)),
+            ];
+            for (nth, done) in all.into_iter().enumerate() {
+                let why = match done {
+                    Err(e) => e.to_string(),
+                    Ok((0, left)) if !left.is_empty() => left[0].why.clone(),
+                    Ok(done) => panic!("{what} {which:?} {nth}: {done:?}"),
+                };
+                assert!(
+                    why.contains("somebody else's"),
+                    "{what} {which:?} {nth}: {why}"
+                );
+            }
+        }
+        assert_eq!(tree(&c.root()), held, "{what}");
+    };
+    for theirs in [HELD_DIR, folder.rsplit(['/', '\\']).next().unwrap()] {
+        FOREIGN.set(vec![Box::leak(theirs.to_string().into_boxed_str())]);
+        refused(theirs);
+        FOREIGN.set(Vec::new());
+    }
+    // A link to a real one.
+    #[cfg(unix)]
+    if can_link() {
+        let (base, real) = (c.root().join(HELD_DIR), c.d.join("moved"));
+        std::fs::rename(&base, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &base).unwrap();
+        let e = undo(Some(&plan), None, &c.opts.data, &progress).unwrap();
+        assert!(e.returned == 0 && e.left[0].why.contains("a link"));
+        std::fs::remove_file(&base).unwrap();
+        std::fs::rename(&real, &base).unwrap();
+    }
+    assert_eq!(c.undo(&unwatched).unwrap().returned, 4);
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
 }
