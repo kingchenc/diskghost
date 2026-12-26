@@ -368,14 +368,15 @@ impl Recorder {
     }
 
     pub(crate) fn batch(&mut self, b: &Batch) {
-        let files = b.files.iter().zip(&b.modified).zip(&b.known);
-        let files = files.filter(|(_, known)| known.is_none_or(|k| !k.by_link));
-        let files = files.filter_map(|((f, modified), known)| {
+        let files = b.files.iter().zip(&b.modified).zip(&b.known).enumerate();
+        let files = files.filter(|(_, (_, known))| known.is_none_or(|k| !k.by_link));
+        let files = files.filter_map(|(nth, ((f, modified), known))| {
+            let number = b.numbers.get(nth).copied();
             let past = Past {
                 length: f.logical_size,
                 disk: f.size,
                 modified: *modified,
-                id: known.map(|k| k.id.1),
+                id: known.map(|k| k.id.1).or(number),
                 ..Past::default()
             };
             Some((f.path.file_name()?, past))
@@ -987,4 +988,4 @@ pub(crate) fn learn(
 
 #[cfg(test)]
 #[path = "drives_tests.rs"]
-mod tests;
+pub(crate) mod tests;

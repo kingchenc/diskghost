@@ -671,6 +671,19 @@ fn a_search_over_all_drives_goes_by_what_is_there_now() {
     c.done();
 }
 
+/// The files a recorder has written down: the folder, the name, what is known.
+#[cfg(windows)]
+pub(crate) fn written(r: &Recorder) -> Vec<(String, String, Past)> {
+    let text = |t: &[u8]| String::from_utf8_lossy(t).replace('\0', "/");
+    let mut all = Vec::new();
+    for f in &r.folders {
+        let files = Files { rest: &f.files };
+        all.extend(files.map(|(name, p)| (text(&f.key), text(name), p)));
+    }
+    all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    all
+}
+
 /// What a walk in another program listed, as the app has it from its helper.
 #[test]
 fn what_was_listed_can_be_handed_over() {

@@ -33,6 +33,9 @@ pub(crate) struct Batch {
     pub(crate) modified: Vec<u64>,
     /// Of each of `files`, where it may have another name: which file it is.
     pub(crate) known: Vec<Option<Known>>,
+    /// The number of each of `files`, where the way it was read tells of every file
+    /// but says in `known` only those with several names. Otherwise empty.
+    pub(crate) numbers: Vec<u64>,
     /// Subdirectories (also those not descended into because of `max_depth`).
     pub(crate) subdirs: Vec<PathBuf>,
     /// Links to folders, where links are followed. One that is entered comes as a
@@ -81,6 +84,7 @@ impl Batch {
             files: Vec::new(),
             modified: Vec::new(),
             known: Vec::new(),
+            numbers: Vec::new(),
             subdirs: Vec::new(),
             links: Vec::new(),
             others: Vec::new(),

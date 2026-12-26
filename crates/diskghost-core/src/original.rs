@@ -189,7 +189,7 @@ mod system {
     /// Where the file that names a user's folders has the downloads. The home
     /// folder itself means that there is no such folder.
     pub(super) fn named_in(text: &str, home: &Path) -> Option<PathBuf> {
-        let named = text.lines().filter_map(|line| {
+        let mut named = text.lines().filter_map(|line| {
             let value = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?.trim();
             let value = value.strip_prefix('"')?.strip_suffix('"')?;
             let (below, value) = match value.strip_prefix("$HOME") {
@@ -210,7 +210,7 @@ mod system {
                 path.into()
             })
         });
-        named.last().filter(|p| p != home)
+        named.next_back().filter(|p| p != home)
     }
 }
 

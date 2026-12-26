@@ -18,6 +18,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::bounds::{NotEntered, Reason};
+#[cfg(windows)]
 use crate::memory::Past;
 use crate::names::{Names, Place, Shared};
 use crate::snapshot::{cmp_key, key_of, reason_of, ENTRY_DIR, ENTRY_FILE};
@@ -347,7 +348,8 @@ impl Builder {
                             length: e.logical,
                             disk: bytes,
                             modified: e.modified,
-                            id: e.known().map(|k| k.id.1),
+                            // Of every file, as the ordinary walk says it.
+                            id: Some(e.record),
                             ..Past::default()
                         };
                         files.push((e.name.as_os_str(), past));
@@ -1421,8 +1423,22 @@ mod tests {
         let root = Path::new(r"C:\r");
         let mut b = builder(root);
         let p = Progress::default();
-        b.add_mft(&table, &Options::default(), &p, &mut None)
+        p.record();
+        let mut recorder = p.recorder(root, &Options::default());
+        b.add_mft(&table, &Options::default(), &p, &mut recorder)
             .unwrap();
+        // What is remembered of a file is the same by both ways: also the number of one
+        // with a single name.
+        let q = Progress::default();
+        q.record();
+        ScanTree::build(&d, &Options::default(), &q);
+        let written = crate::drives::tests::written;
+        let (table, folders) = (written(&recorder.unwrap()), written(&q.recorded()[0]));
+        assert_eq!(table.len(), 4);
+        for (a, b) in table.iter().zip(&folders) {
+            assert_eq!((&a.0, &a.1, a.2.length), (&b.0, &b.1, b.2.length));
+            assert!(a.2.id.is_some() && b.2.id.is_some(), "{a:?} {b:?}");
+        }
         let tree = b.finish(false);
         let shown = |t: &ScanTree, root: &Path| {
             let r = t.root_report(9);

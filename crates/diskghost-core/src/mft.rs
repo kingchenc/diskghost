@@ -867,6 +867,7 @@ pub(crate) fn walk(
                 });
                 b.modified.push(e.modified);
                 b.known.push(e.known());
+                b.numbers.push(e.record);
             }
         }
         progress.bytes.store(bytes, Ordering::Relaxed);
