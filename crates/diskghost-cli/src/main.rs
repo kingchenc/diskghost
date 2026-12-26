@@ -751,8 +751,11 @@ fn print_not_entered(all: &[NotEntered]) {
     if all.len() > SHOWN {
         println!("  not entered: … and {} more", all.len() - SHOWN);
     }
-    if all.iter().any(|n| n.reason == Reason::Network) {
-        println!("  (--network goes into network drives, or name one as the folder)");
+    if all
+        .iter()
+        .any(|n| matches!(n.reason, Reason::Network | Reason::FirstUse))
+    {
+        println!("  (--network goes into network drives and such, or name one as the folder)");
     }
 }
 

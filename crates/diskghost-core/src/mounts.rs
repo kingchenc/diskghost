@@ -20,8 +20,12 @@ pub struct Mount {
     pub part: String,
     /// The same for every mount of one file system.
     pub device: String,
-    /// Reached over a network, or through a program (FUSE) that may do so.
+    /// Reached over a network, or through a program (FUSE) that may do so. Of one
+    /// that is mounted when it is first looked at (`autofs`): what will be.
     pub network: bool,
+    /// Mounted when it is first looked at, or was so, and nothing says what: it
+    /// may be a server. The same before the first look and after it.
+    pub on_first_use: bool,
     /// The system itself does not show it to people (macOS).
     pub hidden: bool,
 }
@@ -34,9 +38,33 @@ pub fn mounts() -> Vec<Mount> {
 
 #[cfg(target_os = "linux")]
 mod system {
+    use std::path::Path;
+
     pub(super) fn mounts() -> Vec<super::Mount> {
         // Bytes, not text: one name in another encoding must not lose the rest.
-        std::fs::read("/proc/self/mountinfo").map_or_else(|_| Vec::new(), |t| super::parse(&t))
+        let table = std::fs::read("/proc/self/mountinfo");
+        table.map_or_else(|_| Vec::new(), |t| super::parse(&t, &unit_of))
+    }
+
+    /// What systemd is to mount at `point`, in the words of its unit. It has one
+    /// for each line of `/etc/fstab` too.
+    fn unit_of(point: &Path) -> Option<String> {
+        const PLACES: [&str; 9] = [
+            "/etc/systemd/system",
+            "/run/systemd/transient",
+            "/run/systemd/system",
+            "/run/systemd/generator.early",
+            "/run/systemd/generator",
+            "/usr/local/lib/systemd/system",
+            "/usr/lib/systemd/system",
+            "/lib/systemd/system",
+            "/run/systemd/generator.late",
+        ];
+        let name = super::unit_name(point);
+        PLACES.iter().find_map(|p| {
+            let unit = std::fs::read(Path::new(p).join(&name)).ok()?;
+            Some(String::from_utf8_lossy(&unit).into_owned())
+        })
     }
 }
 
@@ -75,6 +103,7 @@ mod system {
                 source,
                 part: "/".into(),
                 network: m.f_flags & libc::MNT_LOCAL as u32 == 0,
+                on_first_use: false,
                 hidden: m.f_flags & libc::MNT_DONTBROWSE as u32 != 0,
             });
         }
@@ -90,14 +119,12 @@ mod system {
 }
 
 /// File systems of another machine: servers, and the folders a host lends to
-/// the machine that runs in it (`9p`, `virtiofs`, `vboxsf` ...). `autofs` stands
-/// where something is mounted as soon as it is looked at - a server, as a rule.
+/// the machine that runs in it (`9p`, `virtiofs`, `vboxsf` ...).
 #[cfg(any(target_os = "linux", test))]
-const NETWORK: [&str; 26] = [
+const NETWORK: [&str; 25] = [
     "9p",
     "afs",
     "auristorfs",
-    "autofs",
     "beegfs",
     "ceph",
     "cifs",
@@ -158,10 +185,56 @@ fn is_network(fs: &str) -> bool {
     }
 }
 
+/// Whether what a systemd unit is to mount lies on a network, where it says so.
+#[cfg(any(target_os = "linux", test))]
+fn unit_network(unit: &str) -> Option<bool> {
+    let said = |key: &str| {
+        let lines = unit.lines().filter_map(|l| l.trim().strip_prefix(key));
+        let values = lines.filter_map(|l| l.trim_start().strip_prefix('='));
+        values.map(str::trim).rfind(|v| !v.is_empty())
+    };
+    match said("Type") {
+        Some(fs) if fs != "auto" && fs != "none" => return Some(is_network(fs)),
+        _ => {}
+    }
+    // `server:/share` and `//server/share`, or a disk by one of its names.
+    let what = said("What")?;
+    let disk = ["/dev/", "UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
+    if disk.iter().any(|d| what.starts_with(d)) {
+        Some(false)
+    } else if what.starts_with("//") || what.contains(":/") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The name systemd gives the unit that mounts at `point`: `/mnt/my disk` is
+/// `mnt-my\\x20disk.mount`.
+#[cfg(any(target_os = "linux", test))]
+fn unit_name(point: &Path) -> String {
+    let path = point.as_os_str().as_encoded_bytes();
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let mut name = String::new();
+    for (i, &b) in path.iter().enumerate() {
+        match b {
+            b'/' => name.push('-'),
+            b'.' if i == 0 => name.push_str("\\x2e"),
+            b if b.is_ascii_alphanumeric() || b":_.".contains(&b) => name.push(b as char),
+            b => name.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    if name.is_empty() {
+        name.push('-');
+    }
+    name + ".mount"
+}
+
 /// The lines of `/proc/self/mountinfo`:
 /// `id parent major:minor part point options [tags] - fs source options`.
+/// `unit_of`: the systemd unit that mounts at a folder.
 #[cfg(any(target_os = "linux", test))]
-fn parse(table: &[u8]) -> Vec<Mount> {
+fn parse(table: &[u8], unit_of: &dyn Fn(&Path) -> Option<String>) -> Vec<Mount> {
     use std::collections::{HashMap, HashSet};
     let field = |f: Option<&[u8]>| f.map(unescaped);
     let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
@@ -186,6 +259,7 @@ fn parse(table: &[u8]) -> Vec<Mount> {
         let mount = Mount {
             point: path_of(point),
             network: is_network(&fs),
+            on_first_use: false,
             fs,
             source: source.map(text).unwrap_or_default(),
             part: text(part),
@@ -219,6 +293,24 @@ fn parse(table: &[u8]) -> Vec<Mount> {
     let seen: Vec<bool> = (0..all.len())
         .map(|i| !points.contains(&(all[i].0, all[i].2.point.as_path())) && !buried(i))
         .collect();
+    // What comes when first looked at has to be known before, and is the same
+    // after: or a scan would give another figure once somebody looked in.
+    let first_use: Vec<bool> = all
+        .iter()
+        .map(|(_, parent, m)| {
+            let below = by_id.get(parent).map(|&i| &all[i].2);
+            m.fs == "autofs" || below.is_some_and(|b| b.fs == "autofs" && b.point == m.point)
+        })
+        .collect();
+    drop((points, by_id));
+    for ((.., m), first_use) in all.iter_mut().zip(first_use) {
+        if first_use && !m.network {
+            match unit_of(&m.point).as_deref().and_then(unit_network) {
+                Some(network) => m.network = network,
+                None => m.on_first_use = true,
+            }
+        }
+    }
     let mounts = all.into_iter().zip(seen).filter(|(_, seen)| *seen);
     mounts.map(|((.., m), _)| m).collect()
 }
@@ -259,7 +351,10 @@ mod tests {
 
     fn points(table: &str) -> Vec<String> {
         let shown = |m: Mount| m.point.to_string_lossy().into_owned();
-        parse(table.as_bytes()).into_iter().map(shown).collect()
+        parse(table.as_bytes(), &|_| None)
+            .into_iter()
+            .map(shown)
+            .collect()
     }
 
     #[test]
@@ -267,7 +362,7 @@ mod tests {
         let table = b"36 35 98:0 /sub\\040dir /mnt/my\\040disk rw,noatime shared:1 master:2 - ext4 /dev/sda1 rw\n\
                       a line of another kind\n\
                       40 35 0:52 / /mnt/nas rw - nfs4 server:/share rw,vers=4.2\n";
-        let all = parse(table);
+        let all = parse(table, &|_| None);
         assert_eq!(all.len(), 2);
         let own = Mount {
             point: "/mnt/my disk".into(),
@@ -276,6 +371,7 @@ mod tests {
             part: "/sub dir".into(),
             device: "98:0".into(),
             network: false,
+            on_first_use: false,
             hidden: false,
         };
         assert_eq!(all[0], own);
@@ -291,7 +387,6 @@ mod tests {
             "fuse",
             "fuse.sshfs",
             "fuse.gvfsd-fuse",
-            "autofs",
         ] {
             assert!(is_network(fs), "{fs}");
         }
@@ -321,8 +416,60 @@ mod tests {
             51 50 0:51 / /mnt/a/deep/er rw - nfs4 server:/b rw\n\
             52 20 8:4 / /mnt/a rw - ext4 /dev/sda4 rw\n";
         assert_eq!(points(table), ["/home", "/", "/boot/efi", "/mnt/a"]);
-        let efi = &parse(table.as_bytes())[2];
+        let efi = &parse(table.as_bytes(), &|_| None)[2];
         assert_eq!((efi.fs.as_str(), efi.network), ("vfat", false));
+    }
+
+    #[test]
+    fn what_is_mounted_when_first_looked_at() {
+        let root = "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+        let waits = "40 20 0:40 / /mnt/my\\040disk rw - autofs systemd-1 rw\n";
+        let disk = "41 40 8:3 / /mnt/my\\040disk rw - ext4 /dev/sda3 rw\n";
+        let nas = "41 40 0:50 / /mnt/my\\040disk rw - nfs4 server:/a rw\n";
+        let unit = |text: &'static str| {
+            move |point: &Path| {
+                assert_eq!(unit_name(point), "mnt-my\\x20disk.mount");
+                (!text.is_empty()).then(|| text.to_string())
+            }
+        };
+        // (network, not known), before the first look and after it
+        let both = |over: &str, text: &'static str| {
+            [format!("{root}{waits}"), format!("{root}{waits}{over}")].map(|table| {
+                let all = parse(table.as_bytes(), &unit(text));
+                assert_eq!(all.len(), 2, "{all:?}");
+                (all[1].network, all[1].on_first_use)
+            })
+        };
+        let local = "[Mount]\nWhat=/dev/disk/by-uuid/1-2\nWhere=/mnt/my disk\nType=ext4\n";
+        assert_eq!(both(disk, local), [(false, false); 2]);
+        assert_eq!(
+            both(disk, "[Mount]\nWhat=UUID=1-2\nType=auto\n"),
+            [(false, false); 2]
+        );
+        assert_eq!(
+            both(nas, "[Mount]\nWhat=server:/a\nType=nfs4\n"),
+            [(true, false); 2]
+        );
+        assert_eq!(
+            both(nas, "[Mount]\nWhat = //server/a\n"),
+            [(true, false); 2]
+        );
+        // Nothing says what comes: a disk stays unknown when it is there.
+        assert_eq!(both(disk, ""), [(false, true); 2]);
+        assert_eq!(both(nas, ""), [(false, true), (true, false)]);
+    }
+
+    #[test]
+    fn the_names_of_units() {
+        for (point, unit) in [
+            ("/", "-.mount"),
+            ("/mnt/nas", "mnt-nas.mount"),
+            ("/mnt/a-b_c.d", "mnt-a\\x2db_c.d.mount"),
+            ("/.snap", "\\x2esnap.mount"),
+            ("/größe", "gr\\xc3\\xb6\\xc3\\x9fe.mount"),
+        ] {
+            assert_eq!(unit_name(Path::new(point)), unit);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

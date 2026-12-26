@@ -159,7 +159,10 @@ that only one of two compared scans went into is left out of both. `--network`
 goes in all the same, `-x` (`--one-file-system`) leaves out every other file
 system too, as `du -x` does. On Windows a drive mounted in a folder is a link: it
 is only entered with `--follow-symlinks`, and a link to a network path not even
-then without `--network`. `rm` never empties a network drive below its folder.
+then without `--network`. A drive that Linux mounts when somebody first looks into
+it (`autofs`) is taken for what its systemd unit or `/etc/fstab` says it will be;
+where nothing says it, it is left out as `mounted when first used`, before the
+first use and after it. `rm` never empties a network drive below its folder.
 
 A file with several names (hard links) takes its space once, so it counts once in
 every total: in the folder of its first name by path, each time the same. The
@@ -234,7 +237,8 @@ something.
 
 Folders left out by intent are in `not_entered` (`scan`, `find` and `dupes`):
 `[{"path": "/mnt/nas", "reason": "network"}]`, the reason being `network`,
-`other_file_system` (`-x`) or `loop` (a network drive that shows the same folders
+`other_file_system` (`-x`), `first_use` (mounted when first looked at, nobody says
+what) or `loop` (a network drive that shows the same folders
 inside each other without end). In `children` such a folder has `"complete":
 false` and `"not_measured": "network"`; the folders above it stay complete. The
 field is there only where something was left out.

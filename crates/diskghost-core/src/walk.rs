@@ -288,7 +288,7 @@ fn list(
                         b.skipped += 1;
                         continue;
                     }
-                    Leads::Network { folder } => (folder, Some(Reason::Network)),
+                    Leads::Network { folder, why } => (folder, Some(why)),
                     Leads::To(to, meta) => {
                         if ctx.bounds.other_device(|| system::device(&meta, &to)) {
                             (meta.is_dir(), Some(Reason::OtherFileSystem))
@@ -340,7 +340,10 @@ fn list(
                 let at = real.as_ref().unwrap_or(&path);
                 let on_network = dir.on_network || ctx.bounds.is_network(at);
                 let device = || entry.device();
-                if let Some(reason) = ctx.bounds.stops(ctx.root, &path, on_network, device) {
+                if let Some(reason) =
+                    ctx.bounds
+                        .stops(ctx.root, &path, real.as_ref(), on_network, device)
+                {
                     b.subdirs.push(path.clone());
                     b.not_entered.push(NotEntered { path, reason });
                     continue;
@@ -744,17 +747,18 @@ mod tests {
             };
             walked(&d, &opts, &Bounds::new(&d, &d, &opts))
         };
+        // By way of another link too, which is on this machine.
+        let second = d.join("to-share");
+        std::os::windows::fs::symlink_dir(&link, &second).unwrap();
         assert_eq!(walk(false), (vec!["".into(), "own".into()], vec![]));
         let (dirs, left_out) = walk(true);
         assert_eq!(dirs, ["", "own"]);
-        let reason = Reason::Network;
-        assert_eq!(
-            left_out,
-            [NotEntered {
-                path: link.clone(),
-                reason
-            }]
-        );
+        let named = [&link, &second].map(|path| NotEntered {
+            path: path.clone(),
+            reason: Reason::Network,
+        });
+        assert_eq!(left_out, named);
+        std::fs::remove_dir(&second).unwrap();
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&d).ok();
     }

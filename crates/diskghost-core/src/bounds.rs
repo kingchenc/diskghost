@@ -5,7 +5,7 @@
 //! itself is not touched: where its server is gone, a look at it hangs, and no
 //! cancel reaches a program that hangs in the system.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +21,9 @@ pub enum Reason {
     Network,
     /// It lies on another file system, and the walk was to stay on one.
     OtherFileSystem,
+    /// It is mounted when somebody first looks into it, and nothing says what: it
+    /// can be a server. It is left out whether somebody looked before or not.
+    FirstUse,
     /// A network drive that shows the same folders inside each other for ever.
     Loop,
 }
@@ -30,6 +33,7 @@ impl std::fmt::Display for Reason {
         f.write_str(match self {
             Reason::Network => "on a network",
             Reason::OtherFileSystem => "on another file system",
+            Reason::FirstUse => "mounted when first used",
             Reason::Loop => "the same folders over and over",
         })
     }
@@ -47,7 +51,7 @@ pub(crate) enum Leads {
     /// To nothing that can be read.
     Nowhere,
     /// To another machine, which was not asked. `folder`: it is one for sure.
-    Network { folder: bool },
+    Network { folder: bool, why: Reason },
     /// To this file or folder, by its own path.
     To(PathBuf, Metadata),
 }
@@ -55,14 +59,18 @@ pub(crate) enum Leads {
 /// The own path of what a link stands for, as far as that may be asked.
 enum Target {
     At(PathBuf),
-    Network { folder: bool },
+    /// Beyond `at` a network drive begins.
+    Network {
+        folder: bool,
+        at: PathBuf,
+    },
 }
 
 /// The bounds of one walk.
 pub(crate) struct Bounds {
-    /// The folders network drives are mounted on - spelled as the walk meets
-    /// them, or by their own paths where links are followed.
-    network: HashSet<PathBuf>,
+    /// The folders network drives are mounted on, or what may be one - spelled as
+    /// the walk meets them, or by their own paths where links are followed.
+    network: HashMap<PathBuf, Reason>,
     /// Network drives are entered: asked for, or the root is on one itself.
     enter: bool,
     /// The root itself is on a network drive.
@@ -91,7 +99,10 @@ impl Bounds {
     #[cfg(test)]
     pub(crate) fn with_network(network: &[&Path], enter: bool) -> Bounds {
         Bounds {
-            network: network.iter().map(|p| p.to_path_buf()).collect(),
+            network: network
+                .iter()
+                .map(|p| (p.to_path_buf(), Reason::Network))
+                .collect(),
             enter,
             root_on_network: false,
             devices: Vec::new(),
@@ -104,12 +115,17 @@ impl Bounds {
 
     /// Whether the folder `at` is where a network drive begins.
     pub(crate) fn is_network(&self, at: &Path) -> bool {
-        !self.network.is_empty() && self.network.contains(at)
+        !self.network.is_empty() && self.network.contains_key(at)
+    }
+
+    /// Why the network drive at `at` is not entered.
+    fn why(&self, at: &Path) -> Reason {
+        self.network.get(at).copied().unwrap_or(Reason::Network)
     }
 
     /// Whether `at`, a path of its own, is on a network drive or below one.
     pub(crate) fn lies_on_network(&self, at: &Path) -> bool {
-        !self.network.is_empty() && at.ancestors().any(|a| self.network.contains(a))
+        !self.network.is_empty() && at.ancestors().any(|a| self.network.contains_key(a))
     }
 
     /// Whether a network drive shows the same folders over and over at `path`.
@@ -118,17 +134,18 @@ impl Bounds {
     }
 
     /// Why not to go into a folder, if so. `path`: as the walk spells it below
-    /// its root; `on_network`: it lies on a network drive; `device`: asked only
+    /// its root; `real`: its own path, where links are followed; `on_network`: it lies on a network drive; `device`: asked only
     /// where that matters.
     pub(crate) fn stops(
         &self,
         root: &Path,
         path: &Path,
+        real: Option<&PathBuf>,
         on_network: bool,
         device: impl FnOnce() -> Option<u64>,
     ) -> Option<Reason> {
         if on_network && !self.enter {
-            return Some(Reason::Network);
+            return Some(self.why(real.map_or(path, |r| r)));
         }
         if self.other_device(device) {
             return Some(Reason::OtherFileSystem);
@@ -147,7 +164,10 @@ impl Bounds {
         let stop = |at: &Path| !self.enter && self.is_network(at);
         let to = match system::target(link, stop, self.enter) {
             Target::At(to) => to,
-            Target::Network { folder } => return Leads::Network { folder },
+            Target::Network { folder, at } => {
+                let why = self.why(&at);
+                return Leads::Network { folder, why };
+            }
         };
         match std::fs::metadata(&to) {
             Ok(meta) => Leads::To(to, meta),
@@ -172,8 +192,8 @@ fn repeats(below: &Path) -> bool {
 pub(crate) use system::device;
 #[cfg(unix)]
 mod system {
-    use super::Target;
-    use std::collections::{HashSet, VecDeque};
+    use super::{Reason, Target};
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::OsString;
     use std::fs::Metadata;
     use std::os::unix::fs::MetadataExt;
@@ -184,19 +204,29 @@ mod system {
     }
 
     /// The folders network drives are mounted on, and whether `real` lies on one.
-    pub(super) fn network(root: &Path, real: &Path, follow: bool) -> (HashSet<PathBuf>, bool) {
+    pub(super) fn network(
+        root: &Path,
+        real: &Path,
+        follow: bool,
+    ) -> (HashMap<PathBuf, Reason>, bool) {
         let mounts = crate::mounts::mounts();
         let own = real
             .ancestors()
             .find_map(|a| mounts.iter().find(|m| m.point == a));
-        let on_network = own.is_some_and(|m| m.network);
-        let points = mounts.iter().filter(|m| m.network).map(|m| &m.point);
-        let spelled = |p: &PathBuf| {
+        let away = |m: &&crate::mounts::Mount| m.network || m.on_first_use;
+        let on_network = own.as_ref().is_some_and(away);
+        let points = mounts.iter().filter(away);
+        let spelled = |m: &crate::mounts::Mount| {
+            let why = if m.network {
+                Reason::Network
+            } else {
+                Reason::FirstUse
+            };
             if follow {
-                return Some(p.clone());
+                return Some((m.point.clone(), why));
             }
-            let below = p.strip_prefix(real).ok()?;
-            (!below.as_os_str().is_empty()).then(|| root.join(below))
+            let below = m.point.strip_prefix(real).ok()?;
+            (!below.as_os_str().is_empty()).then(|| (root.join(below), why))
         };
         (points.filter_map(spelled).collect(), on_network)
     }
@@ -249,6 +279,7 @@ mod system {
                     if stop(&at) {
                         return Target::Network {
                             folder: todo.is_empty(),
+                            at,
                         };
                     }
                     if let Ok(to) = std::fs::read_link(&at) {
@@ -272,8 +303,9 @@ mod system {
 pub(crate) use system::device_at;
 #[cfg(windows)]
 mod system {
-    use super::Target;
-    use std::collections::HashSet;
+    use super::{Reason, Target};
+    use std::collections::{HashMap, VecDeque};
+    use std::ffi::OsString;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Component, Path, PathBuf, Prefix};
 
@@ -300,8 +332,12 @@ mod system {
     }
 
     /// No network drive is mounted in a folder here: only a link leads to one.
-    pub(super) fn network(root: &Path, real: &Path, _follow: bool) -> (HashSet<PathBuf>, bool) {
-        (HashSet::new(), on_network(root) || on_network(real))
+    pub(super) fn network(
+        root: &Path,
+        real: &Path,
+        _follow: bool,
+    ) -> (HashMap<PathBuf, Reason>, bool) {
+        (HashMap::new(), on_network(root) || on_network(real))
     }
 
     /// The number of the volume a path lies on.
@@ -320,27 +356,71 @@ mod system {
         device_at(root).into_iter().collect()
     }
 
-    /// The path of its own `link` stands for. A link that names another machine
-    /// is not looked at, and neither is what lies behind it.
+    /// The path of its own `link` stands for, one step after the other: a link on
+    /// the way that names another machine ends it before that is looked at.
     pub(super) fn target(link: &Path, _stop: impl Fn(&Path) -> bool, enter: bool) -> Target {
         use std::os::windows::fs::FileTypeExt;
-        let away = || {
+        // A volume without a letter has no such path: then the link names it.
+        let own = |p: PathBuf| Target::At(std::fs::canonicalize(&p).unwrap_or(p));
+        if enter {
+            return own(link.to_path_buf());
+        }
+        enum Step {
+            Up,
+            Name(OsString),
+        }
+        // What a path begins with, and the steps after that.
+        let split = |p: &Path| {
+            let mut start = PathBuf::new();
+            let mut steps = Vec::new();
+            for c in p.components() {
+                match c {
+                    Component::Prefix(_) | Component::RootDir => start.push(c),
+                    Component::ParentDir => steps.push(Step::Up),
+                    Component::Normal(n) => steps.push(Step::Name(n.into())),
+                    Component::CurDir => {}
+                }
+            }
+            (start, steps)
+        };
+        let away = |at: PathBuf| {
             let folder =
                 std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink_dir());
-            Target::Network { folder }
+            Target::Network { folder, at }
         };
-        if !enter {
-            let named = std::fs::read_link(link).ok();
-            if named.is_some_and(|to| on_network(&link.parent().unwrap_or(link).join(to))) {
-                return away();
+        let (mut at, steps) = split(link);
+        let mut todo: VecDeque<Step> = steps.into();
+        let mut links = 0;
+        while let Some(step) = todo.pop_front() {
+            let name = match step {
+                Step::Name(name) => name,
+                Step::Up => {
+                    at.pop();
+                    continue;
+                }
+            };
+            at.push(name);
+            let Ok(to) = std::fs::read_link(&at) else {
+                continue;
+            };
+            links += 1;
+            if links > 63 {
+                return Target::At(link.to_path_buf()); // the system says no
+            }
+            at.pop();
+            let (start, steps) = split(&to);
+            if !start.as_os_str().is_empty() {
+                // Without a drive it is the root of this one.
+                at = split(&at).0.join(start);
+                if on_network(&at) {
+                    return away(at);
+                }
+            }
+            for s in steps.into_iter().rev() {
+                todo.push_front(s);
             }
         }
-        // A volume without a letter has no such path: then the link names it.
-        let real = std::fs::canonicalize(link).unwrap_or_else(|_| link.to_path_buf());
-        if !enter && on_network(&real) {
-            return away();
-        }
-        Target::At(real)
+        own(at)
     }
 }
 
@@ -362,6 +442,44 @@ mod tests {
         for here in [r"C:\x", r"\\?\C:\x", r"relative\x", r"\\?\Volume{0-0}\x"] {
             assert!(!on_network(Path::new(here)), "{here}");
         }
+    }
+
+    /// Junctions, as anyone may make them; what they lead to is what Windows says.
+    #[cfg(windows)]
+    #[test]
+    fn links_one_after_the_other() {
+        let d = std::env::temp_dir().join(format!("diskghost-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("real/sub")).unwrap();
+        let d = std::fs::canonicalize(&d).unwrap();
+        let junction = |link: &str, to: &str| {
+            let plain = |p: &str| d.join(p).to_string_lossy().replace(r"\\?\", "");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &plain(link), &plain(to)])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        junction("one", "real");
+        junction("two", "one");
+        junction("three", r"two\sub");
+        let bounds = Bounds::with_network(&[], false);
+        for (link, to) in [("one", "real"), ("two", "real"), ("three", r"real\sub")] {
+            match bounds.follow(&d.join(link)) {
+                Leads::To(at, m) => assert_eq!((at, m.is_dir()), (d.join(to), true)),
+                _ => panic!("{link} leads nowhere"),
+            }
+        }
+        // Round and round, and to nothing.
+        std::fs::remove_dir(d.join("real/sub")).unwrap();
+        assert!(matches!(bounds.follow(&d.join("three")), Leads::Nowhere));
+        std::fs::remove_dir(d.join("one")).unwrap();
+        junction("one", "two");
+        assert!(matches!(bounds.follow(&d.join("two")), Leads::Nowhere));
+        for link in ["one", "two", "three"] {
+            std::fs::remove_dir(d.join(link)).unwrap();
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

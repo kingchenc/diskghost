@@ -51,7 +51,12 @@ pub(crate) const ENTRY_UNREAD_DIR: u8 = 2;
 /// From here on: a directory left out by intent, one kind for each [`Reason`].
 /// Earlier readers take it for an empty one.
 const ENTRY_NOT_ENTERED: u8 = 3;
-const REASONS: [Reason; 3] = [Reason::Network, Reason::OtherFileSystem, Reason::Loop];
+const REASONS: [Reason; 4] = [
+    Reason::Network,
+    Reason::OtherFileSystem,
+    Reason::Loop,
+    Reason::FirstUse,
+];
 
 /// Why a directory of this kind was left out, if it was.
 pub(crate) fn reason_of(kind: u8) -> Option<Reason> {
