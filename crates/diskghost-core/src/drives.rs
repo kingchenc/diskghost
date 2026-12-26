@@ -908,12 +908,10 @@ impl<'a> Part<'a> {
             folders: Vec::new(),
             more: None,
         });
-        // Counted, and not reckoned from what was written here before: stopped after the
-        // files and before this, that was another number.
+        // Both as it is now, and not reckoned from what was written here before: stopped
+        // after the files and before this, that was something else.
         about.files = news.old + news.new - news.gone;
-        if news.any || about.more.is_none() {
-            about.more = Some(memory::beside(dir)?);
-        }
+        about.more = Some(memory::beside(dir)?);
         about.volume = self.volume.clone();
         about.label = crate::volume::label(&self.root);
         about.last_seen = now();
