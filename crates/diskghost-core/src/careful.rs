@@ -240,6 +240,14 @@ pub(crate) fn look(path: &Path) -> Result<Facts, Why> {
     system::look(path)
 }
 
+/// Whether the open `file` is the one that is at `path`.
+pub(crate) fn is_at(file: &File, path: &Path) -> bool {
+    match (system::facts(file), look(path)) {
+        (Ok(open), Ok(there)) => open.id == there.id,
+        _ => false,
+    }
+}
+
 /// Whether a folder between `root` and the file is a link. `root` may be one, or
 /// lie behind one: that is where the user pointed.
 pub(crate) fn behind_a_link(root: &Path, path: &Path) -> bool {

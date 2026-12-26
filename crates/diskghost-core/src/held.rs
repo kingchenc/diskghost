@@ -666,12 +666,11 @@ impl Applying<'_> {
     fn take_up(&mut self) -> Result<(), PlanError> {
         let mut all = notes(&self.opts.data);
         all.retain(|n| n.plan == self.head.id);
+        let mut unknown = false;
         if all.is_empty() {
             // The data folder may be another one, or lost.
             all = beside_roots(&self.head);
-            for note in all.iter().filter(|_| !self.opts.dry_run) {
-                note.write(&self.opts.data)?;
-            }
+            unknown = true;
         }
         for note in all.iter().filter(|n| n.emptied.is_none()) {
             let Ok((root, dir)) = note.locate() else {
@@ -690,6 +689,9 @@ impl Applying<'_> {
                 }
             } else {
                 let held = Held::take(&dir, &root, &self.head.id, note.made)?;
+                if unknown {
+                    note.write(&self.opts.data)?;
+                }
                 self.by_top
                     .insert(top_of(&root, &dir), Ok(self.holds.len()));
                 self.holds.push(held);
@@ -912,12 +914,15 @@ impl Applying<'_> {
         };
         let made = now();
         let bad = |e: std::io::Error| failed(readable(&dir), e);
-        // Noted before anything is in it.
-        note_of(&dir, plan, made)
-            .map_err(bad)?
-            .0
-            .write(&self.opts.data)?;
-        self.holds.push(Held::take(&dir, &root, plan, made)?);
+        let held = Held::take(&dir, &root, plan, made)?;
+        // Noted before anything is in it, and while no other run can end in it and
+        // take the note away.
+        let note = note_of(&dir, plan, made).map_err(bad);
+        if let Err(e) = note.and_then(|(note, _)| note.write(&self.opts.data)) {
+            let _ = held.close(|| {});
+            return Err(e);
+        }
+        self.holds.push(held);
         self.by_top.insert(top, Ok(self.holds.len() - 1));
         Ok(Ok(self.holds.len() - 1))
     }
@@ -925,10 +930,9 @@ impl Applying<'_> {
     fn finish(mut self) -> Result<ApplyReport, PlanError> {
         for held in std::mem::take(&mut self.holds) {
             let dir = held.dir.clone();
-            if held.close()? {
-                // Nothing came into it.
-                forget(&dir, &self.head.id, &self.opts.data, false);
-            } else {
+            // Where nothing came into it, it goes.
+            let gone = || forget(&dir, &self.head.id, &self.opts.data, false);
+            if !held.close(gone)? {
                 self.report.held.push(readable(&dir));
             }
         }
@@ -1059,9 +1063,7 @@ pub(crate) fn undo_watched(
             progress.files.fetch_add(done, Ordering::Relaxed);
         }
         let emptied = held.contents.any(State::Dropped);
-        if held.close()? {
-            forget(&dir, &note.plan, data, emptied);
-        }
+        held.close(|| forget(&dir, &note.plan, data, emptied))?;
     }
     if met == 0 && unreached == 0 && only.is_some() {
         return Err(PlanError("no file from there is held".into()));
@@ -1207,9 +1209,7 @@ pub(crate) fn empty_watched(
         progress.enter(phase::HELD, files, 0);
         let mut held = Held::take(&dir, &root, &note.plan, note.made)?;
         delete(&mut held, &mut report, progress, watch)?;
-        if held.close()? {
-            forget(&dir, &note.plan, data, true);
-        }
+        held.close(|| forget(&dir, &note.plan, data, true))?;
     }
     Ok(report)
 }

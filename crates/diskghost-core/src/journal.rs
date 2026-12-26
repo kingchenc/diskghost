@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 use crate::careful;
-use crate::careful::{look, Facts, Why};
+use crate::careful::{is_at, look, Facts, Why};
 use crate::plan::{failed, PlanError, PlanFile};
 
 /// Of a holding folder of one plan.
@@ -210,15 +210,32 @@ impl Held {
             how.read(true).write(true).create(true).truncate(false);
             how.open(dir.join(name)).map_err(bad)
         };
-        let lock = open(LOCK)?;
-        match fs4::FileExt::try_lock(&lock) {
-            Ok(()) => {}
-            Err(fs4::TryLockError::WouldBlock) => {
-                let why = "another diskghost is at work in it";
-                return Err(failed(crate::volume::readable(dir), why));
+        let busy = || {
+            let why = "another diskghost is at work in it";
+            failed(crate::volume::readable(dir), why)
+        };
+        let mut tries = 0;
+        let lock = loop {
+            let lock = open(LOCK)?;
+            #[cfg(test)]
+            if let Some(between) = tests::BEFORE_LOCKING.take() {
+                between();
             }
-            Err(fs4::TryLockError::Error(e)) => return Err(bad(e)),
-        }
+            match fs4::FileExt::try_lock(&lock) {
+                Ok(()) => {}
+                Err(fs4::TryLockError::WouldBlock) => return Err(busy()),
+                Err(fs4::TryLockError::Error(e)) => return Err(bad(e)),
+            }
+            // A run that ended meanwhile took the file away: who comes next would
+            // lock another one, and be let in beside this.
+            if is_at(&lock, &dir.join(LOCK)) {
+                break lock;
+            }
+            tries += 1;
+            if tries > 100 {
+                return Err(busy());
+            }
+        };
         let journal = open(JOURNAL)?;
         match std::fs::create_dir(dir.join(ASIDE)) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(bad(e)),
@@ -467,25 +484,28 @@ impl Held {
     }
 
     /// Take away what is no longer needed: folders that are empty, and with the
-    /// last file the whole of it. Says whether that is so.
-    pub(crate) fn close(mut self) -> Result<bool, PlanError> {
+    /// last file the whole of it. Says whether that is so. `gone` is called then,
+    /// while nobody else can be at work in the folder yet.
+    pub(crate) fn close(mut self, gone: impl FnOnce()) -> Result<bool, PlanError> {
         self.sync()?;
         let files = self.dir.join(FILES);
         prune(&files);
         let done = |f: &Entry| matches!(f.state, State::Home | State::Dropped);
         // Something the journal does not name keeps it all.
-        let gone = std::fs::symlink_metadata(&files)
+        let empty = std::fs::symlink_metadata(&files)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if !self.contents.files.iter().all(done) || !gone {
+        if !self.contents.files.iter().all(done) || !empty {
             return Ok(false);
         }
         let _ = std::fs::remove_dir(self.dir.join(ASIDE));
         let dir = self.dir.clone();
         drop(self.journal);
         let journal = std::fs::remove_file(dir.join(JOURNAL));
-        drop(self.lock);
         journal.map_err(|e| failed(crate::volume::readable(&dir), e))?;
+        gone();
+        // While it is locked: after that it may be another run's.
         let _ = std::fs::remove_file(dir.join(LOCK));
+        drop(self.lock);
         // Only where they are empty: others may wait beside it.
         let _ = std::fs::remove_dir(&dir);
         if let Some(above) = dir.parent() {
@@ -553,4 +573,44 @@ pub(crate) fn read_small(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(1 << 20).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Between = Box<dyn FnOnce()>;
+    thread_local! {
+        /// What happens between opening the lock's file and locking it.
+        pub(super) static BEFORE_LOCKING: RefCell<Option<Between>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_run_that_ends_lets_only_one_other_in() {
+        let d = crate::careful::tests::tmpdir("lock");
+        let dir = d.join(crate::HELD_DIR).join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        // So that the folder itself stays.
+        std::fs::write(dir.join("mine"), b"x").unwrap();
+        let take = {
+            let (dir, d) = (dir.clone(), d.clone());
+            move || Held::take(&dir, &d, "p", 1)
+        };
+        let first = take().unwrap();
+        assert!(take().is_err());
+        // The first ends when the second has the lock's file open already.
+        let ended = Box::new(move || assert!(first.close(|| {}).unwrap()));
+        BEFORE_LOCKING.set(Some(ended));
+        let second = take().unwrap();
+        let third = take().err().expect("a third was let in beside the second");
+        assert!(third.to_string().contains("another diskghost"), "{third}");
+        // What is done at the end is done before anybody else is let in.
+        let again = take.clone();
+        let asked = move || assert!(again().is_err());
+        assert!(second.close(asked).unwrap());
+        assert!(take().unwrap().close(|| {}).unwrap());
+        assert!(!dir.join(LOCK).exists() && dir.join("mine").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
