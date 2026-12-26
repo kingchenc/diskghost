@@ -793,11 +793,27 @@ pub(crate) fn modified_ns(meta: &std::fs::Metadata) -> u64 {
 mod tests {
     use super::*;
 
-    fn tmpdir(label: &str) -> PathBuf {
+    /// A folder that goes with the test, also where that fails or ends early.
+    struct Folder(PathBuf);
+
+    impl std::ops::Deref for Folder {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn tmpdir(label: &str) -> Folder {
         let d = std::env::temp_dir().join(format!("diskghost-walk-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::canonicalize(&d).unwrap()
+        Folder(std::fs::canonicalize(&d).unwrap())
     }
 
     fn write(path: &Path) {
@@ -844,7 +860,6 @@ mod tests {
         let (dirs, left_out) = walked(&d, &opts, &Bounds::with_network(&[&nas], true));
         assert_eq!(dirs, ["", "mnt", "mnt/nas", "mnt/nas/deep", "own"]);
         assert!(left_out.is_empty());
-        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
@@ -858,7 +873,6 @@ mod tests {
         assert!(!dirs.contains(&"nas/x/y/x/y/x/y".to_string()), "{dirs:?}");
         assert_eq!(left_out.len(), 1);
         assert_eq!(left_out[0].reason, Reason::Loop);
-        std::fs::remove_dir_all(&d).ok();
     }
 
     #[cfg(unix)]
@@ -891,9 +905,7 @@ mod tests {
         let (dirs, _) = walked(&d, &opts, &Bounds::with_network(&[&nas], true));
         // The first of two ways to a folder is the one taken, every time.
         assert_eq!(dirs, ["", "local", "sub", "sub/deep", "whole"]);
-        for d in [d, away] {
-            std::fs::remove_dir_all(&d).ok();
-        }
+        for d in [d, away] {}
     }
 
     /// As CompactOS keeps programs. A folder's listing does not say it.
@@ -921,7 +933,7 @@ mod tests {
             sizes.extend(b.files.iter().map(of));
         });
         sizes.sort();
-        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&*d).unwrap();
         assert_eq!(sizes[0], (plain, 1 << 20, 1 << 20));
         assert_eq!((&sizes[1].0, sizes[1].2), (&small, 1 << 20));
         let took = sizes[1].1;
@@ -958,7 +970,6 @@ mod tests {
         assert_eq!(left_out, named);
         std::fs::remove_dir(&second).unwrap();
         std::fs::remove_dir(&link).unwrap();
-        std::fs::remove_dir_all(&d).ok();
     }
 
     #[cfg(target_os = "linux")]
@@ -1086,14 +1097,13 @@ mod tests {
         let mut first = true;
         walk_into(&room, &d, d.clone(), &opts, &bounds, &progress, &mut |b| {
             if std::mem::take(&mut first) {
-                assert_eq!(b.dir == d, root_first);
+                assert_eq!(b.dir == *d, root_first);
                 while room.lock().entries < WAIT_MOST {
                     std::thread::yield_now();
                 }
             }
             then(b, &progress);
         });
-        std::fs::remove_dir_all(&d).ok();
     }
 
     /// A caller that is slower than the walk: it waits, and nothing is lost.
@@ -1125,6 +1135,9 @@ mod tests {
             let why = failed.unwrap_err();
             assert_eq!(why.downcast_ref(), Some(&"on purpose"));
         }
+        let left =
+            std::env::temp_dir().join(format!("diskghost-walk-{}-fails", std::process::id()));
+        assert!(!left.exists());
     }
 
     #[test]
@@ -1163,6 +1176,5 @@ mod tests {
         });
         let b = list(&ctx, dir, entries, &mut |_| {});
         assert_eq!(b.files.len(), 9);
-        std::fs::remove_dir_all(&d).ok();
     }
 }
