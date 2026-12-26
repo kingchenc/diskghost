@@ -349,7 +349,7 @@ impl Builder {
                             disk: bytes,
                             modified: e.modified,
                             // Of every file, as the ordinary walk says it.
-                            id: Some(e.record),
+                            id: Some(e.number),
                             ..Past::default()
                         };
                         files.push((e.name.as_os_str(), past));

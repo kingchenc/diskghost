@@ -1273,8 +1273,10 @@ impl<'a> Search<'a> {
             }
             lengths.entry(c.facts.length).or_default().push(i);
             let (ends, whole) = known.map_or((None, None), |k| (Some(k.0), k.1));
-            if !is_away && (ends, whole) != (past.ends, past.whole) {
+            let id = if is_away { None } else { cands[i].read_as() };
+            if !is_away && (id, ends, whole) != (past.id, past.ends, past.whole) {
                 let now = Past {
+                    id,
                     length: c.facts.length,
                     modified: c.facts.modified,
                     ends,
@@ -1375,22 +1377,33 @@ impl<'a> Search<'a> {
         }
         let copies = all;
         let mut cands: Vec<Cand> = paths
-            .into_iter()
+            .into_par_iter()
             .zip(&copies)
             .enumerate()
             // They are told apart already.
             .map(|(i, (path, c))| {
                 let id = Some((0, i as u64 + 1));
-                let cand = Cand::new(path, c.facts.length, c.facts.modified, false, id);
                 let now = Past {
                     length: c.facts.length,
                     modified: c.facts.modified,
                     ..Past::default()
                 };
-                let away = self.is_away(&c.names[0]);
-                match &pasts[i] {
-                    Some(past) if away || now.is_same_file(past) => cand.remembered(past, away),
-                    _ => cand,
+                let known = pasts[i].as_ref();
+                if let Some(past) = known.filter(|_| self.is_away(&c.names[0])) {
+                    let cand = Cand::new(path, c.facts.length, c.facts.modified, false, id);
+                    return cand.remembered(past, None);
+                }
+                // The drive is the one that is remembered. The file is only where it
+                // has the same number too: another one can have its length and time.
+                let known = known.filter(|past| past.ends.is_some() && now.looks_like(past));
+                let own = known.and_then(|past| {
+                    let own = crate::dupes::id_now(&path)?;
+                    (past.id == Some(own.1)).then_some((past, own))
+                });
+                let cand = Cand::new(path, c.facts.length, c.facts.modified, false, id);
+                match own {
+                    Some((past, own)) => cand.remembered(past, Some(own)),
+                    None => cand,
                 }
             })
             .collect();

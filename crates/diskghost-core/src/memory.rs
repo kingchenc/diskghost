@@ -41,7 +41,7 @@ pub(crate) struct Past {
     pub(crate) disk: u64,
     /// Nanoseconds since 1970; 0 where nobody knows.
     pub(crate) modified: u64,
-    /// Its number on its volume, where it may have another name.
+    /// Its number on its volume, where that has any.
     pub(crate) id: Option<u64>,
     /// It was met by several names.
     pub(crate) several: bool,
@@ -51,32 +51,27 @@ pub(crate) struct Past {
 }
 
 impl Past {
-    /// Whether both can only be one file that was not written to in between.
-    pub(crate) fn is_same_file(&self, other: &Past) -> bool {
-        self.modified != 0
-            && (self.length, self.modified) == (other.length, other.modified)
-            && (self.id.is_none() || other.id.is_none() || self.id == other.id)
+    /// Whether both have one length and one time. That does not make them one file:
+    /// another drive's can stand at the same path.
+    pub(crate) fn looks_like(&self, other: &Past) -> bool {
+        self.modified != 0 && (self.length, self.modified) == (other.length, other.modified)
     }
 
-    /// As it was listed now, with what was known of it `before` where it is the same
-    /// file: a walk does not always say all.
-    pub(crate) fn still(self, before: &Past) -> Past {
-        if !self.is_same_file(before) {
+    /// With what is known of `other`, where that is the same file and was not written
+    /// to in between. `now` asks the file itself for its number: some listings say
+    /// none, or another one than the file does. In doubt it is not the same.
+    pub(crate) fn with_all_of(self, other: &Past, now: impl FnOnce() -> Option<u64>) -> Past {
+        if !self.looks_like(other) || other.id.is_none() {
+            return self;
+        }
+        let same = self.id == other.id;
+        // Nothing is lost where there is nothing to take over.
+        if !same && (other.ends.is_none() || now() != other.id) {
             return self;
         }
         Past {
-            id: self.id.or(before.id),
-            several: self.several || before.several,
-            ..self.with_hashes_of(before)
-        }
-    }
-
-    /// With the hashes of `other`, where that is the same file and knows more.
-    pub(crate) fn with_hashes_of(self, other: &Past) -> Past {
-        if !self.is_same_file(other) {
-            return self;
-        }
-        Past {
+            id: other.id,
+            several: self.several || other.several,
             ends: self.ends.or(other.ends),
             whole: self.whole.or(other.whole),
             ..self

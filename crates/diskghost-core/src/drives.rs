@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bounds::as_shown;
 use crate::careful::Why;
-use crate::dupes::{replace_file, replace_with};
+use crate::dupes::{id_now, replace_file, replace_with};
 use crate::ignore::Rules;
 use crate::memory::{
     self, add, bytes_of, get_facts, is_within, joined, key_of, path_of, put_facts, Memory, Past,
@@ -370,13 +370,13 @@ impl Recorder {
     pub(crate) fn batch(&mut self, b: &Batch) {
         let files = b.files.iter().zip(&b.modified).zip(&b.known).enumerate();
         let files = files.filter(|(_, (_, known))| known.is_none_or(|k| !k.by_link));
-        let files = files.filter_map(|(nth, ((f, modified), known))| {
-            let number = b.numbers.get(nth).copied();
+        let files = files.filter_map(|(nth, ((f, modified), _))| {
+            let number = *b.numbers.get(nth)?;
             let past = Past {
                 length: f.logical_size,
                 disk: f.size,
                 modified: *modified,
-                id: known.map(|k| k.id.1).or(number),
+                id: crate::names::numbered(0, number).map(|id| id.1),
                 ..Past::default()
             };
             Some((f.path.file_name()?, past))
@@ -648,14 +648,10 @@ impl<'a> Part<'a> {
         }
     }
 
-    /// A file's number as this volume always says it: NTFS counts above it how often
-    /// it was used, which its file table alone does not tell.
-    fn id(&self, id: u64) -> u64 {
-        if cfg!(windows) && self.volume.fs == "NTFS" {
-            id & 0xFFFF_FFFF_FFFF
-        } else {
-            id
-        }
+    /// The number the file at that place has by its own word now.
+    fn number(&self, folder: &[u8], name: &[u8]) -> Option<u64> {
+        let (_, path) = self.walked(&joined(folder, name))?;
+        Some(id_now(&path)?.1)
     }
 
     fn files(&self, nth: usize) -> Files<'_> {
@@ -666,10 +662,7 @@ impl<'a> Part<'a> {
 
     fn mark_several(&mut self) {
         let all = (0..self.folders.len()).flat_map(|n| self.files(n));
-        let mut ids: Vec<u64> = all
-            .filter_map(|(_, p)| p.id)
-            .map(|id| self.id(id))
-            .collect();
+        let mut ids: Vec<u64> = all.filter_map(|(_, p)| p.id).collect();
         ids.sort_unstable();
         let twice = ids.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]);
         self.several = twice.collect();
@@ -679,7 +672,12 @@ impl<'a> Part<'a> {
     /// `root`: the own path of what was walked.
     fn take_hashes(&mut self, hashes: &HashCache, root: &Path) {
         let roots = [plain(root), plain(&self.from.root)];
-        hashes.each(|path, past| {
+        hashes.each(|path, volume, past| {
+            // Another drive had this letter then. Elsewhere a volume has no number that
+            // lasts, and the file's own has to do.
+            if cfg!(windows) && self.volume.id != Some(format!("{volume:08x}")) {
+                return;
+            }
             let path = plain(path);
             let below = |root: &PathBuf| {
                 let below = path.strip_prefix(root).ok()?;
@@ -696,22 +694,22 @@ impl<'a> Part<'a> {
             let folder = joined(&way.volume, rest.strip_prefix(&[0]).unwrap_or(rest));
             let mut own = Vec::new();
             bytes_of(name, &mut own);
-            let id = past.id.map(|id| self.id(id));
             let folder = self.hashes.entry(folder).or_default();
-            folder.entry(own).or_default().push(Past { id, ..past });
+            folder.entry(own).or_default().push(past);
         });
     }
 
     /// A file as it was listed, with all that is known of it.
     fn facts(&self, folder: &[u8], name: &[u8], p: Past) -> Past {
-        let id = p.id.map(|id| self.id(id));
         let own = Past {
-            id,
-            several: id.is_some_and(|id| self.several.contains(&id)),
+            several: p.id.is_some_and(|id| self.several.contains(&id)),
             ..p
         };
         let read = self.hashes.get(folder).and_then(|f| f.get(name));
-        read.into_iter().flatten().fold(own, Past::with_hashes_of)
+        let read = read.into_iter().flatten();
+        read.fold(own, |own, read| {
+            own.with_all_of(read, || self.number(folder, name))
+        })
     }
 
     /// The path as it was walked.
@@ -848,7 +846,7 @@ impl<'a> Part<'a> {
                 next = new.next();
             }
             if let Some((_, _, p)) = next.filter(|(f, n, _)| (*f, *n) == (folder, name)) {
-                let p = p.still(&was);
+                let p = p.with_all_of(&was, || self.number(folder, name));
                 if p != was {
                     news.changed(folder, name, &p)?;
                 }
@@ -943,8 +941,9 @@ impl News {
     }
 }
 
-/// Keep the hashes a search has read of files of `drive`: by folder and name, sorted.
-/// Only where that is still the file that is remembered.
+/// Keep the hashes a search has read of files of `drive`: by folder and name, sorted,
+/// each with the number of the file it was read from. Only where what is remembered
+/// has that length and time.
 pub(crate) fn learn(
     data: &Path,
     drive: &Drive,
@@ -968,7 +967,16 @@ pub(crate) fn learn(
                 .is_some()
             {}
             if let Some((_, _, p)) = read.next_if(|(f, n, _)| (f.as_slice(), n.as_slice()) == at) {
-                let now = was.with_hashes_of(p);
+                let now = if was.looks_like(p) && p.id.is_some() {
+                    Past {
+                        id: p.id,
+                        ends: p.ends,
+                        whole: p.whole,
+                        ..was
+                    }
+                } else {
+                    was
+                };
                 if now != was {
                     news.changed(folder, name, &now)?;
                 }

@@ -239,6 +239,8 @@ struct Rec {
     /// Base record this belongs to (itself for a base record).
     base: u64,
     is_dir: bool,
+    /// How often the record was used: Windows says it above the file's number.
+    used: u16,
     /// (parent record, name) per non-DOS file name — several for hard links.
     names: Vec<(u64, OsString)>,
     /// The short aliases (8.3) of those, only where this record has no other
@@ -266,6 +268,7 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
     let mut r = Rec {
         base: if base == 0 { index } else { base },
         is_dir: flags & 2 != 0,
+        used: u16_at(rec, 0x10)?,
         ..Rec::default()
     };
     let mut dos_names: Vec<(u64, OsString)> = Vec::new();
@@ -394,6 +397,7 @@ fn read_tags(volumes: &[File], cluster: u64, mut records: Vec<&mut Rec>) -> std:
 /// A merged base record.
 struct Node {
     is_dir: bool,
+    used: u16,
     names: Vec<(u64, OsString)>,
     modified: u64,
     surrogate: bool,
@@ -582,6 +586,7 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
         };
         *slot = Some(Node {
             is_dir: r.is_dir,
+            used: r.used,
             names: r.names,
             modified: r.modified,
             surrogate: r.surrogate,
@@ -628,6 +633,8 @@ pub(crate) struct Table {
 /// What a tree needs to know about one entry.
 pub(crate) struct Entry<'a> {
     pub(crate) record: u64,
+    /// The number Windows says it has.
+    pub(crate) number: u64,
     pub(crate) name: &'a OsString,
     pub(crate) is_dir: bool,
     /// A cloud placeholder (file or folder): sizes and contents must be
@@ -675,6 +682,7 @@ impl Table {
             let names = names.iter().map(|(p, n)| (*p, OsString::from(*n)));
             nodes[*number as usize] = Some(Node {
                 is_dir: *is_dir,
+                used: 1,
                 names: names.collect(),
                 modified: 0,
                 surrogate: false,
@@ -744,6 +752,7 @@ impl Table {
             let n = self.nodes[l.1 as usize].as_ref()?;
             Some(Entry {
                 record: u64::from(l.1),
+                number: u64::from(n.used) << 48 | u64::from(l.1),
                 name: &n.names[l.2 as usize].1,
                 is_dir: n.is_dir,
                 cloud: n.cloud || self.synced.contains(&u64::from(l.1)),
@@ -867,7 +876,7 @@ pub(crate) fn walk(
                 });
                 b.modified.push(e.modified);
                 b.known.push(e.known());
-                b.numbers.push(e.record);
+                b.numbers.push(e.number);
             }
         }
         progress.bytes.store(bytes, Ordering::Relaxed);

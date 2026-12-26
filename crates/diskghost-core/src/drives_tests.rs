@@ -631,6 +631,84 @@ fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
     c.done();
 }
 
+/// The same length and time at the same path make no file the one that was read.
+#[test]
+fn what_was_read_of_another_file_proves_nothing() {
+    let c = Case::new("another");
+    let own = c.put("own/p.jpg", &[7; 200_000]);
+    let stick = c.put("stick/p.jpg", &[7; 200_000]);
+    let time = std::fs::metadata(&stick).unwrap().modified().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&own)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let hashes = HashCache::new();
+    let progress = Progress::default();
+    progress.record();
+    find_duplicates_cached(&c.root, 1, &Options::default(), &progress, &hashes);
+    remember(&progress, &c.data, Some(&hashes)).unwrap();
+    let whole = |c: &Case| {
+        let all = c.known().into_iter();
+        all.map(|(_, p)| p.whole.is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(whole(&c), [true, true]);
+    let before = c.known();
+    let mut bad = vec![7; 200_000];
+    bad[100_000] = 8;
+    let other = c.put("other", &bad);
+    let file = File::options().write(true).open(&other).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    std::fs::rename(&other, &stick).unwrap();
+    // By the memory alone, before it was scanned again.
+    let s = everywhere(&c, &PlanOptions::default());
+    assert!(s.groups.is_empty(), "{:?}", s.groups);
+    let after = c.known();
+    assert_eq!(after[0], before[0]);
+    assert_ne!(after[1].1.id, before[1].1.id);
+    assert_eq!(after[1].1.whole, Some(*blake3::hash(&bad).as_bytes()));
+    // A scan with the hashes of the file that was there takes none of them over, also
+    // where nothing is remembered yet.
+    forget_drive(&c.data, &c.drive().id).unwrap();
+    c.scan_with(&c.root, &Options::default(), Some(&hashes));
+    assert_eq!(whole(&c), [true, false]);
+    c.done();
+}
+
+/// A listing that says no numbers, as of some file systems, or others than the files
+/// do: then the file is asked.
+#[test]
+fn a_file_is_asked_where_its_listing_does_not_say_which_it_is() {
+    let past = |id| Past {
+        length: 5,
+        modified: 7,
+        id,
+        ..Past::default()
+    };
+    let read = Past {
+        ends: Some([1; 32]),
+        ..past(Some(3))
+    };
+    let never = || panic!("asked");
+    assert_eq!(past(Some(3)).with_all_of(&read, never), read);
+    for listed in [None, Some(9)] {
+        assert_eq!(past(listed).with_all_of(&read, || Some(3)), read);
+        for now in [None, Some(4)] {
+            assert_eq!(past(listed).with_all_of(&read, || now), past(listed));
+        }
+    }
+    // Without a number of its own nothing proves which file was read.
+    let nobody = Past { id: None, ..read };
+    assert_eq!(past(None).with_all_of(&nobody, never), past(None));
+    let later = Past {
+        modified: 8,
+        ..read
+    };
+    assert_eq!(past(Some(3)).with_all_of(&later, never), past(Some(3)));
+}
+
 #[test]
 fn a_search_over_all_drives_goes_by_what_is_there_now() {
     let c = Case::new("now");
