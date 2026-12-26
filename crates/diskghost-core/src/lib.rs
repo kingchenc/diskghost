@@ -179,7 +179,7 @@ impl Progress {
     /// What the ignore list made a duplicate search leave out
     /// ([`Options::ignore`]).
     pub fn ignored(&self) -> Option<LeftOut> {
-        self.ignored.lock().map_or_else(|_| None, |i| i.clone())
+        self.ignored.lock().ok()?.clone()
     }
     /// Set the counters from outside — for an operation that runs in another
     /// process and reports its progress back (the elevated MFT helper).
