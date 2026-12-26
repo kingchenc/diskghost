@@ -282,7 +282,7 @@ test("isProtectedPath tells program and game files from the user's own", () => {
 });
 
 test("folderSets groups duplicates by the folders their copies are in", () => {
-  const a = "G:\\Halo\\Sound\\SFX", b = "G:\\Halo\\subgames\\CampaignS1\\Sound\\SFX";
+  const a = "D:\\Some Game\\Sound\\SFX", b = "D:\\Some Game\\subgames\\CampaignS1\\Sound\\SFX";
   const sets = lib.folderSets([
     { files: [`${a}\\x.pck`, `${b}\\x.pck`], wasted: 100 },
     { files: [`${b}\\y.pck`, `${a}\\y.pck`], wasted: 50 },
