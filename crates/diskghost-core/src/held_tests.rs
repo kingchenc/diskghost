@@ -872,6 +872,8 @@ fn what_no_line_knows_is_never_deleted() {
         all_named(&gone.left, folder, kind);
         let stays = in_there(folder);
         assert_eq!(gone.deleted as usize + stays.len(), 4, "{kind}");
+        assert_eq!((gone.deleted, gone.bytes), (dry.deleted, dry.bytes));
+        assert_eq!(whys(&gone.left), whys(&dry.left), "{kind}");
         if !newline {
             let without = usize::from(kind == "move" || kind == "group");
             assert!(stays.len() >= without, "{kind}");

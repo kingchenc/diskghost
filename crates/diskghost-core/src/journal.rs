@@ -899,10 +899,12 @@ pub(crate) fn peek_all(dir: &Path) -> Result<Peeked, Why> {
             };
             let m = move_at(journal, f)?;
             places.insert(key(&m.file.place));
+            let group = contents.groups.get(m.group as usize);
             files.push(Waiting {
                 state: f.state,
                 place: m.file.place,
                 disk: m.disk,
+                has_group: group.is_some_and(Option::is_some),
             });
         }
         let unknown = unknown(dir, |key| places.contains(&key), |n| contents.waits(n));
@@ -939,6 +941,8 @@ pub(crate) struct Waiting {
     pub(crate) place: Place,
     /// The space it takes.
     pub(crate) disk: u64,
+    /// Whether the journal says which files stayed for it.
+    pub(crate) has_group: bool,
 }
 
 /// Not more than this is read of a small file of ours.

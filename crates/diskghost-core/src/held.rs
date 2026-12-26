@@ -1154,7 +1154,7 @@ fn back(held: &Held, n: u32, file: &PlanFile, watch: Watch<'_>) -> Result<(), Wh
 ///
 /// The file that stays is read whole once a group, then every held copy; only one
 /// that is equal is deleted. What is not, or has no file left that is equal to it,
-/// stays held and is named. A dry run counts, and reads nothing.
+/// stays held and is named. A dry run counts by the journal, and reads none of them.
 pub fn empty_held(
     which: Option<&str>,
     data: &Path,
@@ -1188,7 +1188,7 @@ pub(crate) fn empty_watched(
             true => peek_all(&dir),
             false => Err(Why::Gone),
         });
-        let all = match there {
+        let mut all = match there {
             Ok(all) => all,
             Err(why) => {
                 // Somebody deleted it, if it is surely not there.
@@ -1204,6 +1204,16 @@ pub(crate) fn empty_watched(
             report.damaged.push(readable(&dir));
         }
         if dry_run {
+            // What would stay, as far as the journal tells.
+            all.files.retain(|f| {
+                let why = match f {
+                    f if f.state == State::Lost => Why::Gone,
+                    f if !f.has_group => Why::NoKeptKnown,
+                    _ => return true,
+                };
+                report.left.push(left(f.place.shown.clone(), &why));
+                false
+            });
             let unknown = strangers(&root, &dir, all.unknown, None);
             report.left.extend(unknown);
             let (files, bytes) = sums(&all.files);
