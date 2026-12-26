@@ -731,3 +731,35 @@ fn find_refuses_what_it_cannot_search() {
         assert!(err.contains(why), "{args:?}: {err}");
     }
 }
+
+/// A network drive below the folder: `/proc` has none, so this one only runs
+/// where the machine has a mount to look at (Linux: `/dev/shm` below `/dev`).
+#[cfg(target_os = "linux")]
+#[test]
+fn one_file_system_names_what_it_left_out() {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    if !table.contains(" /dev/shm ") {
+        return;
+    }
+    let (v, text) = json(&["scan", "/dev", "-x", "--top", "1000"]);
+    let left_out = v["not_entered"].as_array().unwrap();
+    let shm = serde_json::json!({"path": "/dev/shm", "reason": "other_file_system"});
+    assert!(left_out.contains(&shm), "{text}");
+    let children = v["children"].as_array().unwrap();
+    let shown = children.iter().find(|c| c["path"] == "/dev/shm").unwrap();
+    assert_eq!(shown["complete"], false);
+    assert_eq!(shown["not_measured"], "other_file_system");
+    assert!(
+        v.get("complete").is_none(),
+        "what was to be read was: {text}"
+    );
+    let (all, _) = json(&["scan", "/dev"]);
+    assert!(all.get("not_entered").is_none());
+    let (found, _) = json(&["find", "shm", "/dev", "-x"]);
+    assert!(found["not_entered"].as_array().unwrap().contains(&shm));
+    let both = Command::new(bin())
+        .args(["scan", "/dev", "-x", "--network"])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+}

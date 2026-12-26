@@ -15,7 +15,8 @@ use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::snapshot::{ENTRY_DIR, ENTRY_FILE};
+use crate::bounds::{NotEntered, Reason};
+use crate::snapshot::{reason_of, ENTRY_DIR, ENTRY_FILE};
 use crate::walk::{walk, Batch, Engine};
 use crate::{
     disk_space, DirSize, ExtStat, FileEntry, FileStats, Options, Progress, ScanReport, SizeBucket,
@@ -51,6 +52,8 @@ pub(crate) struct Node {
     /// Whether this directory and everything below it was read, so its totals
     /// are exact — set once the walk is done.
     complete: bool,
+    /// Why it was not read, where that was intent.
+    pub(crate) not_entered: Option<Reason>,
 }
 
 /// Byte order of two names — the order children and files are kept in.
@@ -71,6 +74,8 @@ pub struct ScanTree {
     /// Links, sockets, devices: seen by the directory walk, neither counted nor
     /// followed. The MFT and a snapshot do not say them.
     pub(crate) others: Vec<PathBuf>,
+    /// What was left out by intent, by path once the walk is done.
+    not_entered: Vec<NotEntered>,
     cancelled: bool,
     engine: Engine,
     /// Why the MFT was asked for but the directory walk ran.
@@ -87,6 +92,27 @@ struct Builder {
     /// created on the spot and found here later.
     pending: HashMap<PathBuf, usize>,
     ext_ids: HashMap<Box<str>, u32>,
+}
+
+/// An empty tree to be filled.
+fn builder(root: &Path) -> Builder {
+    Builder {
+        tree: ScanTree {
+            root: root.to_path_buf(),
+            nodes: vec![Node::new(OsStr::new(""), None)],
+            exts: Vec::new(),
+            skipped: 0,
+            others: Vec::new(),
+            not_entered: Vec::new(),
+            cancelled: false,
+            engine: Engine::Walk,
+            mft_fallback: None,
+            disk_total: 0,
+            disk_free: 0,
+        },
+        pending: HashMap::new(),
+        ext_ids: HashMap::new(),
+    }
 }
 
 impl Builder {
@@ -158,6 +184,13 @@ impl Builder {
             let cid = self.push(id, name);
             self.pending.insert(sub, cid);
         }
+        for n in &batch.not_entered {
+            // Nothing will come of it, so it waits for no batch.
+            if let Some(cid) = self.pending.remove(&n.path) {
+                self.tree.nodes[cid].not_entered = Some(n.reason);
+            }
+        }
+        self.tree.not_entered.extend(batch.not_entered);
 
         let mut files = Vec::with_capacity(batch.files.len());
         let mut size = 0u64;
@@ -197,7 +230,7 @@ impl Builder {
                 node.size,
                 node.file_count,
                 node.dir_count + 1,
-                node.complete,
+                node.complete || node.not_entered.is_some(),
                 node.parent,
             );
             if let Some(p) = parent {
@@ -218,6 +251,7 @@ impl Builder {
                 .files
                 .sort_by(|a, b| cmp_name(&a.name, &b.name));
         }
+        tree.not_entered.sort_by(|a, b| a.path.cmp(&b.path));
         let (disk_total, disk_free) = disk_space(&tree.root);
         tree.disk_total = disk_total;
         tree.disk_free = disk_free;
@@ -363,6 +397,7 @@ impl Node {
             files: Vec::new(),
             listed: false,
             complete: false,
+            not_entered: None,
         }
     }
 }
@@ -371,22 +406,7 @@ impl ScanTree {
     /// Walk `root` (honouring `opts`, reporting to `progress`) and build the
     /// tree while the walk is still listing directories.
     pub fn build(root: &Path, opts: &Options, progress: &Progress) -> ScanTree {
-        let mut b = Builder {
-            tree: ScanTree {
-                root: root.to_path_buf(),
-                nodes: vec![Node::new(OsStr::new(""), None)],
-                exts: Vec::new(),
-                skipped: 0,
-                others: Vec::new(),
-                cancelled: false,
-                engine: Engine::Walk,
-                mft_fallback: None,
-                disk_total: 0,
-                disk_free: 0,
-            },
-            pending: HashMap::new(),
-            ext_ids: HashMap::new(),
-        };
+        let mut b = builder(root);
         let (engine, fallback) = fill(&mut b, root, opts, progress);
         b.tree.engine = engine;
         b.tree.mft_fallback = fallback;
@@ -406,22 +426,7 @@ impl ScanTree {
     /// relative to `root` with `/` between components; kinds are the
     /// snapshot's `ENTRY_*` values.
     pub(crate) fn from_entries(root: &Path, entries: Vec<(Vec<u8>, u8, u64)>) -> ScanTree {
-        let mut b = Builder {
-            tree: ScanTree {
-                root: root.to_path_buf(),
-                nodes: vec![Node::new(OsStr::new(""), None)],
-                exts: Vec::new(),
-                skipped: 0,
-                others: Vec::new(),
-                cancelled: false,
-                engine: Engine::Walk,
-                mft_fallback: None,
-                disk_total: 0,
-                disk_free: 0,
-            },
-            pending: HashMap::new(),
-            ext_ids: HashMap::new(),
-        };
+        let mut b = builder(root);
         b.tree.nodes[0].listed = true;
         // Node ids of the folders on the path to the current entry.
         let mut stack: Vec<usize> = vec![0];
@@ -436,6 +441,11 @@ impl ScanTree {
             if kind != ENTRY_FILE {
                 let id = b.push(parent, &name);
                 b.tree.nodes[id].listed = kind == ENTRY_DIR;
+                if let Some(reason) = reason_of(kind) {
+                    b.tree.nodes[id].not_entered = Some(reason);
+                    let path = b.tree.path_of(id);
+                    b.tree.not_entered.push(NotEntered { path, reason });
+                }
                 stack.push(id);
             } else {
                 let ext = b.ext_id(&name);
@@ -524,9 +534,10 @@ impl ScanTree {
         }
     }
 
-    /// True if every directory was read: no depth limit cut the walk short
-    /// and it was not cancelled. Only then are the totals exact — and only
-    /// then is the tree worth a snapshot to compare against.
+    /// True if every directory that was to be read was: no depth limit cut the
+    /// walk short and it was not cancelled. Only then are the totals exact — and
+    /// only then is the tree worth a snapshot to compare against. A network drive
+    /// left out by intent ([`ScanReport::not_entered`]) is no gap in that.
     pub fn complete(&self) -> bool {
         self.nodes[0].complete
     }
@@ -575,6 +586,7 @@ impl ScanTree {
                     size: n.size,
                     file_count: n.file_count,
                     complete: n.complete,
+                    not_measured: n.not_entered,
                 }
             })
             .collect()
@@ -672,6 +684,7 @@ impl ScanTree {
         top_files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
 
         ScanReport {
+            not_entered: self.not_entered(&base),
             root: base,
             total_size: node.size,
             total_files: node.file_count,
@@ -686,6 +699,12 @@ impl ScanTree {
             cancelled: self.cancelled,
             complete: node.complete,
         }
+    }
+
+    /// What was left out by intent at or below `base`.
+    pub(crate) fn not_entered(&self, base: &Path) -> Vec<NotEntered> {
+        let below = self.not_entered.iter().filter(|n| n.path.starts_with(base));
+        below.cloned().collect()
     }
 
     /// Every directory below the root with its subtree totals, sorted by path.
@@ -708,6 +727,7 @@ impl ScanTree {
                 size: n.size,
                 file_count: n.file_count,
                 complete: n.complete,
+                not_measured: n.not_entered,
             });
         }
         out
@@ -727,6 +747,7 @@ impl ScanTree {
             self.nodes[parent].children.retain(|&c| c != id);
             self.subtract(parent, size, files, dirs);
             self.recheck_complete(parent);
+            self.not_entered.retain(|n| !n.path.starts_with(path));
             // The subtree is unreachable now; give its memory back.
             let mut stack = vec![id];
             while let Some(i) = stack.pop() {
@@ -755,8 +776,9 @@ impl ScanTree {
     fn recheck_complete(&mut self, mut id: usize) {
         loop {
             let n = &self.nodes[id];
+            let whole = |c: &Node| c.complete || c.not_entered.is_some();
             let complete =
-                n.listed && !self.cancelled && n.children.iter().all(|&c| self.nodes[c].complete);
+                n.listed && !self.cancelled && n.children.iter().all(|&c| whole(&self.nodes[c]));
             self.nodes[id].complete = complete;
             match self.nodes[id].parent {
                 Some(p) => id = p,
@@ -1062,6 +1084,74 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_left_out_is_named_and_no_gap() {
+        // As the walk hands it over: a network drive in a folder of its own.
+        let root = PathBuf::from("/r");
+        let nas = root.join("mnt/nas");
+        let reason = Reason::Network;
+        let file = FileEntry {
+            path: root.join("a.bin"),
+            size: 5,
+            logical_size: 5,
+        };
+        let build = |entered: bool| {
+            let mut b = builder(&root);
+            b.add(Batch {
+                files: vec![file.clone()],
+                subdirs: vec![root.join("mnt")],
+                ..Batch::new(root.clone())
+            });
+            let not_entered = NotEntered {
+                path: nas.clone(),
+                reason,
+            };
+            b.add(Batch {
+                subdirs: vec![nas.clone()],
+                not_entered: if entered { vec![] } else { vec![not_entered] },
+                ..Batch::new(root.join("mnt"))
+            });
+            if entered {
+                b.add(Batch {
+                    files: vec![FileEntry {
+                        path: nas.join("big.iso"),
+                        size: 1000,
+                        logical_size: 1000,
+                    }],
+                    ..Batch::new(nas.clone())
+                });
+            }
+            b.finish(false)
+        };
+        let mut tree = build(false);
+        let snap = crate::Snapshot::capture(&tree);
+        let back = snap.to_tree().unwrap();
+        for t in [&tree, &back] {
+            let r = t.root_report(10);
+            assert!(r.complete && t.complete(), "it is no gap in the scan");
+            assert_eq!((r.total_size, r.total_dirs), (5, 2));
+            assert_eq!(r.not_entered.len(), 1);
+            let mnt = t.report(&root.join("mnt"), 10).unwrap();
+            let shown = &mnt.children[0];
+            assert!(!shown.complete, "never shown as empty");
+            assert_eq!(shown.not_measured, Some(reason));
+            assert_eq!(mnt.not_entered[0].path, nas);
+        }
+
+        // Against a scan that did go in: the drive is left out of both.
+        let old = crate::Snapshot::capture(&build(true));
+        for (a, b) in [(&old, &snap), (&snap, &old), (&snap, &snap)] {
+            for at in [&root, &root.join("mnt")] {
+                let d = crate::diff(a, b, at).unwrap();
+                assert!(d.is_unchanged(), "{d:?}");
+                assert_eq!(d.old_size, if *at == root { 5 } else { 0 });
+            }
+        }
+
+        assert!(tree.remove(&root.join("mnt")));
+        assert!(tree.complete() && tree.root_report(1).not_entered.is_empty());
+    }
+
+    #[test]
     fn cancelled_walk_is_flagged() {
         let d = tmpdir("cancel");
         write(&d.join("a/1.bin"), &[0u8; 10]);
@@ -1099,25 +1189,9 @@ mod tests {
                 .collect(),
             modified: vec![0; files.len()],
             subdirs: subdirs.iter().map(PathBuf::from).collect(),
-            others: Vec::new(),
-            skipped: 0,
+            ..Batch::new(PathBuf::new())
         };
-        let mut b = Builder {
-            tree: ScanTree {
-                root: root.clone(),
-                nodes: vec![Node::new(OsStr::new(""), None)],
-                exts: Vec::new(),
-                skipped: 0,
-                others: Vec::new(),
-                cancelled: false,
-                engine: Engine::Walk,
-                mft_fallback: None,
-                disk_total: 0,
-                disk_free: 0,
-            },
-            pending: HashMap::new(),
-            ext_ids: HashMap::new(),
-        };
+        let mut b = builder(&root);
         b.add(batch("/r/p/q", &[], &[("/r/p/q/a.TXT", 5)]));
         b.add(batch("/r", &["/r/p", "/r/z"], &[("/r/top.bin", 1)]));
         b.add(batch("/r/p", &["/r/p/q"], &[("/r/p/b.txt", 2)]));

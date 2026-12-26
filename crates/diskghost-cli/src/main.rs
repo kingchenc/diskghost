@@ -13,8 +13,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use diskghost_core::{
     diff, du, find_duplicates_cached, format_timestamp, human_delta, human_size, phase, reclaim,
     remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport, HashCache, Kind,
-    Options, Progress, Query, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport,
-    ScanTree, Snapshot, HASH_SAVE_INTERVAL,
+    NotEntered, Options, Progress, Query, Reason, ReclaimAction, ReclaimReport, RemoveMode,
+    RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
@@ -131,7 +131,10 @@ enum Command {
         #[arg(
             long = "in",
             value_name = "FILE",
-            conflicts_with_all = ["path", "max_depth", "follow_symlinks", "threads", "mft"]
+            conflicts_with_all = [
+                "path", "max_depth", "follow_symlinks", "threads", "mft", "network",
+                "one_file_system"
+            ]
         )]
         snapshot: Option<PathBuf>,
         /// With --in: only below this folder of the snapshot.
@@ -229,6 +232,14 @@ struct WalkArgs {
     /// directory walk otherwise).
     #[arg(long)]
     mft: bool,
+    /// Go into network drives (NFS, SMB, sshfs and other FUSE mounts) below the
+    /// root or behind a followed link too. Otherwise they are named and not
+    /// read; one that is the root itself always is.
+    #[arg(long)]
+    network: bool,
+    /// Stay on the file system of the root, as `du -x`.
+    #[arg(short = 'x', long, conflicts_with = "network")]
+    one_file_system: bool,
 }
 
 impl WalkArgs {
@@ -239,6 +250,8 @@ impl WalkArgs {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            network: self.network,
+            one_file_system: self.one_file_system,
         }
     }
 }
@@ -467,13 +480,16 @@ fn main() -> ExitCode {
             }
             let opts = walk.to_options();
             let hashes = cache.as_deref().map(HashCache::load).unwrap_or_default();
+            let mut not_entered = Vec::new();
             let groups = with_progress(|p| {
                 let min = min_mb * 1024 * 1024;
                 let search = || find_duplicates_cached(&path, min, &opts, p, &hashes);
-                match &cache {
+                let groups = match &cache {
                     Some(file) => hashes.saving_while(file, HASH_SAVE_INTERVAL, search),
                     None => search(),
-                }
+                };
+                not_entered = p.not_entered();
+                groups
             });
             // With --json, warnings go into the output instead of stderr.
             let mut warnings = Vec::new();
@@ -489,12 +505,14 @@ fn main() -> ExitCode {
             }
             if !cli.json {
                 print_dupes(&groups);
+                print_not_entered(&not_entered);
             }
             let reclaimed = reclaim_arg.map(|arg| run_reclaim(&groups, arg.into(), !apply));
             if cli.json {
                 let out = DupesOutput {
                     groups: &groups,
                     reclaim: reclaimed.as_ref(),
+                    not_entered: &not_entered,
                     warnings,
                 };
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -608,6 +626,9 @@ struct DupesOutput<'a> {
     groups: &'a [DupGroup],
     #[serde(skip_serializing_if = "Option::is_none")]
     reclaim: Option<&'a ReclaimReport>,
+    /// Folders left out by intent: network drives, other file systems.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    not_entered: &'a [NotEntered],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -715,6 +736,20 @@ fn dir_size_text(size: u64, complete: bool) -> String {
     }
 }
 
+/// Names what was left out by intent, and how to have it.
+fn print_not_entered(all: &[NotEntered]) {
+    const SHOWN: usize = 5;
+    for n in all.iter().take(SHOWN) {
+        println!("  not entered: {} ({})", n.path.display(), n.reason);
+    }
+    if all.len() > SHOWN {
+        println!("  not entered: … and {} more", all.len() - SHOWN);
+    }
+    if all.iter().any(|n| n.reason == Reason::Network) {
+        println!("  (--network goes into network drives, or name one as the folder)");
+    }
+}
+
 fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
     println!("Scan of {}", r.root.display());
     let at_least = if r.complete { "" } else { "≥ " };
@@ -737,6 +772,7 @@ fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
     if r.skipped > 0 {
         println!("  skipped: {} unreadable entries (permissions?)", r.skipped);
     }
+    print_not_entered(&r.not_entered);
     if r.cancelled {
         println!("  CANCELLED: partial result, the numbers cover only what was scanned");
     } else if !r.complete {
@@ -749,10 +785,10 @@ fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
 
     println!("Biggest sub-folders:");
     for d in &r.children {
-        let note = if !d.complete && d.size == 0 {
-            "  (not measured)"
-        } else {
-            ""
+        let note = match d.not_measured {
+            Some(why) => format!("  (not measured: {why})"),
+            None if !d.complete && d.size == 0 => "  (not measured)".to_string(),
+            None => String::new(),
         };
         println!(
             "  {:>10}  {}{note}",
@@ -794,6 +830,7 @@ fn print_find(r: &FindReport, skipped: u64) {
     if skipped > 0 {
         println!("  skipped: {skipped} unreadable entries (permissions?)");
     }
+    print_not_entered(&r.not_entered);
     if !r.hits.is_empty() || !r.links.is_empty() {
         println!();
     }

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
     diff, disk_space, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport,
-    DirSize, DupGroup, FileStats, HashCache, Options, Progress, ReclaimAction, ReclaimReport,
-    RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
+    DirSize, DupGroup, FileStats, HashCache, NotEntered, Options, Progress, ReclaimAction,
+    ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -108,6 +108,9 @@ impl WalkOpts {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            // Network drives on the way are named, not read: the user scans one
+            // by choosing it.
+            ..Options::default()
         }
     }
 }
@@ -510,6 +513,13 @@ async fn diff_since(
     .await
 }
 
+/// What a duplicate search found, and the folders it left out by intent.
+#[derive(Serialize)]
+struct Duplicates {
+    groups: Vec<DupGroup>,
+    not_entered: Vec<NotEntered>,
+}
+
 /// Find duplicate files as job `job` (progress emitted live).
 #[tauri::command]
 async fn find_dupes(
@@ -518,7 +528,7 @@ async fn find_dupes(
     path: String,
     mb: u64,
     opts: WalkOpts,
-) -> Result<Vec<DupGroup>, String> {
+) -> Result<Duplicates, String> {
     let running = Running::start(&app, job);
     blocking(move || {
         let p = PathBuf::from(&path);
@@ -541,12 +551,16 @@ async fn find_dupes(
                 &cache,
             )
         });
+        let not_entered = running.progress.not_entered();
         drop(running);
         // Persist in the background; the result is shown right away.
         std::thread::spawn(move || {
             let _ = cache.save_if_changed(&file);
         });
-        Ok(groups)
+        Ok(Duplicates {
+            groups,
+            not_entered,
+        })
     })
     .await
 }

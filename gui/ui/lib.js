@@ -21,6 +21,19 @@
     return item.complete === false && !item.size;
   }
 
+  // Whether the depth limit cut the view short. A folder that was left out by
+  // intent is not complete either, but says so itself.
+  function cutByDepth(view) {
+    return view.complete === false && !(view.not_entered || []).some((n) => n.path === view.root);
+  }
+
+  // The folders a scan left out by intent: how many, and the first ones named.
+  function notEnteredText(all, shown = 4) {
+    const paths = (all || []).map((n) => n.path);
+    const more = paths.length > shown ? ", …" : "";
+    return { count: paths.length, paths: paths.slice(0, shown).join(", ") + more };
+  }
+
   // A folder's size as far as it is known: "≥ 1.5 KB" when part of it was not
   // read, `notMeasured` when none of it was.
   function sizeText(item, notMeasured) {
@@ -417,7 +430,7 @@
   }
 
   return {
-    human, humanDelta, unmeasured, sizeText, countText, fmtMs, baseName, fmtDate, crumbs, squarify, deltaTint, changesByPath,
+    human, humanDelta, unmeasured, cutByDepth, notEnteredText, sizeText, countText, fmtMs, baseName, fmtDate, crumbs, squarify, deltaTint, changesByPath,
     pct, EXCLUDE_PRESETS, DEFAULT_SETTINGS, mergeSettings, activeExcludes, categoryOf,
     categorize, bucketLabel, jobsToStart, driveKey, mapItems, parentPath, isUnder, SETTINGS_VERSION,
     isProtectedPath, folderSets, protectedExcludes, dropReclaimed,

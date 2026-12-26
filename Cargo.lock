@@ -320,6 +320,8 @@ dependencies = [
  "criterion",
  "fs4",
  "globset",
+ "libc",
+ "memmap2",
  "rayon",
  "serde",
  "serde_json",

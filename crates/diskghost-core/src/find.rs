@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bounds::NotEntered;
 use crate::snapshot::{key_of, path_of_key, Cursor};
 use crate::{build_globset, is_excluded, ScanTree, Snapshot, SnapshotError};
 
@@ -93,6 +94,11 @@ pub struct FindReport {
     /// `false` where some folder was never read, so more may match.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub complete: bool,
+    /// Folders left out by intent, by path: network drives below the searched one
+    /// ([`crate::Options::network`]). Nothing in them was searched. Written only
+    /// where some are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_entered: Vec<NotEntered>,
 }
 
 fn yes() -> bool {
@@ -473,6 +479,7 @@ impl<'a> Search<'a> {
             links: Vec::new(),
             files_searched,
             complete,
+            not_entered: Vec::new(),
         }
     }
 }
@@ -522,6 +529,7 @@ impl ScanTree {
         }
         let mut found = search.finish(None, true, self.complete());
         found.links = links;
+        found.not_entered = self.not_entered(self.root());
         Ok(found)
     }
 }
@@ -552,7 +560,10 @@ impl Snapshot {
         if !seen {
             return Err(missing());
         }
-        Ok(search.finish(Some(self.taken_at), self.has_files, self.complete))
+        let mut found = search.finish(Some(self.taken_at), self.has_files, self.complete);
+        found.not_entered = self.not_entered()?;
+        found.not_entered.retain(|n| n.path.starts_with(at));
+        Ok(found)
     }
 }
 

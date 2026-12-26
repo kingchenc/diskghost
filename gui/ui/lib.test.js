@@ -34,6 +34,19 @@ test("sizes of folders the depth limit cut off are never shown as empty", () => 
   assert.equal(lib.unmeasured(unread), true);
 });
 
+test("a folder left out by intent is no depth cut, and is named", () => {
+  const nas = { path: "/mnt/nas", reason: "network" };
+  const whole = { root: "/", not_entered: [nas] };
+  assert.equal(lib.cutByDepth(whole), false);
+  assert.equal(lib.cutByDepth({ ...whole, complete: false }), true); // both at once
+  assert.equal(lib.cutByDepth({ root: "/mnt/nas", complete: false, not_entered: [nas] }), false);
+  assert.equal(lib.cutByDepth({ root: "/", complete: false }), true);
+  assert.deepEqual(lib.notEnteredText(undefined), { count: 0, paths: "" });
+  assert.deepEqual(lib.notEnteredText([nas]), { count: 1, paths: "/mnt/nas" });
+  const many = ["/a", "/b", "/c"].map((path) => ({ path, reason: "network" }));
+  assert.deepEqual(lib.notEnteredText(many, 2), { count: 3, paths: "/a, /b, …" });
+});
+
 test("humanDelta carries the sign", () => {
   assert.equal(lib.humanDelta(0), "0 B");
   assert.equal(lib.humanDelta(1536), "+1.5 KB");

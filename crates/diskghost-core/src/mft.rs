@@ -690,14 +690,7 @@ pub(crate) fn walk(
         if progress.cancelled() {
             return Ok(());
         }
-        let mut b = Batch {
-            dir: path.clone(),
-            files: Vec::new(),
-            modified: Vec::new(),
-            subdirs: Vec::new(),
-            others: Vec::new(),
-            skipped: 0,
-        };
+        let mut b = Batch::new(path.clone());
         let child_depth = depth + 1;
         if opts.max_depth.is_some_and(|m| child_depth > m) {
             sink(b);

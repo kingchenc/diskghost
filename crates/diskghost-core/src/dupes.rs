@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use rayon::prelude::*;
 
+use crate::bounds::NotEntered;
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::walk;
 use crate::{phase, DupGroup, Options, Progress};
@@ -128,12 +129,16 @@ impl HashCache {
     }
 
     /// Forget every file below `root` but those in `there` - the others are
-    /// gone or changed. Only for a search that has seen all of `root`.
-    fn keep_only(&self, root: &Path, there: &HashSet<&Path>) {
+    /// gone or changed. Only for a search that has seen all of `root`; of what is
+    /// in the folders it left out it can say nothing.
+    fn keep_only(&self, root: &Path, there: &HashSet<&Path>, left_out: &[NotEntered]) {
         if let Ok(mut e) = self.entries.lock() {
             let before = e.files.len();
-            e.files
-                .retain(|p, _| there.contains(p.as_path()) || !p.starts_with(root));
+            e.files.retain(|p, _| {
+                there.contains(p.as_path())
+                    || !p.starts_with(root)
+                    || left_out.iter().any(|n| p.starts_with(&n.path))
+            });
             if e.files.len() != before {
                 e.state += 1;
             }
@@ -402,19 +407,40 @@ fn sample(c: &Cand) -> Option<Known> {
     })
 }
 
+/// How much of a file is hashed between two looks at whether to go on.
+const HASH_STEP: usize = 64 << 20;
+
 /// BLAKE3 of the whole file: memory-mapped (several threads for big files),
-/// streamed where mapping is not possible.
-fn full_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
+/// streamed where mapping is not possible. Nothing where the search is cancelled.
+fn full_hash(path: &Path, size: u64, progress: &Progress) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    let mapped = if size >= PARALLEL_HASH_MIN {
-        h.update_mmap_rayon(path)
+    let mut f = std::fs::File::open(path).ok()?;
+    // SAFETY: only read. Another program that changes the file meanwhile gets a
+    // wrong hash of it, as it would from any other way of reading; one that cuts
+    // it off is refused by Windows, and elsewhere ends this as blake3's own
+    // mapping would.
+    if let Ok(map) = unsafe { memmap2::Mmap::map(&f) } {
+        for part in map.chunks(HASH_STEP) {
+            if progress.cancelled() {
+                return None;
+            }
+            if size >= PARALLEL_HASH_MIN {
+                h.update_rayon(part);
+            } else {
+                h.update(part);
+            }
+        }
     } else {
-        h.update_mmap(path)
-    };
-    if mapped.is_err() {
-        h = blake3::Hasher::new();
-        let mut f = std::fs::File::open(path).ok()?;
-        std::io::copy(&mut f, &mut h).ok()?;
+        let mut part = vec![0u8; 1 << 20];
+        loop {
+            if progress.cancelled() {
+                return None;
+            }
+            match f.read(&mut part).ok()? {
+                0 => break,
+                n => h.update(&part[..n]),
+            };
+        }
     }
     Some(*h.finalize().as_bytes())
 }
@@ -453,7 +479,9 @@ fn find_watched(
         ..opts.clone()
     };
     let mut cands: Vec<Cand> = Vec::new();
+    let mut left_out = Vec::new();
     let _ = walk(root, opts, progress, |b| {
+        left_out.extend(b.not_entered);
         for (f, modified) in b.files.into_iter().zip(b.modified) {
             if f.logical_size >= min_size && f.logical_size > 0 {
                 cands.push(Cand {
@@ -465,6 +493,10 @@ fn find_watched(
             }
         }
     });
+    left_out.sort_by(|a, b| a.path.cmp(&b.path));
+    if let Ok(mut n) = progress.not_entered.lock() {
+        n.clone_from(&left_out);
+    }
     if progress.cancelled() {
         return Vec::new();
     }
@@ -486,8 +518,8 @@ fn find_watched(
             let known = sample(c);
             if let Some(k) = known {
                 cache.learn(&c.path, k);
+                read(&c.path);
             }
-            read(&c.path);
             known
         });
         progress.files.fetch_add(1, Ordering::Relaxed);
@@ -531,11 +563,11 @@ fn find_watched(
                 return (i, None);
             }
             let c = &cands[i];
-            let h = full_hash(&c.path, c.size);
+            let h = full_hash(&c.path, c.size, progress);
             if let (Some(k), Some(_)) = (c.known, h) {
                 cache.learn(&c.path, Known { full: h, ..k });
+                read(&c.path);
             }
-            read(&c.path);
             progress.files.fetch_add(1, Ordering::Relaxed);
             progress.bytes.fetch_add(c.size, Ordering::Relaxed);
             (i, h)
@@ -555,7 +587,7 @@ fn find_watched(
         .filter(|c| c.known.is_some())
         .map(|c| c.path.as_path())
         .collect();
-    cache.keep_only(root, &there);
+    cache.keep_only(root, &there, &left_out);
 
     // Group by size and full hash.
     alike.sort_unstable();

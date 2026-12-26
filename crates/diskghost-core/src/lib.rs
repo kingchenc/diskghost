@@ -22,18 +22,22 @@
 //! [`Options`] controls the walk: exclude globs, max depth, follow-symlinks.
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
+mod bounds;
 mod du;
 mod dupes;
 mod find;
 #[cfg(windows)]
 mod mft;
+mod mounts;
 mod snapshot;
 mod tree;
 mod walk;
 
+pub use bounds::{NotEntered, Reason};
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
+pub use mounts::{mounts, Mount};
 
 pub use snapshot::{
     diff, format_timestamp, DiffReport, DirDelta, FileDelta, Snapshot, SnapshotError,
@@ -41,9 +45,10 @@ pub use snapshot::{
 };
 pub use tree::ScanTree;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -67,6 +72,13 @@ pub struct Options {
     /// volume, and does not follow links; otherwise the directory walk is
     /// used. See [`ScanTree::engine`] for which one ran.
     pub mft: bool,
+    /// Go into network drives (and FUSE ones, which may be) that are mounted
+    /// below the root or reached by a followed link. By default such a folder is
+    /// named as [`NotEntered`] and not read. A root on a network drive is read
+    /// either way.
+    pub network: bool,
+    /// Stay on the file system of the root, as `du -x` does.
+    pub one_file_system: bool,
 }
 
 /// Live progress + cancellation shared with a running scan / duplicate search.
@@ -80,6 +92,7 @@ pub struct Progress {
     phase: Arc<AtomicU64>,
     total_files: Arc<AtomicU64>,
     total_bytes: Arc<AtomicU64>,
+    not_entered: Arc<Mutex<Vec<NotEntered>>>,
 }
 
 /// What a duplicate search is doing (see [`Progress::phase`]).
@@ -112,6 +125,13 @@ impl Progress {
     /// Bytes the current phase will read (0 while walking: unknown).
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes.load(Ordering::Relaxed)
+    }
+    /// The folders a duplicate search left out by intent (see
+    /// [`Options::network`]), by path. A scan says them in its report.
+    pub fn not_entered(&self) -> Vec<NotEntered> {
+        self.not_entered
+            .lock()
+            .map_or_else(|_| Vec::new(), |n| n.clone())
     }
     /// Set the counters from outside — for an operation that runs in another
     /// process and reports its progress back (the elevated MFT helper).
@@ -164,6 +184,11 @@ pub struct DirSize {
     /// only when false.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub complete: bool,
+    /// Why the folder itself was not read, where that was intent: it is on a
+    /// network drive, say. The folders above it are complete without it. Written
+    /// only where set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_measured: Option<Reason>,
 }
 
 fn yes() -> bool {
@@ -238,9 +263,15 @@ pub struct ScanReport {
     pub cancelled: bool,
     /// False if some folder below was never read (depth limit, or a
     /// cancelled walk): every number above is then a lower bound. Written
-    /// only when false.
+    /// only when false. Folders in `not_entered` do not make it false: they are
+    /// no part of what was to be measured.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub complete: bool,
+    /// Folders that are there and were left out by intent, by path: network
+    /// drives (see [`Options::network`]) and, where asked for, other file
+    /// systems. No number above has anything of them. Written only where some are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_entered: Vec<NotEntered>,
 }
 
 /// A group of byte-identical files (hard links to the same physical file are
@@ -562,7 +593,8 @@ pub fn reclaim(
 /// be removed. Permanent deletion unlinks files in parallel (rayon) for speed on
 /// large trees, then removes the now-empty directories deepest-first. Trash moves
 /// the whole path to the recycle bin in a single OS call (already fast, so it is
-/// not parallelised). Cancellation via [`Progress`] is honoured between files.
+/// not parallelised). A network drive mounted below is never emptied: it stays,
+/// and what holds it, and is said in the errors. Cancellation via [`Progress`] is honoured between files.
 pub fn remove_path(
     path: &Path,
     mode: RemoveMode,
@@ -587,6 +619,7 @@ pub fn remove_path(
             ..Progress::default()
         };
         dirs.push(path.to_path_buf());
+        let mut left_out = Vec::new();
         let _ = walk::walk(path, &Options::default(), &listing, |b| {
             for f in b.files {
                 bytes = bytes.saturating_add(f.size);
@@ -595,7 +628,24 @@ pub fn remove_path(
             dirs.extend(b.subdirs);
             // Links and junctions are removed as entries, never followed.
             files.extend(b.others);
+            left_out.extend(b.not_entered);
         });
+        for n in &left_out {
+            errors.push(format!("{}: {}, left alone", n.path.display(), n.reason));
+        }
+        let left_out: HashSet<PathBuf> = left_out.into_iter().map(|n| n.path).collect();
+        dirs.retain(|d| !left_out.contains(d));
+        // In the bin it would be emptied with it.
+        if mode == RemoveMode::Trash && !left_out.is_empty() && !dry_run {
+            return RemoveReport {
+                root: path.to_path_buf(),
+                files: 0,
+                dirs: 0,
+                bytes: 0,
+                errors,
+                dry_run,
+            };
+        }
     } else {
         // A single file (or a symlink): remove just that entry.
         if let Ok(m) = &top {

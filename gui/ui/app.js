@@ -47,6 +47,7 @@ const I18N = {
     cancelledNotice: "This scan was cancelled — every number covers only the part that was walked.",
     depthNotice: "Max depth: deeper folders were not read. ≥ marks a lower bound, “not measured” a folder that was not read at all — and only a complete scan can be compared.",
     notMeasured: "not measured",
+    notEntered: (n, paths) => `Not measured, on a network or repeating without end (${n}): ${paths}. To measure one, scan it on its own.`,
     kSize: "Size", kSizeOfUsed: "of the used space on", kSizeOfDisk: "of the disk",
     kFiles: "Files", kAvg: "avg", kPerFile: "per file",
     kFolders: "Folders", kDirect: "files directly in this folder",
@@ -158,6 +159,7 @@ const I18N = {
     cancelledNotice: "Dieser Scan wurde abgebrochen — alle Zahlen decken nur den gescannten Teil ab.",
     depthNotice: "Max. Tiefe: Tiefere Ordner wurden nicht gelesen. ≥ markiert eine Untergrenze, „nicht gemessen“ einen Ordner, der gar nicht gelesen wurde — und vergleichen lässt sich nur ein vollständiger Scan.",
     notMeasured: "nicht gemessen",
+    notEntered: (n, paths) => `Nicht gemessen, im Netz oder ohne Ende verschachtelt (${n}): ${paths}. Zum Messen einzeln scannen.`,
     kSize: "Größe", kSizeOfUsed: "des belegten Platzes auf", kSizeOfDisk: "der Platte",
     kFiles: "Dateien", kAvg: "Ø", kPerFile: "pro Datei",
     kFolders: "Ordner", kDirect: "Dateien direkt in diesem Ordner",
@@ -614,7 +616,9 @@ async function runJob(j) {
       if (!j.partial) autoCompare(j);
       if (view.mft_fallback) status(`${t("mftFallback")}: ${view.mft_fallback}`, true);
     } else {
-      j.groups = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
+      const found = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
+      j.groups = found.groups;
+      j.notEntered = found.not_entered;
       j.elapsedMs = performance.now() - j.startedAt;
       j.keep = new Map();
       j.tagged = false;
@@ -959,6 +963,12 @@ function driveOf(path) {
     .sort((a, b) => b.path.length - a.path.length)[0] || null;
 }
 
+// Folders left out by intent (network drives), named; nothing where there are none.
+function notEnteredNote(all) {
+  const { count, paths } = notEnteredText(all);
+  return count ? el("div", { class: "notice", text: `ⓘ ${t("notEntered")(num(count), paths)}` }) : null;
+}
+
 function scanView(j) {
   const v = j.view;
   const diffMap = j.diff ? changesByPath(j.diff) : null;
@@ -976,7 +986,8 @@ function scanView(j) {
     el("button", { type: "button", class: "small", onclick: () => rescan(j) }, `↻ ${t("rescan")}`));
   view.append(el("div", { class: "full", style: { display: "flex", flexDirection: "column", gap: "12px" } },
     head, v.cancelled ? el("div", { class: "notice", text: `⚠ ${t("cancelledNotice")}` })
-      : v.complete === false ? el("div", { class: "notice", text: `⚠ ${t("depthNotice")}` }) : null));
+      : cutByDepth(v) ? el("div", { class: "notice", text: `⚠ ${t("depthNotice")}` }) : null,
+    notEnteredNote(v.not_entered)));
 
   view.append(kpiRow(j, v));
 
@@ -1582,6 +1593,8 @@ function dupesView(j) {
     el("span", { class: "grow" }),
     el("button", { type: "button", class: "small", onclick: () => rescan(j) }, `↻ ${t("rescan")}`)));
   if (j.state === "cancelled") wrap.append(el("div", { class: "notice", text: `⚠ ${t("stCancelled")}` }));
+  const leftOut = notEnteredNote(j.notEntered);
+  if (leftOut) wrap.append(leftOut);
   if (!groups.length) {
     wrap.append(el("div", { class: "card" }, el("div", { class: "ok", style: { fontSize: "18px" }, text: t("noDupes") })));
     return wrap;

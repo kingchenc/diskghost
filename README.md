@@ -37,7 +37,12 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
   target), refuses a drive root, dry-run by default, reports how long it took.
 - **Scan options** — exclude globs (`node_modules`, `*.tmp`; case-insensitive
   on Windows), max depth, follow-symlinks, `--threads` (2-4 suit a spinning
-  disk), `--mft`.
+  disk), `--mft`, `-x` to stay on one file system.
+- **Stops at network drives** — a scan, a search or a duplicate search of a local
+  folder does not run on into a network drive (NFS, SMB, `sshfs` and other FUSE
+  mounts) mounted below it or behind a followed link. It is named as not measured,
+  and not even looked at, so one whose server is gone holds nothing up. Choose the
+  drive itself to scan it, or say `--network`.
 - **NTFS MFT engine** (`--mft`, Windows, administrator) — reads the volume's
   Master File Table in large parallel blocks and builds the tree straight from
   its records instead of opening every folder. Measured on a system drive:
@@ -47,7 +52,8 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
   folders are sized and listed through Windows; without rights or NTFS it falls
   back to the walk and says why.
 - **Live progress + cancel** — long scans report files/bytes and can be stopped;
-  a cancelled scan is clearly labelled as a partial result.
+  a cancelled scan is clearly labelled as a partial result. Cancel is heard at
+  every entry of a folder, and in the middle of a big file that is hashed.
 - **One walk, whole tree** — the scan builds an in-memory tree, so the GUI
   drills into any sub-folder and back up instantly, without touching the disk
   again. Deleting from the GUI updates the tree in place.
@@ -140,6 +146,15 @@ was not read at all reads `?  … (not measured)`, one read only partly
 be saved or compared (`--save` / `--since`), since every folder it skipped
 would look emptied. For exact numbers, scan without it.
 
+Below the scanned folder, a network drive is named and left out: `not entered:
+/mnt/nas (on a network)`, and `?  … (not measured: on a network)` in the list. The
+totals are whole without it, so such a scan can be saved and compared; a drive
+that only one of two compared scans went into is left out of both. `--network`
+goes in all the same, `-x` (`--one-file-system`) leaves out every other file
+system too, as `du -x` does. On Windows a drive mounted in a folder is a link: it
+is only entered with `--follow-symlinks`, and a link to a network path not even
+then without `--network`. `rm` never empties a network drive below its folder.
+
 `find` lists the largest hits first, 100 unless `--top` says otherwise, and
 counts the rest. It takes the scan's options (`--exclude`, `--threads`, `--mft`
 …); of a snapshot `--exclude` leaves out what the scan had not. A snapshot saved
@@ -187,6 +202,13 @@ A scan cut short by `--max-depth` (or cancelled) has `"complete": false` at
 the top and on every folder in `children` that was not fully read; its
 `size` and `file_count` are then lower bounds, 0 for a folder that was not
 read at all. Complete entries carry no `complete` field.
+
+Folders left out by intent are in `not_entered` (`scan`, `find` and `dupes`):
+`[{"path": "/mnt/nas", "reason": "network"}]`, the reason being `network`,
+`other_file_system` (`-x`) or `loop` (a network drive that shows the same folders
+inside each other without end). In `children` such a folder has `"complete":
+false` and `"not_measured": "network"`; the folders above it stay complete. The
+field is there only where something was left out.
 
 Perfect for wiring into an automation/agent that decides what to clean.
 

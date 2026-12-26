@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bounds::{NotEntered, Reason};
 use crate::tree::cmp_name;
 use crate::{DirSize, ScanTree};
 
@@ -39,11 +40,28 @@ pub(crate) const ENTRY_DIR: u8 = 1;
 /// A directory whose contents were never read (the depth limit, or a
 /// cancelled walk). Readers before 0.12 take it for an ordinary directory.
 pub(crate) const ENTRY_UNREAD_DIR: u8 = 2;
+/// From here on: a directory left out by intent, one kind for each [`Reason`].
+/// Earlier readers take it for an empty one.
+const ENTRY_NOT_ENTERED: u8 = 3;
+const REASONS: [Reason; 3] = [Reason::Network, Reason::OtherFileSystem, Reason::Loop];
+
+/// Why a directory of this kind was left out, if it was.
+pub(crate) fn reason_of(kind: u8) -> Option<Reason> {
+    let nth = kind.checked_sub(ENTRY_NOT_ENTERED)?;
+    REASONS.get(usize::from(nth)).copied()
+}
+
+fn kind_of(reason: Reason) -> u8 {
+    let nth = REASONS.iter().position(|r| *r == reason).unwrap_or(0);
+    ENTRY_NOT_ENTERED + nth as u8
+}
 
 /// Header flags.
 const FLAG_HAS_FILES: u64 = 1;
 /// Some directory was not read, or the walk was cancelled.
 const FLAG_PARTIAL: u64 = 2;
+/// Some directory was left out by intent.
+const FLAG_NOT_ENTERED: u64 = 4;
 
 /// Why a snapshot could not be read, written or compared.
 #[derive(Debug)]
@@ -123,6 +141,8 @@ pub struct Snapshot {
     /// Whether the scan read every folder (see [`ScanTree::complete`]). Only
     /// complete snapshots can be compared.
     pub complete: bool,
+    /// Whether some folder was left out by intent (a network drive, say).
+    pub left_out: bool,
     /// Number of recorded entries (directories plus files).
     pub entries: u64,
     /// The zstd-compressed entry stream.
@@ -283,7 +303,7 @@ pub(crate) struct Cursor<'a> {
     r: BufReader<zstd::stream::read::Decoder<'a, &'a [u8]>>,
     left: u64,
     pub(crate) key: Vec<u8>,
-    kind: u8,
+    pub(crate) kind: u8,
     pub(crate) dir: bool,
     pub(crate) size: u64,
     pub(crate) files: u64,
@@ -354,6 +374,7 @@ impl Snapshot {
             total_dirs: r.total_dirs,
             has_files: true,
             complete: tree.complete(),
+            left_out: !tree.not_entered(tree.root()).is_empty(),
             entries,
             data,
         }
@@ -417,6 +438,7 @@ impl Snapshot {
             total_dirs,
             has_files: flags & FLAG_HAS_FILES != 0,
             complete: flags & FLAG_PARTIAL == 0,
+            left_out: flags & FLAG_NOT_ENTERED != 0,
             entries,
             data: b[root_len..].to_vec(),
         })
@@ -447,6 +469,7 @@ impl Snapshot {
             total_dirs: old.total_dirs,
             has_files: false,
             complete: true,
+            left_out: false,
             entries,
             data,
         })
@@ -466,6 +489,9 @@ impl Snapshot {
         }
         if !self.complete {
             flags |= FLAG_PARTIAL;
+        }
+        if self.left_out {
+            flags |= FLAG_NOT_ENTERED;
         }
         let mut out = Vec::with_capacity(self.data.len() + 80 + root.len());
         out.extend_from_slice(MAGIC);
@@ -513,6 +539,33 @@ impl Snapshot {
         Ok(ScanTree::from_entries(&self.root, entries))
     }
 
+    /// The keys of the directories left out by intent, in order.
+    fn keys_left_out(&self) -> Result<Vec<(Vec<u8>, Reason)>, SnapshotError> {
+        let mut out = Vec::new();
+        if self.left_out {
+            let mut c = Cursor::new(self)?;
+            c.advance()?;
+            while !c.done {
+                if let Some(reason) = reason_of(c.kind) {
+                    out.push((c.key.clone(), reason));
+                }
+                c.advance()?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The directories left out by intent, in path order.
+    pub(crate) fn not_entered(&self) -> Result<Vec<NotEntered>, SnapshotError> {
+        let all = self.keys_left_out()?.into_iter();
+        Ok(all
+            .map(|(key, reason)| NotEntered {
+                path: path_of_key(&self.root, &key),
+                reason,
+            })
+            .collect())
+    }
+
     /// Every directory below the root with its totals, in path order.
     pub fn dirs(&self) -> Result<Vec<DirSize>, SnapshotError> {
         let mut out = Vec::new();
@@ -526,7 +579,8 @@ impl Snapshot {
                     file_count: c.files,
                     // Which folders a partial scan read fully is not
                     // recorded: all of them are lower bounds.
-                    complete: self.complete,
+                    complete: self.complete && reason_of(c.kind).is_none(),
+                    not_measured: reason_of(c.kind),
                 });
             }
             c.advance()?;
@@ -554,10 +608,10 @@ fn capture_node(tree: &ScanTree, id: usize, key: &mut Vec<u8>, enc: &mut Encoder
             let c = node.children[d];
             let child = &tree.nodes[c];
             key.extend_from_slice(child.name.as_encoded_bytes());
-            let kind = if child.listed {
-                ENTRY_DIR
-            } else {
-                ENTRY_UNREAD_DIR
+            let kind = match child.not_entered {
+                Some(reason) => kind_of(reason),
+                None if child.listed => ENTRY_DIR,
+                None => ENTRY_UNREAD_DIR,
             };
             enc.entry(key, kind, child.size, child.file_count);
             capture_node(tree, c, key, enc);
@@ -714,7 +768,8 @@ impl TopFiles {
 /// sub-folder of the newer snapshot): totals, the immediate sub-folders that
 /// grew, shrank, appeared or vanished, and — when both snapshots record files
 /// — every file below `at` that is new, gone or changed in size. A folder
-/// missing from the older snapshot counts as having been empty.
+/// missing from the older snapshot counts as having been empty. One that either
+/// scan left out by intent, a network drive say, is left out of both sides.
 pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, SnapshotError> {
     if !old.complete || !new.complete {
         return Err(SnapshotError::Partial);
@@ -726,16 +781,14 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
         });
     }
     let at_key = key_of(&new.root, at).ok_or_else(|| SnapshotError::NotInSnapshot(at.into()))?;
+    let mut o = Side::new(old, new)?;
+    let mut n = Side::new(new, old)?;
     let mut acc = Acc {
         root: &new.root,
         at_key: &at_key,
         files_compared: old.has_files && new.has_files,
-        old_tot: at_key
-            .is_empty()
-            .then_some((old.total_size, old.total_files)),
-        new_tot: at_key
-            .is_empty()
-            .then_some((new.total_size, new.total_files)),
+        old_tot: at_key.is_empty().then(|| o.root()),
+        new_tot: at_key.is_empty().then(|| n.root()),
         grown: Vec::new(),
         shrunk: Vec::new(),
         added: Vec::new(),
@@ -753,33 +806,101 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
 
     // Merge-join the two sorted streams. A name that is a folder on one side
     // and a file on the other is two different entries: one gone, one new.
-    let mut o = Cursor::new(old)?;
-    let mut n = Cursor::new(new)?;
     o.advance()?;
     n.advance()?;
-    while !o.done || !n.done {
-        let ord = match (o.done, n.done) {
+    while !o.at.done || !n.at.done {
+        let ord = match (o.at.done, n.at.done) {
             (true, _) => Ordering::Greater,
             (_, true) => Ordering::Less,
-            _ => cmp_key(&o.key, &n.key).then(n.dir.cmp(&o.dir)),
+            _ => cmp_key(&o.at.key, &n.at.key).then(n.at.dir.cmp(&o.at.dir)),
         };
         match ord {
             Ordering::Less => {
-                acc.one_side(&o, false);
+                acc.one_side(&o.at, false);
                 o.advance()?;
             }
             Ordering::Greater => {
-                acc.one_side(&n, true);
+                acc.one_side(&n.at, true);
                 n.advance()?;
             }
             Ordering::Equal => {
-                acc.both(&o, &n);
+                acc.both(&o.at, &n.at);
                 o.advance()?;
                 n.advance()?;
             }
         }
     }
     acc.finish(old, new, at)
+}
+
+/// Whether `key` lies below the directory `dir`.
+fn is_below(key: &[u8], dir: &[u8]) -> bool {
+    key.len() > dir.len() && key[dir.len()] == b'/' && key.starts_with(dir)
+}
+
+/// One of the two snapshots of a [`diff`], read so that it covers what the other
+/// one does.
+struct Side<'a> {
+    snap: &'a Snapshot,
+    at: Cursor<'a>,
+    /// What the other one left out by intent: key, bytes and files here.
+    cut: Vec<(Vec<u8>, u64, u64)>,
+}
+
+impl<'a> Side<'a> {
+    fn new(snap: &'a Snapshot, other: &Snapshot) -> Result<Side<'a>, SnapshotError> {
+        let mut cut: Vec<_> = other
+            .keys_left_out()?
+            .into_iter()
+            .map(|(key, _)| (key, 0, 0))
+            .collect();
+        if !cut.is_empty() {
+            let mut c = Cursor::new(snap)?;
+            c.advance()?;
+            while !c.done {
+                if c.dir {
+                    if let Some(found) = cut.iter_mut().find(|(key, ..)| *key == c.key) {
+                        (found.1, found.2) = (c.size, c.files);
+                    }
+                }
+                c.advance()?;
+            }
+        }
+        Ok(Side {
+            at: Cursor::new(snap)?,
+            snap,
+            cut,
+        })
+    }
+
+    /// The figures of a directory without what is cut out at or below it.
+    fn without(&self, key: &[u8], size: u64, files: u64) -> (u64, u64) {
+        let below = |cut: &[u8]| key.is_empty() || cut == key || is_below(cut, key);
+        let cut = self.cut.iter().filter(|(cut, ..)| below(cut));
+        cut.fold((size, files), |(s, f), (_, size, files)| {
+            (s.saturating_sub(*size), f.saturating_sub(*files))
+        })
+    }
+
+    /// The whole snapshot's figures.
+    fn root(&self) -> (u64, u64) {
+        self.without(b"", self.snap.total_size, self.snap.total_files)
+    }
+
+    fn advance(&mut self) -> Result<(), SnapshotError> {
+        loop {
+            self.at.advance()?;
+            let c = &self.at;
+            if c.done || !self.cut.iter().any(|(cut, ..)| is_below(&c.key, cut)) {
+                break;
+            }
+        }
+        if self.at.dir && !self.cut.is_empty() {
+            let (size, files) = self.without(&self.at.key, self.at.size, self.at.files);
+            (self.at.size, self.at.files) = (size, files);
+        }
+        Ok(())
+    }
 }
 
 /// Where an entry sits relative to the directory a diff is about.
@@ -848,6 +969,7 @@ impl Acc<'_> {
                     size: c.size,
                     file_count: c.files,
                     complete: true,
+                    not_measured: None,
                 };
                 if is_new {
                     self.added.push(d);

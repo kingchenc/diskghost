@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 
+use crate::bounds::{Bounds, Leads, NotEntered, Reason};
 use crate::{build_globset, is_excluded, on_disk_size, FileEntry, Options, Progress};
 
 /// What one directory contains.
@@ -27,6 +28,9 @@ pub(crate) struct Batch {
     /// Entries neither counted nor followed: symlinks and junctions when links
     /// are not followed, sockets, devices. A delete still has to remove them.
     pub(crate) others: Vec<PathBuf>,
+    /// What was not entered by intent: folders that are in `subdirs` too, and
+    /// links (then in `others`) of which only their target could say more.
+    pub(crate) not_entered: Vec<NotEntered>,
     /// Entries (or this directory itself) that could not be read.
     pub(crate) skipped: u64,
 }
@@ -38,23 +42,48 @@ pub(crate) fn default_threads() -> usize {
     (cores * 2).clamp(4, 64)
 }
 
+impl Batch {
+    pub(crate) fn new(dir: PathBuf) -> Batch {
+        Batch {
+            dir,
+            files: Vec::new(),
+            modified: Vec::new(),
+            subdirs: Vec::new(),
+            others: Vec::new(),
+            not_entered: Vec::new(),
+            skipped: 0,
+        }
+    }
+}
+
+/// A folder to be listed.
+struct Dir {
+    path: PathBuf,
+    /// Its own path, which no link leads to - only kept where links are followed.
+    real: Option<PathBuf>,
+    depth: usize,
+    on_network: bool,
+}
+
 struct Ctx<'a> {
     root: &'a Path,
     glob: globset::GlobSet,
     max_depth: Option<usize>,
     follow: bool,
+    bounds: &'a Bounds,
     progress: &'a Progress,
     tx: mpsc::Sender<Batch>,
-    /// Canonical directories already entered — only kept when following
-    /// links, where a link back up the tree would otherwise loop forever.
-    seen: Option<Mutex<HashSet<PathBuf>>>,
+    /// The folders already entered, by their own paths — only kept when
+    /// following links, where a link back up the tree would otherwise loop
+    /// forever.
+    seen: Mutex<HashSet<PathBuf>>,
 }
 
 impl Ctx<'_> {
-    fn first_visit(&self, dir: &Path) -> bool {
-        let Some(seen) = &self.seen else { return true };
-        let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        seen.lock().map(|mut s| s.insert(key)).unwrap_or(true)
+    fn first_visit(&self, real: Option<&PathBuf>) -> bool {
+        let Some(real) = real else { return true };
+        let seen = self.seen.lock();
+        seen.map_or(true, |mut s| s.insert(real.clone()))
     }
 }
 
@@ -95,6 +124,21 @@ pub(crate) fn walk_dyn(
             fallback = Some("the MFT engine exists on Windows only".to_string());
         }
     }
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let bounds = Bounds::new(root, &real, opts);
+    walk_in(root, real, opts, &bounds, progress, sink);
+    (Engine::Walk, fallback)
+}
+
+/// The directory walk itself, within `bounds`. `real`: the root's own path.
+fn walk_in(
+    root: &Path,
+    real: PathBuf,
+    opts: &Options,
+    bounds: &Bounds,
+    progress: &Progress,
+    sink: &mut dyn FnMut(Batch),
+) {
     let threads = opts.threads.unwrap_or_else(default_threads).max(1);
     let (tx, rx) = mpsc::channel();
     let ctx = Ctx {
@@ -102,23 +146,27 @@ pub(crate) fn walk_dyn(
         glob: build_globset(&opts.exclude),
         max_depth: opts.max_depth,
         follow: opts.follow_symlinks,
+        bounds,
         progress,
         tx,
-        seen: opts.follow_symlinks.then(|| Mutex::new(HashSet::new())),
+        seen: Mutex::default(),
     };
-    if ctx.follow {
-        ctx.first_visit(root);
-    }
+    let start = Dir {
+        path: root.to_path_buf(),
+        real: ctx.follow.then_some(real),
+        depth: 0,
+        on_network: bounds.root_on_network(),
+    };
+    ctx.first_visit(start.real.as_ref());
     std::thread::scope(|ts| {
         ts.spawn(move || {
-            let start = root.to_path_buf();
             match rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("diskghost-walk-{i}"))
                 .build()
             {
-                Ok(pool) => pool.scope(|s| visit(s, &ctx, start, 0)),
-                Err(_) => rayon::scope(|s| visit(s, &ctx, start, 0)),
+                Ok(pool) => pool.scope(|s| visit(s, &ctx, start)),
+                Err(_) => rayon::scope(|s| visit(s, &ctx, start)),
             }
             // `ctx` (and with it the sender) drops here, ending the receiver loop.
         });
@@ -126,7 +174,6 @@ pub(crate) fn walk_dyn(
             sink(batch);
         }
     });
-    (Engine::Walk, fallback)
 }
 
 /// How a tree was read.
@@ -139,33 +186,39 @@ pub enum Engine {
     Mft,
 }
 
-fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: PathBuf, depth: usize) {
+fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: Dir) {
     if ctx.progress.cancelled() {
         return;
     }
-    let mut b = Batch {
-        dir,
-        files: Vec::new(),
-        modified: Vec::new(),
-        subdirs: Vec::new(),
-        others: Vec::new(),
-        skipped: 0,
+    let b = match std::fs::read_dir(&dir.path) {
+        Ok(entries) => list(ctx, dir, entries, &mut |sub| {
+            s.spawn(move |s| visit(s, ctx, sub));
+        }),
+        Err(_) => Batch {
+            skipped: 1,
+            ..Batch::new(dir.path)
+        },
     };
-    let entries = match std::fs::read_dir(&b.dir) {
-        Ok(rd) => rd,
-        Err(_) => {
-            b.skipped = 1;
-            let _ = ctx.tx.send(b);
-            return;
-        }
-    };
+    let _ = ctx.tx.send(b);
+}
+
+/// What the `entries` of `dir` are; every folder to go on with is given to
+/// `enter` as soon as it is met.
+fn list(
+    ctx: &Ctx<'_>,
+    dir: Dir,
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    enter: &mut dyn FnMut(Dir),
+) -> Batch {
+    let mut b = Batch::new(dir.path);
     // Entries of this directory sit at `depth + 1`; descend only while the
     // next level is still within `max_depth` (the root is depth 0).
-    let child_depth = depth + 1;
+    let child_depth = dir.depth + 1;
     let descend = ctx.max_depth.map_or(true, |m| child_depth < m);
     let mut bytes = 0u64;
-    for (i, entry) in entries.enumerate() {
-        if i % 1024 == 1023 && ctx.progress.cancelled() {
+    for entry in entries {
+        // Each entry can cost a look at the disk, so each one asks.
+        if ctx.progress.cancelled() {
             break;
         }
         let Ok(entry) = entry else {
@@ -183,29 +236,62 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: PathBuf, depth
         // Metadata straight from the listing (free on Windows), or of the
         // link target when following a link.
         let mut meta = None;
+        let mut real = dir.real.as_ref().map(|d| d.join(entry.file_name()));
         if ft.is_symlink() {
-            if !ctx.follow {
+            // Only where links are followed is there an own path to go by.
+            let Some(link) = &real else {
                 b.others.push(path);
                 continue;
-            }
-            match std::fs::metadata(&path) {
-                Ok(m) => {
-                    ft = m.file_type();
-                    meta = Some(m);
+            };
+            let (folder, reason) = match ctx.bounds.follow(link) {
+                Leads::To(to, m) => {
+                    if ctx.bounds.other_device(|| device(&m, &to)) {
+                        (m.is_dir(), Some(Reason::OtherFileSystem))
+                    } else {
+                        ft = m.file_type();
+                        real = Some(to);
+                        meta = Some(m);
+                        (false, None)
+                    }
                 }
-                Err(_) => {
+                Leads::Network { folder } => (folder, Some(Reason::Network)),
+                Leads::Nowhere => {
                     b.skipped += 1;
                     continue;
                 }
+            };
+            if let Some(reason) = reason {
+                let list = if folder {
+                    &mut b.subdirs
+                } else {
+                    &mut b.others
+                };
+                list.push(path.clone());
+                b.not_entered.push(NotEntered { path, reason });
+                continue;
             }
         }
         if ft.is_dir() {
-            if ctx.follow && !ctx.first_visit(&path) {
+            let on_network =
+                dir.on_network || ctx.bounds.is_network(real.as_ref().unwrap_or(&path));
+            // Where a link leads was held against the devices already.
+            let own = || entry.metadata().ok().and_then(|m| device(&m, &path));
+            let asked = || if meta.is_none() { own() } else { None };
+            if let Some(reason) = ctx.bounds.stops(ctx.root, &path, on_network, asked) {
+                b.subdirs.push(path.clone());
+                b.not_entered.push(NotEntered { path, reason });
+                continue;
+            }
+            if !ctx.first_visit(real.as_ref()) {
                 continue;
             }
             if descend {
-                let sub = path.clone();
-                s.spawn(move |s| visit(s, ctx, sub, child_depth));
+                enter(Dir {
+                    path: path.clone(),
+                    real,
+                    depth: child_depth,
+                    on_network,
+                });
             }
             b.subdirs.push(path);
         } else if ft.is_file() {
@@ -232,7 +318,18 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: PathBuf, depth
         .files
         .fetch_add(b.files.len() as u64, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
-    let _ = ctx.tx.send(b);
+    b
+}
+
+/// The device a file or folder lies on.
+#[cfg(unix)]
+fn device(meta: &std::fs::Metadata, _path: &Path) -> Option<u64> {
+    crate::bounds::device(meta)
+}
+/// Only a link leads to another volume on Windows, so only that is asked.
+#[cfg(windows)]
+fn device(_meta: &std::fs::Metadata, path: &Path) -> Option<u64> {
+    crate::bounds::device_at(path)
 }
 
 /// Modification time in nanoseconds since the Unix epoch (0 if unknown).
@@ -241,4 +338,204 @@ pub(crate) fn modified_ns(meta: &std::fs::Metadata) -> u64 {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("diskghost-walk-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    fn write(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, [7u8; 5000]).unwrap();
+    }
+
+    /// The folders entered, and those left out, below `root`.
+    fn walked(root: &Path, opts: &Options, bounds: &Bounds) -> (Vec<String>, Vec<NotEntered>) {
+        let (mut dirs, mut left_out) = (Vec::new(), Vec::new());
+        let mut sink = |b: Batch| {
+            let below = b.dir.strip_prefix(root).unwrap();
+            dirs.push(below.to_string_lossy().replace('\\', "/"));
+            for n in &b.not_entered {
+                assert!(b.subdirs.contains(&n.path) || b.others.contains(&n.path));
+            }
+            left_out.extend(b.not_entered);
+        };
+        let p = Progress::default();
+        walk_in(root, root.to_path_buf(), opts, bounds, &p, &mut sink);
+        dirs.sort();
+        left_out.sort_by(|a, b| a.path.cmp(&b.path));
+        (dirs, left_out)
+    }
+
+    #[test]
+    fn a_network_drive_below_is_named_and_not_entered() {
+        let d = tmpdir("network");
+        write(&d.join("own/a.bin"));
+        write(&d.join("mnt/nas/deep/b.bin"));
+        let nas = d.join("mnt/nas");
+        let opts = Options::default();
+        let (dirs, left_out) = walked(&d, &opts, &Bounds::with_network(&[&nas], false));
+        assert_eq!(dirs, ["", "mnt", "own"]);
+        let reason = Reason::Network;
+        assert_eq!(
+            left_out,
+            [NotEntered {
+                path: nas.clone(),
+                reason
+            }]
+        );
+        // Asked for, it is entered.
+        let (dirs, left_out) = walked(&d, &opts, &Bounds::with_network(&[&nas], true));
+        assert_eq!(dirs, ["", "mnt", "mnt/nas", "mnt/nas/deep", "own"]);
+        assert!(left_out.is_empty());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_network_drive_that_repeats_itself_ends() {
+        let d = tmpdir("loop");
+        write(&d.join("nas/x/y/x/y/x/y/x/y/a.bin"));
+        write(&d.join("own/x/y/x/y/x/y/x/y/a.bin"));
+        let bounds = Bounds::with_network(&[&d.join("nas")], true);
+        let (dirs, left_out) = walked(&d, &Options::default(), &bounds);
+        assert!(dirs.contains(&"own/x/y/x/y/x/y/x/y".to_string()));
+        assert!(!dirs.contains(&"nas/x/y/x/y/x/y".to_string()), "{dirs:?}");
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].reason, Reason::Loop);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_link_to_a_network_drive_is_not_entered() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("netlink");
+        let away = tmpdir("netlink-away");
+        write(&away.join("nas/deep/b.bin"));
+        write(&away.join("local/c.bin"));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        symlink(away.join("nas"), d.join("whole")).unwrap();
+        symlink(away.join("nas/deep"), away.join("deep-link")).unwrap();
+        // By way of another link, and to a file.
+        symlink(away.join("deep-link"), d.join("sub/deep")).unwrap();
+        symlink(away.join("deep-link/b.bin"), d.join("sub/file")).unwrap();
+        symlink(away.join("local"), d.join("local")).unwrap();
+        let opts = Options {
+            follow_symlinks: true,
+            ..Options::default()
+        };
+        let nas = away.join("nas");
+        let (dirs, left_out) = walked(&d, &opts, &Bounds::with_network(&[&nas], false));
+        assert_eq!(dirs, ["", "local", "sub"]);
+        let paths: Vec<_> = left_out.iter().map(|n| n.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [d.join("sub/deep"), d.join("sub/file"), d.join("whole")]
+        );
+        let (dirs, _) = walked(&d, &opts, &Bounds::with_network(&[&nas], true));
+        assert!(dirs.contains(&"whole".to_string()), "{dirs:?}");
+        for d in [d, away] {
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_followed_link_to_a_server_is_not_asked() {
+        let d = tmpdir("unc");
+        write(&d.join("own/a.bin"));
+        // No such server: asking for it would take seconds.
+        let (link, server) = (d.join("share"), r"\\diskghost-no-such-server.invalid\share");
+        if std::os::windows::fs::symlink_dir(server, &link).is_err() {
+            return; // links need a right here that not everyone has
+        }
+        let walk = |follow_symlinks| {
+            let opts = Options {
+                follow_symlinks,
+                ..Options::default()
+            };
+            walked(&d, &opts, &Bounds::new(&d, &d, &opts))
+        };
+        assert_eq!(walk(false), (vec!["".into(), "own".into()], vec![]));
+        let (dirs, left_out) = walk(true);
+        assert_eq!(dirs, ["", "own"]);
+        let reason = Reason::Network;
+        assert_eq!(
+            left_out,
+            [NotEntered {
+                path: link.clone(),
+                reason
+            }]
+        );
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_file_system_is_not_left() {
+        // Everywhere: /dev is a file system of its own, and /dev/shm another.
+        let (dev, shm) = (Path::new("/dev"), PathBuf::from("/dev/shm"));
+        if !crate::mounts::mounts().iter().any(|m| m.point == shm) {
+            return;
+        }
+        let walk = |one_file_system| {
+            let opts = Options {
+                one_file_system,
+                max_depth: Some(2),
+                ..Options::default()
+            };
+            walked(dev, &opts, &Bounds::new(dev, dev, &opts))
+        };
+        let (dirs, left_out) = walk(true);
+        assert!(!dirs.contains(&"shm".to_string()));
+        assert!(left_out.contains(&NotEntered {
+            path: shm,
+            reason: Reason::OtherFileSystem
+        }));
+        assert!(walk(false).0.contains(&"shm".to_string()));
+    }
+
+    #[test]
+    fn cancel_is_asked_at_every_entry() {
+        let d = tmpdir("cancel");
+        for i in 0..500 {
+            write(&d.join(format!("{i}.bin")));
+        }
+        let (progress, bounds) = (Progress::default(), Bounds::with_network(&[], false));
+        let (tx, _rx) = mpsc::channel();
+        let ctx = Ctx {
+            root: &d,
+            glob: build_globset(&[]),
+            max_depth: None,
+            follow: false,
+            bounds: &bounds,
+            progress: &progress,
+            tx,
+            seen: Mutex::default(),
+        };
+        let dir = Dir {
+            path: d.clone(),
+            real: None,
+            depth: 0,
+            on_network: false,
+        };
+        // Cancelled while the tenth entry is on its way.
+        let entries = std::fs::read_dir(&d).unwrap().enumerate().map(|(i, e)| {
+            if i == 9 {
+                progress.cancel();
+            }
+            e
+        });
+        let b = list(&ctx, dir, entries, &mut |_| {});
+        assert_eq!(b.files.len(), 9);
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
