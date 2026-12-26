@@ -304,20 +304,14 @@ pub(crate) enum Proof {
     /// The kept file can still be opened by its name when the copy's is away.
     #[cfg_attr(windows, allow(dead_code))]
     Name,
-    /// The same, and it has not the time that the copy gets for a moment.
-    #[cfg_attr(windows, allow(dead_code))]
-    Time,
 }
 
 /// How to be sure that the two are two files. A mount that shows the files of
 /// another one - an overlay, a pool, a share of this machine - gives them numbers
 /// of its own, and may remember a name that is gone below it: so neither the
-/// numbers nor a look at the kept path say enough there.
+/// numbers nor a look at the kept path say enough there. Nor does anything else:
+/// an overlay can have a file's rights and times itself, and its content elsewhere.
 pub(crate) fn proof(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<Proof, Why> {
-    #[cfg(all(test, unix))]
-    if tests::SEEN_TWICE.get() {
-        return Ok(Proof::Time);
-    }
     system::proof(kept, copy)
 }
 
@@ -338,13 +332,6 @@ pub(crate) fn look_again(path: &Path) -> Result<Facts, Why> {
         Err(_) => {}
     }
     look(path)
-}
-
-/// Give a file the time it had, where a step was broken off that had changed it.
-#[cfg(unix)]
-pub(crate) fn set_modified(path: &Path, nanos: u64) -> std::io::Result<()> {
-    let (secs, rest) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
-    system::set_time(path, secs as i64, rest as i64)
 }
 
 /// What becomes of a copy that was read and found equal.
@@ -395,6 +382,7 @@ pub(crate) fn destroy(
     if end == End::Link && kept.1.id.volume != copy.1.id.volume {
         return Err(Why::OtherDrive);
     }
+    proof(kept, copy)?;
     // Held open until the copy is gone.
     let (_kept, open) = compared(kept, copy)?;
     step(watch, Step::Looked, copy.0)?;
@@ -436,6 +424,8 @@ impl Witness {
         if facts.id == self.facts.id {
             return Err(Why::SameFile);
         }
+        let kept = (&*self.path, &self.facts);
+        proof(kept, (copy, &facts))?;
         let disk = std::fs::symlink_metadata(copy).map(|m| crate::on_disk_size(&m, copy));
         let mut open = system::take(copy)?;
         if hash_of(&mut open, &facts, progress)? != self.hash {
@@ -448,7 +438,6 @@ impl Witness {
             return Err(Why::KeptChanged);
         }
         step(watch, Step::Looked, copy)?;
-        let kept = (&*self.path, &self.facts);
         system::end(kept, (copy, &facts), open, End::Delete, Some(aside), watch)?;
         Ok(if facts.names > 1 { 0 } else { disk? })
     }
@@ -884,7 +873,6 @@ mod system {
         aside: Option<&Path>,
         watch: Watch<'_>,
     ) -> std::result::Result<(), Why> {
-        let proof = super::proof(kept, copy)?;
         // Where the files are another system's, one that is open is not found under
         // its new name.
         drop(file);
@@ -908,7 +896,7 @@ mod system {
         if !look(&beside).is_ok_and(|now| copy.1.unchanged(&now)) {
             return back(Why::Changed);
         }
-        if let Err(why) = two_files(kept, &beside, proof) {
+        if let Err(why) = two_files(kept) {
             return back(why);
         }
         if end == End::Link {
@@ -923,32 +911,10 @@ mod system {
         Ok(std::fs::remove_file(&beside)?)
     }
 
-    /// The copy has the name `aside` now: is the kept file still what it was, and
-    /// another one?
-    fn two_files(
-        kept: (&Path, &Facts),
-        aside: &Path,
-        proof: Proof,
-    ) -> std::result::Result<(), Why> {
-        let mut marked = None;
-        if proof == Proof::Time {
-            let was = std::fs::symlink_metadata(aside)?;
-            let was = (was.mtime(), was.mtime_nsec());
-            let other = if was.0 == 1_000_000_000 {
-                1_100_000_000
-            } else {
-                1_000_000_000
-            };
-            set_time(aside, other, 0).map_err(|_| Why::PerhapsOneFile)?;
-            marked = Some((was, other as u64 * 1_000_000_000));
-        }
-        let now = look_again(kept.0);
-        if let Some((was, _)) = marked {
-            set_time(aside, was.0, was.1)?;
-        }
-        match now {
+    /// The copy is away from its place now: is the kept file still what it was?
+    fn two_files(kept: (&Path, &Facts)) -> std::result::Result<(), Why> {
+        match look_again(kept.0) {
             Ok(now) if kept.1.unchanged(&now) => Ok(()),
-            Ok(now) if marked.is_some_and(|m| m.1 == now.modified) => Err(Why::OneFileTwoPaths),
             // At the kept path it was too.
             Err(Why::Gone) => Err(Why::OneFileTwoPaths),
             _ => Err(Why::KeptChanged),
@@ -967,27 +933,11 @@ mod system {
         let away = |to: &Path| rename_new(copy.0, to, &second, &super::unwatched);
         let aside = put_aside(copy.0, away)?;
         let two = match look(&aside) {
-            Ok(now) if copy.1.unchanged(&now) => two_files(kept, &aside, proof),
+            Ok(now) if copy.1.unchanged(&now) => two_files(kept),
             _ => Err(Why::Changed),
         };
         put_back(&aside, copy.0).map_err(|_| stranded(copy.0, &aside))?;
         two
-    }
-
-    /// Set the time a file was changed, and no other.
-    pub(super) fn set_time(path: &Path, secs: i64, nanos: i64) -> Result<()> {
-        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: made of plain numbers.
-        let mut times: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
-        times[0].tv_nsec = libc::UTIME_OMIT as _;
-        times[1].tv_sec = secs as _;
-        times[1].tv_nsec = nanos as _;
-        let link = libc::AT_SYMLINK_NOFOLLOW;
-        // SAFETY: a text that ends with a zero and two times, kept for the call.
-        if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), link) } != 0 {
-            return Err(Error::last_os_error());
-        }
-        Ok(())
     }
 
     /// What a mount is, for what a file's number is worth there.
@@ -995,7 +945,7 @@ mod system {
     pub(super) enum Mount {
         /// It has its files itself.
         Own,
-        /// It shows those of others, and asks them each time.
+        /// It shows those of others, each once.
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         Overlay,
         /// It shows those of others, as it remembers them, or nobody knows.
@@ -1007,7 +957,15 @@ mod system {
         copy: (&Path, &Facts),
     ) -> std::result::Result<Proof, Why> {
         let of = |f: (&Path, &Facts)| mount(f.0, f.1.id.volume);
-        proof_for(of(kept), of(copy), kept.1.id.volume == copy.1.id.volume)
+        let kinds = (of(kept), of(copy));
+        let same = kept.1.id.volume == copy.1.id.volume
+            // An overlay can have a number for each of its layers.
+            || kinds == (Mount::Overlay, Mount::Overlay) && same_mount(kept.0, copy.0);
+        proof_for(kinds.0, kinds.1, same).map_err(|why| {
+            // Of one that is gone by now nothing is known either.
+            let kept = look(kept.0).map_err(super::of_kept);
+            kept.and(look(copy.0)).err().unwrap_or(why)
+        })
     }
 
     pub(super) fn proof_for(
@@ -1018,12 +976,30 @@ mod system {
         match (kept, copy) {
             (Mount::Own, Mount::Own) => Ok(Proof::Numbers),
             (Mount::Overlay, Mount::Overlay) if same => Ok(Proof::Numbers),
-            // A server can show one file at two paths of its own. Its times are left
-            // alone: not every one keeps them as they are.
-            _ if same => Ok(Proof::Name),
-            (Mount::Another, _) | (_, Mount::Another) => Err(Why::PerhapsOneFile),
-            _ => Ok(Proof::Time),
+            // A server can show one file at two paths of its own.
+            (Mount::Another, Mount::Another) if same => Ok(Proof::Name),
+            _ => Err(Why::PerhapsOneFile),
         }
+    }
+
+    /// Whether both are seen through one mount, by its number.
+    #[cfg(target_os = "linux")]
+    fn same_mount(a: &Path, b: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let number = |p: &Path| {
+            let mut how = OpenOptions::new();
+            let open = how.read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+            let open = open.open(p).ok()?;
+            let about = format!("/proc/self/fdinfo/{}", open.as_raw_fd());
+            let about = std::fs::read_to_string(about).ok()?;
+            let line = about.lines().find_map(|l| l.strip_prefix("mnt_id:"))?;
+            line.trim().parse::<u64>().ok()
+        };
+        number(a).is_some_and(|n| number(b) == Some(n))
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn same_mount(_a: &Path, _b: &Path) -> bool {
+        false
     }
 
     #[cfg(target_os = "linux")]
@@ -1262,8 +1238,6 @@ pub(crate) mod tests {
     thread_local! {
         /// As on a file system that knows no rename which replaces nothing.
         pub(crate) static WITHOUT_EXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// As where one mount shows the files of another: numbers say nothing.
-        pub(crate) static SEEN_TWICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Where the tests with files work: a folder of another file system can be
@@ -1547,7 +1521,7 @@ pub(crate) mod tests {
     }
 
     /// Whether the tests run on a server's files, or what a program shows.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn on_another(d: &Path) -> bool {
         use super::system::{mount, Mount};
         let (k, kf, c, _) = two(d);
@@ -1556,40 +1530,27 @@ pub(crate) mod tests {
         another
     }
 
-    /// One file at two paths whose numbers do not tell, and whose kept path answers
-    /// as before when the copy is away: only its time gives it away. A second name
-    /// does the same here.
+    /// Asked by the name alone the copy is away for a moment, and back as it was.
     #[cfg(unix)]
     #[test]
-    fn one_file_at_two_paths_is_known_by_its_time() {
-        let d = tmpdir("seentwice");
-        // Such a mount is asked by the name alone.
-        if !links(&d) || on_another(&d) {
-            return;
-        }
-        SEEN_TWICE.set(true);
+    fn two_files_are_told_apart_by_their_names() {
+        let d = tmpdir("byname");
+        let can_link = links(&d);
         each_way(|| {
+            if !can_link && two_steps() {
+                return;
+            }
             let (k, kf, c, cf) = two(&d);
-            // Two files are told apart, and have their times after it.
-            assert_eq!(told_apart((&k, &kf), (&c, &cf)), Ok(()));
+            let ask = || super::system::told_apart((&k, &kf), (&c, &cf), Proof::Name);
+            assert_eq!(ask(), Ok(()));
             assert_eq!((look(&k).unwrap(), look(&c).unwrap()), (kf, cf));
             assert_eq!(names(&d), ["c", "k"]);
-            assert_eq!(
-                destroy((&k, &kf), (&c, &cf), End::Delete, &unwatched),
-                Ok(())
-            );
-            std::fs::hard_link(&k, &c).unwrap();
-            let one = look(&k).unwrap();
-            let both = ((&*k, &one), (&*c, &one));
-            assert_eq!(told_apart(both.0, both.1), Err(Why::OneFileTwoPaths));
-            let done = destroy(both.0, both.1, End::Delete, &unwatched);
-            assert_eq!(done, Err(Why::OneFileTwoPaths));
-            assert_eq!((look(&k).unwrap(), look(&c).unwrap()), (one, one));
-            assert_eq!(names(&d), ["c", "k"]);
             std::fs::remove_file(&k).unwrap();
+            assert_eq!(ask(), Err(Why::OneFileTwoPaths));
+            assert_eq!(look(&c).unwrap(), cf);
+            assert_eq!(names(&d), ["c"]);
             std::fs::remove_file(&c).unwrap();
         });
-        SEEN_TWICE.set(false);
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -1602,9 +1563,11 @@ pub(crate) mod tests {
             (Own, Own, true, Ok(Proof::Numbers)),
             (Own, Own, false, Ok(Proof::Numbers)),
             (Overlay, Overlay, true, Ok(Proof::Numbers)),
-            (Overlay, Overlay, false, Ok(Proof::Time)),
-            (Own, Overlay, false, Ok(Proof::Time)),
-            (Overlay, Own, false, Ok(Proof::Time)),
+            (Overlay, Overlay, false, no.clone()),
+            (Own, Overlay, false, no.clone()),
+            (Own, Overlay, true, no.clone()),
+            (Overlay, Own, false, no.clone()),
+            (Own, Another, true, no.clone()),
             (Another, Another, true, Ok(Proof::Name)),
             (Another, Another, false, no.clone()),
             (Own, Another, false, no.clone()),
@@ -1625,7 +1588,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The real thing, where the tests may mount it: the folder an overlay writes to
+    /// The real thing, where the tests may mount it: a folder an overlay is made of
     /// and what it shows, both below the folder that is cleaned up.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1636,49 +1599,84 @@ pub(crate) mod tests {
         if on_another(&d) {
             return;
         }
-        for part in ["lower", "upper", "work", "shown"] {
-            std::fs::create_dir(d.join(part)).unwrap();
-        }
         let at = |p: &str| d.join(p).display().to_string();
-        let dirs = [("lower", "lower"), ("upper", "upper"), ("work", "work")];
-        let dirs = dirs.map(|(o, p)| format!("{o}dir={}", at(p))).join(",");
-        let mut mount = Command::new("mount");
-        mount.args(["-t", "overlay", "overlay", "-o", &dirs]);
-        if !mount
-            .arg(at("shown"))
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            std::fs::remove_dir_all(&d).ok();
-            return;
-        }
-        std::fs::write(d.join("shown/f"), [1; 9_000]).unwrap();
-        let seen = |p: &str| Seen {
-            path: d.join(p),
-            modified: Some(look(&d.join(p)).unwrap().modified),
-        };
-        let mut left = Vec::new();
-        for action in [ReclaimAction::Delete, ReclaimAction::Trash] {
-            for (kept, copy) in [("shown/f", "upper/f"), ("upper/f", "shown/f")] {
+        // In the second the layers are two file systems, in the last the folder that
+        // is written to has a file's rights alone, and its content is the lower one's.
+        for (nth, metacopy) in [(0, "off"), (1, "off"), (2, "on")] {
+            for part in ["lower", "over", "shown"] {
+                std::fs::create_dir_all(d.join(part)).unwrap();
+            }
+            let mount = |args: &[&str], at: String| {
+                let done = Command::new("mount").args(args).arg(at).output();
+                done.is_ok_and(|o| o.status.success())
+            };
+            if nth == 1 && !mount(&["-t", "tmpfs", "-o", "size=1m", "tmpfs"], at("over")) {
+                break;
+            }
+            std::fs::create_dir_all(d.join("over/upper")).unwrap();
+            std::fs::create_dir_all(d.join("over/work")).unwrap();
+            std::fs::write(d.join("lower/f"), [1; 9_000]).unwrap();
+            let dirs = [
+                ("lower", "lower"),
+                ("upper", "over/upper"),
+                ("work", "over/work"),
+            ];
+            let dirs = dirs.map(|(o, p)| format!("{o}dir={}", at(p))).join(",");
+            let how = format!("{dirs},metacopy={metacopy}");
+            let overlay = ["-t", "overlay", "overlay", "-o", &how];
+            if !mount(&overlay, at("shown")) {
+                break;
+            }
+            // It gets a place in the upper folder.
+            let shown = d.join("shown/f");
+            let rights: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+            std::fs::set_permissions(&shown, rights).unwrap();
+            // In what is shown there is a copy, and one of the file that lies lower.
+            std::fs::write(d.join("shown/copy"), [1; 9_000]).unwrap();
+            let seen = |p: &str| Seen {
+                path: d.join(p),
+                modified: Some(look(&d.join(p)).unwrap().modified),
+            };
+            let run = |kept: &str, copy: &str, action| {
                 let r = reclaim(&d, &seen(kept), &[seen(copy)], 9_000, action, false);
-                left.push((r.removed, r.errors.join(" ")));
+                (r.removed, r.errors.join(" "))
+            };
+            let mut left = Vec::new();
+            for action in [ReclaimAction::Delete, ReclaimAction::Trash] {
+                for layer in ["lower/f", "over/upper/f"] {
+                    if std::fs::read(d.join(layer)).is_ok_and(|c| c == [1; 9_000]) {
+                        left.push(run("shown/f", layer, action));
+                        left.push(run(layer, "shown/f", action));
+                    }
+                }
+            }
+            let real = run("shown/f", "shown/copy", ReclaimAction::Delete);
+            // What is read must not come from memory.
+            let umount = |p: &str| {
+                let done = Command::new("umount").arg(at(p)).output().unwrap();
+                assert!(done.status.success());
+            };
+            umount("shown");
+            assert!(mount(&overlay, at("shown")));
+            let content = std::fs::read(&shown).ok();
+            umount("shown");
+            if nth == 1 {
+                umount("over");
+            }
+            assert!(left.len() >= 4, "{nth}: {left:?}");
+            for (removed, errors) in left {
+                assert!(removed == 0, "{nth}: one was removed");
+                assert!(
+                    errors.contains("may be the kept file itself"),
+                    "{nth}: {errors}"
+                );
+            }
+            assert_eq!(real, (1, String::new()), "{nth}");
+            assert_eq!(content.as_deref(), Some(&[1; 9_000][..]), "{nth}");
+            for part in ["lower", "over"] {
+                std::fs::remove_dir_all(d.join(part)).unwrap();
             }
         }
-        // A real copy goes all the same.
-        std::fs::write(d.join("copy"), [1; 9_000]).unwrap();
-        let (kept, copy) = (seen("shown/f"), seen("copy"));
-        let real = reclaim(&d, &kept, &[copy], 9_000, ReclaimAction::Delete, false);
-        let there = [d.join("shown/f"), d.join("upper/f")].map(|p| std::fs::read(p).ok());
-        let umount = Command::new("umount").arg(at("shown")).output().unwrap();
-        assert!(umount.status.success());
-        for (removed, errors) in left {
-            assert!(
-                removed == 0 && errors.contains("kept file itself"),
-                "{errors}"
-            );
-        }
-        assert_eq!((real.removed, real.errors), (1, Vec::new()));
-        assert!(there.iter().all(|c| c.as_deref() == Some(&[1; 9_000])));
         std::fs::remove_dir_all(&d).ok();
     }
 

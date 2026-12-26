@@ -566,11 +566,6 @@ impl Held {
                 let gone = std::fs::remove_file(&aside).is_ok();
                 return Ok(if gone { State::Home } else { was });
             }
-            // It can have had another time for a moment.
-            #[cfg(unix)]
-            if let Some(time) = time.filter(|t| *t != facts.modified) {
-                let _ = careful::set_modified(&aside, time);
-            }
             // Only this program puts files into the folder.
             let free = std::fs::symlink_metadata(&new).is_err();
             if !free || std::fs::rename(&aside, &new).is_err() {
