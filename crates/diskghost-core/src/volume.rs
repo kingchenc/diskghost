@@ -68,18 +68,19 @@ impl Volumes {
     }
 }
 
-/// The path `below` a volume that is mounted at `root` now, as people write it.
-/// `shown` is what a plan or a journal says: a file anybody can have written, so it
-/// counts only where it is that very path. On a Mac that can be `/Users/...` for
-/// `/System/Volumes/Data/Users/...`.
+/// The path `below` a volume that is mounted at `root` now, as people write it: on a
+/// Mac `/Users/...` for `/System/Volumes/Data/Users/...`. `shown` is what a plan or
+/// a journal says. That is a file anybody can have written, so it only tells which
+/// of the two it was.
 pub(crate) fn path_now(root: &Path, below: &Path, shown: &str) -> PathBuf {
     if below.as_os_str().is_empty() {
         return readable(root).into();
     }
-    if cfg!(target_os = "macos") && Path::new("/").join(below) == Path::new(shown) {
-        return shown.into();
+    let now = root.join(below);
+    if now == Path::new(shown) {
+        return now;
     }
-    readable(&root.join(below)).into()
+    readable(&crate::bounds::as_shown(now)).into()
 }
 
 fn locate(volume: &Volume) -> Result<PathBuf, Why> {
