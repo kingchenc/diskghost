@@ -165,6 +165,24 @@ pub(crate) fn walk_dyn(
         sink(b);
         return (Engine::Walk, None);
     }
+    let mut recorder = progress.recorder(root, opts);
+    let done = walk_by(root, opts, progress, &mut |b| {
+        if let Some(r) = &mut recorder {
+            r.batch(&b);
+        }
+        sink(b);
+    });
+    progress.give_back(recorder);
+    done
+}
+
+/// [`walk`] by the engine that is asked for, where that is possible.
+fn walk_by(
+    root: &Path,
+    opts: &Options,
+    progress: &Progress,
+    sink: &mut dyn FnMut(Batch),
+) -> (Engine, Option<String>) {
     // Why the MFT was asked for but not used.
     let mut fallback = None;
     if opts.mft {

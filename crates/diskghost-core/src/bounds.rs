@@ -212,9 +212,15 @@ struct Firmlink {
 /// A path as a Mac shows it, not as it lies on the data volume. Everywhere else it is
 /// the same.
 pub(crate) fn as_shown(path: PathBuf) -> PathBuf {
-    static ALL: std::sync::LazyLock<Firmlinks> =
-        std::sync::LazyLock::new(Firmlinks::of_this_machine);
     ALL.as_shown(path)
+}
+
+static ALL: std::sync::LazyLock<Firmlinks> = std::sync::LazyLock::new(Firmlinks::of_this_machine);
+
+/// Where a Mac's data volume is shown: the folders another volume begins at although
+/// nothing is mounted there.
+pub(crate) fn doors() -> impl Iterator<Item = PathBuf> {
+    ALL.0.iter().map(|f| f.shown.clone())
 }
 
 impl Firmlinks {

@@ -27,14 +27,18 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::bounds::as_shown;
 use crate::careful::{look, Facts, FileId, Seen, Why};
+use crate::drives::{learn, remembered_drives, Drive};
 use crate::dupes::{compare, thrown_away, without_thrown_away, Cand, Comparing};
-use crate::ignore::LeftOut;
+use crate::ignore::{IgnoreList, Ignoring, LeftOut};
+use crate::memory::{bytes_of, key_of, name_of, path_of, Hash, Past};
 use crate::original::named_as_copies;
 use crate::volume::{readable, Volume, Volumes};
 use crate::walk::walk;
@@ -242,6 +246,8 @@ pub enum Stays {
     OtherDrive,
     /// It was left switched off when the plan was looked at.
     Off,
+    /// Its drive is not there: it can neither go nor be what another one goes for.
+    Away,
 }
 
 /// One of the files of a group.
@@ -465,6 +471,8 @@ struct Found {
     name: Box<OsStr>,
     /// Its size on the disk.
     disk: u64,
+    /// What is remembered of it, where the search goes by that.
+    past: Option<Box<Past>>,
 }
 
 /// One name of a file that was looked at.
@@ -553,61 +561,158 @@ fn write_watched(
     let mut out = Writer::new(file, 0)?;
     let own = std::fs::canonicalize(file).map_err(|e| failed(file.display(), e))?;
     let classes = search.walk(&roots, &own, progress);
-    let made = SystemTime::now().duration_since(UNIX_EPOCH);
-    let made = made.unwrap_or_default();
-    out.end.skipped = search.skipped;
-    let head = PlanHead {
-        diskghost_plan: FORM,
-        id: new_id(made.as_secs(), made.subsec_nanos()),
-        made: made.as_secs(),
-        volumes: search.volumes.all.iter().map(|(v, _)| v.clone()).collect(),
-        roots: roots
-            .iter()
-            .zip(&search.roots)
-            .map(|(r, at)| at.place(r))
-            .collect(),
-        min_size: opts.min_size,
-        keep: opts.keep,
-        keep_in: opts
-            .keep_in
-            .iter()
-            .zip(&search.keep_in)
-            .map(|(r, at)| at.place(r))
-            .collect(),
-        downloads: search.downloads.as_ref().map(|(own, at)| at.place(own)),
-        exclude: opts.walk.exclude.clone(),
-    };
-    out.line(&head)?;
-    out.flush()?;
-    if !progress.cancelled() {
-        let how = Comparing {
-            threads: roots
-                .iter()
-                .find_map(|r| crate::disk::readers(search.walk.threads, r)),
-            cache,
-            progress,
-            phases: false,
-            read: &|_| {},
+    let threads = roots
+        .iter()
+        .find_map(|r| crate::disk::readers(search.walk.threads, r));
+    search.finish(
+        classes, &roots, file, &mut out, threads, progress, cache, between,
+    )
+}
+
+/// A file that may be a copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AlikeFile {
+    pub path: String,
+    /// Which one of the drives it is on, as they are numbered in the result.
+    pub drive: u32,
+    pub offline: bool,
+}
+
+/// Files that may have one content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Alike {
+    /// The length of each.
+    pub size: u64,
+    pub files: Vec<AlikeFile>,
+}
+
+/// Groups of files that may have one content, those of the largest files first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Alikes {
+    pub groups: u64,
+    pub files: u64,
+    /// The first of them.
+    pub listed: Vec<Alike>,
+}
+
+/// So many of each kind are listed at most.
+const ALIKE_LISTED: usize = 1000;
+
+impl Alikes {
+    fn add(&mut self, files: usize, group: impl FnOnce() -> Alike) {
+        self.groups += 1;
+        self.files += files as u64;
+        self.listed.push(group());
+        if self.listed.len() > 4 * ALIKE_LISTED {
+            self.cut();
+        }
+    }
+
+    fn cut(&mut self) {
+        let first = |a: &Alike| Reverse(a.size.saturating_mul(a.files.len() as u64));
+        self.listed
+            .sort_by(|a, b| (first(a), &a.files[0].path).cmp(&(first(b), &b.files[0].path)));
+        self.listed.truncate(ALIKE_LISTED);
+    }
+}
+
+/// What a search for duplicates over all drives that are remembered found.
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicatesEverywhere {
+    /// The groups whose files are proven to be equal are in this plan.
+    #[serde(flatten)]
+    pub plan: PlanSummary,
+    /// Their lengths and their ends are equal; of one that is not there the rest was
+    /// never read.
+    pub likely: Alikes,
+    /// Their lengths are equal, and nothing more is known of one that is not there.
+    pub same_size: Alikes,
+    pub drives: Vec<Drive>,
+    /// Drives of which what is remembered cannot be read, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+}
+
+/// Search all drives that are remembered in `data` for files with one content, also
+/// those that are not there. What is proven to be equal is written to `file` as
+/// [`write_plan`] does it.
+///
+/// Which files there are is known from the last scan of each: a newer one is not
+/// seen. Of drives that are there each file is looked at again, and read where another
+/// one has its length. Of the others only what was read before is known: with the hash
+/// of all of it a copy is proven, with that of its ends likely, and without any only
+/// its length is the same.
+pub fn find_duplicates_everywhere(
+    data: &Path,
+    file: &Path,
+    opts: &PlanOptions,
+    progress: &Progress,
+    cache: Option<&HashCache>,
+) -> Result<DuplicatesEverywhere, PlanError> {
+    let drives = remembered_drives(data);
+    let mut search = Search::of_drives(&drives, opts)?;
+    let mut out = Writer::new(file, 0)?;
+    let (classes, unreadable) = search.recall(&drives, progress);
+    let there = drives.iter().filter_map(|d| d.root.as_deref());
+    let threads = there
+        .into_iter()
+        .find_map(|r| crate::disk::readers(opts.walk.threads, r));
+    let shown: Vec<PathBuf> = search
+        .roots
+        .iter()
+        .map(|at| search.volumes.all[at.volume as usize].1.join(&at.below))
+        .collect();
+    let plan = search.finish(
+        classes,
+        &shown,
+        file,
+        &mut out,
+        threads,
+        progress,
+        cache,
+        &|| {},
+    )?;
+    let beside = search.beside.take().and_then(|b| b.into_inner().ok());
+    let mut beside = beside.unwrap_or_default();
+    let mut read: Vec<Vec<_>> = drives.iter().map(|_| Vec::new()).collect();
+    for (folder, name, past) in beside.read {
+        let folder = &search.folders[folder as usize];
+        let (Some(key), mut own) = (key_of(&folder.below), Vec::new()) else {
+            continue;
         };
-        search.compare(classes, &how, &mut out, between)?;
+        bytes_of(&name, &mut own);
+        read[folder.volume as usize].push((key, own, past));
     }
-    if progress.cancelled() {
-        out.sync()?;
-    } else {
-        out.close()?;
+    for (drive, read) in drives.iter().zip(&mut read) {
+        read.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        learn(data, drive, read).map_err(|e| failed("cannot remember what was read", e))?;
     }
-    Ok(PlanSummary {
-        file: file.to_path_buf(),
-        id: head.id,
-        groups: out.end.groups,
-        remove: out.end.remove,
-        saves: out.end.saves,
-        other_drive: out.other_drive,
-        skipped: search.skipped,
-        not_entered: search.not_entered,
-        ignored: search.ignored,
-        cancelled: progress.cancelled(),
+    beside.likely.cut();
+    beside.same_size.cut();
+    Ok(DuplicatesEverywhere {
+        plan,
+        likely: beside.likely,
+        same_size: beside.same_size,
+        drives,
+        unreadable,
     })
+}
+
+/// Every file that is remembered of `drive`: its folder, its name, what is known.
+fn each_of(
+    drive: &Drive,
+    progress: &Progress,
+    mut f: impl FnMut(&[u8], &[u8], Past),
+) -> Result<(), PlanError> {
+    let mut memory = drive.memory()?;
+    let bad = |e| failed(drive.name(), e);
+    while let Some((folder, name, past)) = memory.next().map_err(bad)? {
+        if progress.cancelled() {
+            break;
+        }
+        f(folder, name, past);
+    }
+    Ok(())
 }
 
 /// A name for a plan: when it was made, and something no other has.
@@ -728,17 +833,64 @@ struct Search<'a> {
     not_entered: Vec<NotEntered>,
     ignored: Option<LeftOut>,
     at_once: (usize, u64),
+    /// Of each volume, whether it is remembered and not there.
+    away: Vec<bool>,
+    /// What a search over all drives finds beside the groups of the plan.
+    beside: Option<Mutex<Beside>>,
+}
+
+/// See [`Search::beside`].
+#[derive(Default)]
+struct Beside {
+    likely: Alikes,
+    same_size: Alikes,
+    /// What was read of files that are remembered: the folder, the name.
+    read: Vec<(u32, Box<OsStr>, Past)>,
 }
 
 impl<'a> Search<'a> {
     fn new(roots: &[PathBuf], opts: &'a PlanOptions) -> Result<Search<'a>, PlanError> {
         let mut volumes = Volumes::default();
+        let mut at = |r: &PathBuf| {
+            let (volume, below) = volumes.of(r).map_err(|e| failed(r.display(), e))?;
+            Ok(At { volume, below })
+        };
+        let own = roots.iter().map(&mut at).collect::<Result<_, _>>()?;
+        Search::with(volumes, roots, own, opts)
+    }
+
+    /// Over all that is remembered.
+    fn of_drives(drives: &[Drive], opts: &'a PlanOptions) -> Result<Search<'a>, PlanError> {
+        let mut volumes = Volumes::default();
+        let (mut shown, mut roots) = (Vec::new(), Vec::new());
+        for (nth, drive) in drives.iter().enumerate() {
+            let root = drive.root.clone();
+            let root = root.unwrap_or_else(|| PathBuf::from(&drive.at));
+            volumes.all.push((drive.volume.clone(), root.clone()));
+            for below in drive.read.iter().filter_map(|f| f.place.below()) {
+                shown.push(root.join(&below));
+                roots.push(At {
+                    volume: nth as u32,
+                    below,
+                });
+            }
+        }
+        let mut search = Search::with(volumes, &shown, roots, opts)?;
+        search.away = drives.iter().map(|d| d.root.is_none()).collect();
+        search.beside = Some(Mutex::default());
+        Ok(search)
+    }
+
+    fn with(
+        mut volumes: Volumes,
+        own_roots: &[PathBuf],
+        roots: Vec<At>,
+        opts: &'a PlanOptions,
+    ) -> Result<Search<'a>, PlanError> {
         let mut at = |folder: &Path, own: &Path| {
             let (volume, below) = volumes.of(own).map_err(|e| failed(folder.display(), e))?;
             Ok(At { volume, below })
         };
-        let own_roots = roots;
-        let roots = roots.iter().map(|r| at(r, r)).collect::<Result<_, _>>()?;
         let mut keep_in = Vec::new();
         for folder in &opts.keep_in {
             let own = std::fs::canonicalize(folder).map_err(|e| failed(folder.display(), e))?;
@@ -777,6 +929,8 @@ impl<'a> Search<'a> {
             not_entered: Vec::new(),
             ignored: None,
             at_once: AT_ONCE,
+            away: Vec::new(),
+            beside: None,
         })
     }
 
@@ -795,6 +949,8 @@ impl<'a> Search<'a> {
                 }
             });
         }
+        // The second one says nothing new.
+        progress.recording.store(false, Ordering::Relaxed);
         lengths.retain(|_, n| *n > 1);
         self.not_entered.sort_by(|a, b| a.path.cmp(&b.path));
         progress.enter(phase::WALK, progress.files(), progress.bytes());
@@ -820,11 +976,102 @@ impl<'a> Search<'a> {
                         folder,
                         name: name.into(),
                         disk: f.size,
+                        past: None,
                     };
                     classes.entry(f.logical_size).or_default().push(found);
                 }
             });
         }
+        Search::largest_first(classes)
+    }
+
+    /// The files of `drives` whose length comes more than once, by what is remembered
+    /// of them. Those of which that cannot be read are named.
+    fn recall(&mut self, drives: &[Drive], progress: &Progress) -> (Vec<Class>, Vec<String>) {
+        let least = self.opts.min_size.max(1);
+        let mut unreadable: Vec<Option<PlanError>> = drives.iter().map(|_| None).collect();
+        let mut lengths: HashMap<u64, u32> = HashMap::new();
+        for (drive, bad) in drives.iter().zip(&mut unreadable) {
+            let all = each_of(drive, progress, |_, _, past| {
+                progress.files.fetch_add(1, Ordering::Relaxed);
+                progress.bytes.fetch_add(past.disk, Ordering::Relaxed);
+                if past.length >= least {
+                    *lengths.entry(past.length).or_default() += 1;
+                }
+            });
+            *bad = all.err();
+        }
+        lengths.retain(|_, n| *n > 1);
+        progress.enter(phase::WALK, progress.files(), progress.bytes());
+
+        let mut classes: HashMap<u64, Vec<Found>> = HashMap::with_capacity(lengths.len());
+        let ignore = Ignoring::new(&self.opts.walk.ignore);
+        let exclude = Ignoring::new(&IgnoreList::of_patterns(&self.opts.walk.exclude));
+        let shown: Vec<PathBuf> = drives.iter().map(Drive::shown_at).collect();
+        for (nth, drive) in drives.iter().enumerate() {
+            let root = self.volumes.all[nth].1.clone();
+            // The folder that is read: its key, its number once it has a candidate, and
+            // whether nothing in it is searched.
+            let (mut key, mut number, mut out) = (None::<Vec<u8>>, None, false);
+            let all = each_of(drive, progress, |folder, name, past| {
+                progress.files.fetch_add(1, Ordering::Relaxed);
+                if !lengths.contains_key(&past.length) {
+                    return;
+                }
+                let path = |below: &Path| as_shown(shown[nth].join(below));
+                if key.as_deref() != Some(folder) {
+                    let below = path_of(folder);
+                    let own = path(&below);
+                    let listed = ignore.hides(&shown, &own);
+                    let above = own.parent().unwrap_or(&own);
+                    // A folder in one that is on the list is a part of that.
+                    if listed && !ignore.hides(&shown, above) {
+                        self.ignored = LeftOut::and(
+                            self.ignored.take(),
+                            Some(LeftOut::one(own.clone(), true)),
+                        );
+                    }
+                    out = listed || exclude.hides(&shown, &own) || thrown_away(&below);
+                    (key, number) = (Some(folder.to_vec()), None);
+                }
+                if out {
+                    return;
+                }
+                let name = name_of(name);
+                let own = path(&path_of(folder).join(&name));
+                if ignore.names(&own) {
+                    let one = LeftOut::one(own, false);
+                    self.ignored = LeftOut::and(self.ignored.take(), Some(one));
+                    return;
+                }
+                if exclude.names(&own) {
+                    return;
+                }
+                let folders = &mut self.folders;
+                let folder = *number.get_or_insert_with(|| {
+                    let below = path_of(folder);
+                    folders.push(Folder {
+                        path: root.join(&below),
+                        volume: nth as u32,
+                        below,
+                    });
+                    folders.len() as u32 - 1
+                });
+                classes.entry(past.length).or_default().push(Found {
+                    folder,
+                    name: name.into(),
+                    disk: past.disk,
+                    past: Some(Box::new(past)),
+                });
+            });
+            unreadable[nth] = unreadable[nth].take().or(all.err());
+        }
+        let unreadable = unreadable.into_iter().flatten().map(|e| e.to_string());
+        (Search::largest_first(classes), unreadable.collect())
+    }
+
+    /// The largest possible saving first.
+    fn largest_first(classes: HashMap<u64, Vec<Found>>) -> Vec<Class> {
         let mut classes: Vec<Class> = classes
             .into_iter()
             .filter(|(_, files)| files.len() > 1)
@@ -853,6 +1100,73 @@ impl<'a> Search<'a> {
             below,
         });
         u32::try_from(self.folders.len() - 1).ok()
+    }
+
+    /// Compare the files of `classes` and write the plan. `roots`: what was searched,
+    /// by its paths of now.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        classes: Vec<Class>,
+        roots: &[PathBuf],
+        file: &Path,
+        out: &mut Writer<'_>,
+        threads: Option<usize>,
+        progress: &Progress,
+        cache: Option<&HashCache>,
+        between: &dyn Fn(),
+    ) -> Result<PlanSummary, PlanError> {
+        let made = SystemTime::now().duration_since(UNIX_EPOCH);
+        let made = made.unwrap_or_default();
+        out.end.skipped = self.skipped;
+        let named = |(folder, at): (&PathBuf, &At)| at.place(folder);
+        let head = PlanHead {
+            diskghost_plan: FORM,
+            id: new_id(made.as_secs(), made.subsec_nanos()),
+            made: made.as_secs(),
+            volumes: self.volumes.all.iter().map(|(v, _)| v.clone()).collect(),
+            roots: roots.iter().zip(&self.roots).map(named).collect(),
+            min_size: self.opts.min_size,
+            keep: self.opts.keep,
+            keep_in: self
+                .opts
+                .keep_in
+                .iter()
+                .zip(&self.keep_in)
+                .map(named)
+                .collect(),
+            downloads: self.downloads.as_ref().map(|(own, at)| at.place(own)),
+            exclude: self.opts.walk.exclude.clone(),
+        };
+        out.line(&head)?;
+        out.flush()?;
+        if !progress.cancelled() {
+            let how = Comparing {
+                threads,
+                cache,
+                progress,
+                phases: false,
+                read: &|_| {},
+            };
+            self.compare(classes, &how, out, between)?;
+        }
+        if progress.cancelled() {
+            out.sync()?;
+        } else {
+            out.close()?;
+        }
+        Ok(PlanSummary {
+            file: file.to_path_buf(),
+            id: head.id,
+            groups: out.end.groups,
+            remove: out.end.remove,
+            saves: out.end.saves,
+            other_drive: out.other_drive,
+            skipped: self.skipped,
+            not_entered: std::mem::take(&mut self.not_entered),
+            ignored: self.ignored.take(),
+            cancelled: progress.cancelled(),
+        })
     }
 
     fn compare(
@@ -915,6 +1229,92 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
+    fn is_away(&self, name: &Name) -> bool {
+        let volume = self.folders[name.folder as usize].volume;
+        self.away.get(volume as usize).copied().unwrap_or(false)
+    }
+
+    /// What is remembered of a file on a drive that is not there. `n`: a number no
+    /// other one of the files has.
+    fn facts_away(&self, name: &Name, past: &Past, n: usize) -> Facts {
+        let volume = self.folders[name.folder as usize].volume;
+        Facts {
+            id: FileId {
+                volume: u64::MAX - u64::from(volume),
+                number: past.id.map_or((1 << 100) + n as u128, u128::from),
+            },
+            length: past.length,
+            modified: past.modified,
+            names: if past.several { u64::MAX } else { 1 },
+        }
+    }
+
+    /// What was read of the files of one part, and those of them that may be copies
+    /// although that is not proven.
+    fn look_beside(&self, copies: &[Copy], cands: &[Cand], pasts: &[Option<Past>]) {
+        let Some(mut beside) = self.beside.as_ref().and_then(|b| b.lock().ok()) else {
+            return;
+        };
+        let mut lengths: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, (c, past)) in copies.iter().zip(pasts).enumerate() {
+            let Some(past) = past else { continue };
+            let known = cands[i].hashes();
+            let is_away = self.is_away(&c.names[0]);
+            if known.is_none() && !is_away {
+                // It cannot be read.
+                continue;
+            }
+            lengths.entry(c.facts.length).or_default().push(i);
+            let (ends, whole) = known.map_or((None, None), |k| (Some(k.0), k.1));
+            if !is_away && (ends, whole) != (past.ends, past.whole) {
+                let now = Past {
+                    length: c.facts.length,
+                    modified: c.facts.modified,
+                    ends,
+                    whole,
+                    ..*past
+                };
+                let all = c.names.iter().map(|n| (n.folder, n.name.clone(), now));
+                beside.read.extend(all);
+            }
+        }
+        for (length, files) in lengths {
+            let mut by_ends: HashMap<Hash, Vec<usize>> = HashMap::new();
+            let mut open = false;
+            for &i in &files {
+                match cands[i].hashes() {
+                    Some((ends, _)) => by_ends.entry(ends).or_default().push(i),
+                    None => open = true,
+                }
+            }
+            let group = |all: &[usize]| {
+                let file = |i: &usize| {
+                    let name = &copies[*i].names[0];
+                    AlikeFile {
+                        path: readable(&as_shown(self.path(name))),
+                        drive: self.folders[name.folder as usize].volume,
+                        offline: self.is_away(name),
+                    }
+                };
+                let mut files: Vec<AlikeFile> = all.iter().map(file).collect();
+                files.sort_by(|a, b| a.path.cmp(&b.path));
+                Alike {
+                    size: length,
+                    files,
+                }
+            };
+            for alike in by_ends.values().filter(|a| a.len() > 1) {
+                let is_open = |i: &usize| cands[*i].hashes().is_some_and(|k| k.1.is_none());
+                if alike.iter().any(is_open) {
+                    beside.likely.add(alike.len(), || group(alike));
+                }
+            }
+            if open && files.len() > 1 {
+                beside.same_size.add(files.len(), || group(&files));
+            }
+        }
+    }
+
     fn path(&self, name: &Name) -> PathBuf {
         self.folders[name.folder as usize].path.join(&*name.name)
     }
@@ -923,40 +1323,50 @@ impl<'a> Search<'a> {
     /// where that was cancelled.
     fn alike(&self, files: Vec<(u64, Found)>, how: &Comparing<'_>) -> Option<Vec<Group>> {
         // Which file each is. What only the cloud has is not read.
-        let looked = files.into_par_iter().filter_map(|(length, f)| {
+        let files = files.into_par_iter().enumerate();
+        let looked = files.filter_map(|(n, (length, f))| {
             let name = Name {
                 folder: f.folder,
                 name: f.name,
             };
             let path = self.path(&name);
-            let facts = look(&path).ok().filter(|now| now.length == length)?;
-            Some((path, name, facts, f.disk))
+            let facts = match &f.past {
+                Some(past) if self.is_away(&name) => self.facts_away(&name, past, n),
+                _ => look(&path).ok().filter(|now| now.length == length)?,
+            };
+            Some((path, name, facts, f.disk, f.past.map(|p| *p)))
         });
         let mut looked: Vec<_> = looked.collect();
         looked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut by_id: HashMap<FileId, usize> = HashMap::new();
-        let mut copies: Vec<(PathBuf, Copy)> = Vec::new();
-        for (path, name, facts, disk) in looked {
+        let mut copies: Vec<(PathBuf, Copy, Option<Past>)> = Vec::new();
+        for (path, name, facts, disk, past) in looked {
             let nth = *by_id.entry(facts.id).or_insert(copies.len());
             match copies.get_mut(nth) {
                 None => {
                     let names = vec![name];
-                    copies.push((path, Copy { names, facts, disk }));
+                    copies.push((path, Copy { names, facts, disk }, past));
                 }
                 // Met more often than it has names, it is one name seen at several
                 // places (a bind mount): the first of them stands for all.
-                Some((_, copy)) if (copy.names.len() as u64) < facts.names => {
+                Some((_, copy, _)) if (copy.names.len() as u64) < facts.names => {
                     copy.names.push(name);
                 }
                 Some(_) => {}
             }
         }
         let mut lengths: HashMap<u64, u32> = HashMap::new();
-        for (_, c) in &copies {
+        for (_, c, _) in &copies {
             *lengths.entry(c.facts.length).or_default() += 1;
         }
-        copies.retain(|(_, c)| lengths[&c.facts.length] > 1);
-        let (paths, copies): (Vec<_>, Vec<_>) = copies.into_iter().unzip();
+        copies.retain(|(_, c, _)| lengths[&c.facts.length] > 1);
+        let (mut paths, mut all, mut pasts) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, copy, past) in copies {
+            paths.push(path);
+            all.push(copy);
+            pasts.push(past);
+        }
+        let copies = all;
         let mut cands: Vec<Cand> = paths
             .into_iter()
             .zip(&copies)
@@ -964,16 +1374,29 @@ impl<'a> Search<'a> {
             // They are told apart already.
             .map(|(i, (path, c))| {
                 let id = Some((0, i as u64 + 1));
-                Cand::new(path, c.facts.length, c.facts.modified, false, id)
+                let cand = Cand::new(path, c.facts.length, c.facts.modified, false, id);
+                let now = Past {
+                    length: c.facts.length,
+                    modified: c.facts.modified,
+                    ..Past::default()
+                };
+                let away = self.is_away(&c.names[0]);
+                match &pasts[i] {
+                    Some(past) if away || now.is_same_file(past) => cand.remembered(past, away),
+                    _ => cand,
+                }
             })
             .collect();
-        let same = compare(&mut cands, how)?;
+        let same = compare(&mut cands, how);
+        // Also of a search that was broken off: what it has read it has read.
+        self.look_beside(&copies, &cands, &pasts);
+        let same = same?;
         let mut copies: Vec<Option<Copy>> = copies.into_iter().map(Some).collect();
         let groups = same.into_iter().map(|same| {
             let mut take = |(i, time): (usize, u64)| {
                 let mut copy = copies[i].take()?;
                 copy.facts.modified = time;
-                (time != 0).then_some(copy)
+                (time != 0 || self.is_away(&copy.names[0])).then_some(copy)
             };
             Group {
                 size: same.size,
@@ -989,9 +1412,10 @@ impl<'a> Search<'a> {
         for c in &mut group.copies {
             let facts = c.facts;
             c.names.retain(|n| {
-                look(&self.path(n)).is_ok_and(|now| {
-                    now.id == facts.id && now.as_found(facts.length, Some(facts.modified))
-                })
+                self.is_away(n)
+                    || look(&self.path(n)).is_ok_and(|now| {
+                        now.id == facts.id && now.as_found(facts.length, Some(facts.modified))
+                    })
             });
         }
         group.copies.retain(|c| !c.names.is_empty());
@@ -1015,7 +1439,9 @@ impl<'a> Search<'a> {
         let kept_in = self
             .keep_in
             .iter()
-            .find(|at| every().any(|(_, n)| below(at, n)));
+            .find(|at| every().any(|(_, n)| below(at, n) && !self.is_away(n)));
+        // Only a file that is there is one another can go for.
+        let some = every().any(|(_, n)| !self.is_away(n));
         let shown = |n: &Name| readable(&self.path(n));
         let name = |(_, n): (usize, &Name)| n.name.to_string_lossy().into_owned();
         let mut copied = match self.opts.keep {
@@ -1030,6 +1456,7 @@ impl<'a> Search<'a> {
         };
         let ((chosen, best), _) = every()
             .zip(copied)
+            .filter(|((_, n), _)| !(some && self.is_away(n)))
             .filter(|((_, n), _)| kept_in.is_none_or(|at| below(at, n)))
             .min_by_key(rank)?;
         let in_there = |c: &Copy| kept_in.is_some_and(|at| c.names.iter().any(|n| below(at, n)));
@@ -1038,13 +1465,13 @@ impl<'a> Search<'a> {
             PlanFile {
                 place: Place::new(f.volume, &f.below.join(&*n.name), shown(n)),
                 modified: c.facts.modified,
-                frees: Some(c.frees()),
+                frees: (!self.is_away(n)).then(|| c.frees()),
                 copy: (c.names.len() > 1).then_some(i as u32),
                 why,
             }
         };
         let own = &group.copies[chosen];
-        let mut keep = vec![file(chosen, best, None)];
+        let mut keep = vec![file(chosen, best, (!some).then_some(Stays::Away))];
         let others = own.names.iter().filter(|n| !std::ptr::eq(*n, best));
         keep.extend(others.map(|n| file(chosen, n, Some(Stays::SameFile))));
         let (mut remove, mut saves) = (Vec::new(), 0u64);
@@ -1052,7 +1479,9 @@ impl<'a> Search<'a> {
             if i == chosen {
                 continue;
             }
-            let why = if in_there(c) {
+            let why = if self.is_away(&c.names[0]) {
+                Stays::Away
+            } else if in_there(c) {
                 Stays::KeepIn
             } else if c
                 .names
@@ -1067,7 +1496,8 @@ impl<'a> Search<'a> {
             };
             keep.extend(c.names.iter().map(|n| file(i, n, Some(why))));
         }
-        let elsewhere = keep.iter().any(|f| f.why == Some(Stays::OtherDrive));
+        let elsewhere = |f: &PlanFile| matches!(f.why, Some(Stays::OtherDrive | Stays::Away));
+        let elsewhere = keep.iter().any(elsewhere);
         (!remove.is_empty() || elsewhere).then(|| PlanGroup {
             size: group.size,
             hash: blake3::Hash::from(group.hash).to_hex().to_string(),

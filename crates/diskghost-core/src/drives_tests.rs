@@ -1,0 +1,738 @@
+use super::*;
+use crate::careful::tests::{links, tmpdir};
+use crate::ignore::{IgnoreList, Ignored};
+use crate::plan::{
+    find_duplicates_everywhere, Alikes, DuplicatesEverywhere, Plan, PlanFile, PlanGroup,
+    PlanOptions, Stays,
+};
+use crate::{find_duplicates_cached, Preview, Row, ScanTree, Sift, Which};
+
+/// A folder with files, and one for what is remembered.
+pub(super) struct Case {
+    pub(crate) d: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) data: PathBuf,
+}
+
+impl Case {
+    pub(crate) fn new(label: &str) -> Case {
+        crate::volume::NAMED.set(true);
+        let d = tmpdir(&format!("drives-{label}"));
+        let d = PathBuf::from(readable(&std::fs::canonicalize(d).unwrap()));
+        let (root, data) = (d.join("root"), d.join("data"));
+        std::fs::create_dir_all(&root).unwrap();
+        Case { d, root, data }
+    }
+
+    pub(crate) fn put(&self, name: &str, content: &[u8]) -> PathBuf {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    pub(crate) fn scan(&self, root: &Path, opts: &Options) -> Vec<Kept> {
+        self.scan_with(root, opts, None)
+    }
+
+    pub(crate) fn scan_with(
+        &self,
+        root: &Path,
+        opts: &Options,
+        hashes: Option<&HashCache>,
+    ) -> Vec<Kept> {
+        let progress = Progress::default();
+        progress.record();
+        ScanTree::build(root, opts, &progress);
+        remember(&progress, &self.data, hashes).unwrap()
+    }
+
+    pub(crate) fn drive(&self) -> Drive {
+        let mut all = remembered_drives(&self.data);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.pop().unwrap()
+    }
+
+    /// What is remembered: the paths below the root, with what is known.
+    pub(crate) fn known(&self) -> Vec<(String, Past)> {
+        let drive = self.drive();
+        let mut memory = drive.memory().unwrap();
+        let mut all = Vec::new();
+        while let Some((folder, name, past)) = memory.next().unwrap() {
+            let path = drive
+                .shown_at()
+                .join(path_of(folder))
+                .join(memory::name_of(name));
+            let below = as_shown(path);
+            let below = below.strip_prefix(&self.root).unwrap();
+            all.push((below.to_string_lossy().replace('\\', "/"), past));
+        }
+        assert_eq!(drive.files, all.len() as u64);
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.known().into_iter().map(|k| k.0).collect()
+    }
+
+    /// As if the drive had been taken off.
+    pub(crate) fn take_off(&self) {
+        self.about(|a| a.volume.id = Some("taken off".into()));
+    }
+
+    fn about(&self, change: impl FnOnce(&mut About)) {
+        let dir = self.drive().dir;
+        let mut about = About::read(&dir).unwrap();
+        change(&mut about);
+        about.write(&dir).unwrap();
+    }
+
+    pub(crate) fn done(self) {
+        crate::volume::NAMED.set(false);
+        std::fs::remove_dir_all(&self.d).ok();
+    }
+}
+
+#[test]
+fn what_is_not_there_any_more_is_forgotten_and_nothing_else() {
+    let c = Case::new("rules");
+    for name in [
+        "a",
+        "b.tmp",
+        "x/a",
+        "x/b.tmp",
+        "x/deep/a",
+        "y/a",
+        "y/node_modules/m",
+    ] {
+        c.put(name, &[1; 5_000]);
+    }
+    let all = [
+        "a",
+        "b.tmp",
+        "x/a",
+        "x/b.tmp",
+        "x/deep/a",
+        "y/a",
+        "y/node_modules/m",
+    ];
+    let kept = c.scan(&c.root, &Options::default());
+    assert_eq!((kept.len(), kept[0].not), (1, None));
+    assert_eq!(c.names(), all);
+    let drive = c.drive();
+    assert_eq!(drive.state, DriveState::Online);
+    assert_eq!(kept[0].drive, drive.id);
+    assert_eq!(drive.folders.len(), 1);
+    assert_eq!(Path::new(&drive.folders[0].path), c.root);
+
+    // All of these are gone, and none of the walks looked where they were.
+    for name in ["b.tmp", "x/b.tmp", "x/deep/a", "y/node_modules/m"] {
+        std::fs::remove_file(c.root.join(name)).unwrap();
+    }
+    std::fs::remove_dir(c.root.join("y/node_modules")).unwrap();
+    let excluding = |patterns: &[&str]| Options {
+        exclude: patterns.iter().map(|p| p.to_string()).collect(),
+        ..Options::default()
+    };
+    c.scan(&c.root, &excluding(&["*.tmp", "deep", "node_modules"]));
+    assert_eq!(c.names(), all);
+    let mut ignore = IgnoreList::default();
+    for what in ["*.tmp", "deep", "node_modules"] {
+        ignore.add(Ignored::of(what).unwrap());
+    }
+    let ignoring = Options {
+        ignore,
+        ..Options::default()
+    };
+    c.scan(&c.root, &ignoring);
+    assert_eq!(c.names(), all);
+    // One level: the files of the root are seen, what is below is not.
+    let flat = Options {
+        max_depth: Some(1),
+        ..Options::default()
+    };
+    c.scan(&c.root, &flat);
+    assert_eq!(
+        c.names(),
+        all[..1]
+            .iter()
+            .chain(&all[2..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    // Another folder says nothing of this one.
+    c.scan(&c.root.join("y"), &Options::default());
+    assert_eq!(c.names(), ["a", "x/a", "x/b.tmp", "x/deep/a", "y/a"]);
+    // Broken off, it says nothing of what is gone.
+    let progress = Progress::default();
+    progress.record();
+    progress.cancel();
+    ScanTree::build(&c.root, &Options::default(), &progress);
+    remember(&progress, &c.data, None).unwrap();
+    assert_eq!(c.names().len(), 5);
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.names(), ["a", "x/a", "y/a"]);
+    // A folder that is gone takes with it what was in there.
+    std::fs::remove_dir_all(c.root.join("x")).unwrap();
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.names(), ["a", "y/a"]);
+    c.done();
+}
+
+/// A holding folder that is left out of a scan is there all the same.
+#[test]
+fn a_holding_folder_that_is_left_out_stays_known() {
+    let c = Case::new("held");
+    c.put("a", &[1; 5_000]);
+    c.put(".diskghost-held/p/a", &[1; 5_000]);
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.names().len(), 2);
+    let hiding = Options {
+        hide_held: true,
+        ..Options::default()
+    };
+    c.scan(&c.root, &hiding);
+    assert_eq!(c.names().len(), 2);
+    c.done();
+}
+
+#[test]
+fn a_hash_is_kept_as_long_as_the_file_is_the_same() {
+    let c = Case::new("hashes");
+    c.put("large/one", &[1; 90_000]);
+    c.put("large/two", &[1; 90_000]);
+    c.put("other", &[2; 90_000]);
+    c.put("small", &[3; 5_000]);
+    let hashes = HashCache::new();
+    let search = |root: &Path| {
+        let progress = Progress::default();
+        progress.record();
+        find_duplicates_cached(root, 1, &Options::default(), &progress, &hashes);
+        remember(&progress, &c.data, Some(&hashes)).unwrap();
+    };
+    search(&c.root);
+    let hashed = || {
+        let all = c.known().into_iter();
+        all.map(|(name, p)| (name, p.ends.is_some(), p.whole.is_some()))
+            .collect::<Vec<_>>()
+    };
+    let is = |name: &str, ends, whole| (name.to_string(), ends, whole);
+    // Only what has the length of another one is read, and whole only where the ends
+    // are those of another one.
+    let want = [
+        is("large/one", true, true),
+        is("large/two", true, true),
+        is("other", true, false),
+        is("small", false, false),
+    ];
+    assert_eq!(hashed(), want);
+    let whole = c.known()[0].1.whole;
+    assert_eq!(whole, Some(*blake3::hash(&[1; 90_000]).as_bytes()));
+    // A scan reads none, and forgets none.
+    c.scan(&c.root, &Options::default());
+    assert_eq!(hashed(), want);
+    // Written to: another file, although its length is the same.
+    let two = c.put("large/two", &[1; 90_000]);
+    let file = File::options().write(true).open(two).unwrap();
+    file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(file);
+    c.scan(&c.root, &Options::default());
+    assert_eq!(hashed()[1], is("large/two", false, false));
+    // Found by the path the search used, whatever way that was written.
+    search(&c.root.join("large").join("..").join("large"));
+    assert_eq!(hashed()[1], is("large/two", true, true));
+    c.done();
+}
+
+#[test]
+fn a_drive_is_known_again_and_can_be_forgotten() {
+    let c = Case::new("again");
+    c.put("a", &[1; 5_000]);
+    assert!(remembered_drives(&c.data).is_empty());
+    c.scan(&c.root, &Options::default());
+    let id = c.drive().id;
+    // It was somewhere else the last time.
+    c.about(|a| {
+        a.volume.at = "Q:\\".into();
+        a.last_seen = 1_000;
+    });
+    let drive = c.drive();
+    assert_eq!(drive.state, DriveState::Online);
+    assert!(drive.at != "Q:\\" && drive.last_seen > 1_000);
+    assert_eq!(c.names(), ["a"]);
+    // That was written down.
+    assert!(About::read(&drive.dir).unwrap().last_seen > 1_000);
+
+    c.about(|a| {
+        a.volume.id = Some("taken off".into());
+        a.last_seen = 1_000;
+    });
+    let drive = c.drive();
+    assert_eq!((drive.state, drive.last_seen), (DriveState::Offline, 1_000));
+    assert_eq!(drive.root, None);
+    assert_eq!(c.known().len(), 1);
+
+    assert!(!forget_drive(&c.data, "../root").unwrap());
+    assert!(!forget_drive(&c.data, "").unwrap());
+    let strange = drive.dir.join("not ours");
+    std::fs::write(&strange, "x").unwrap();
+    assert!(forget_drive(&c.data, &id).unwrap());
+    assert!(strange.exists() && !drive.dir.join("files").exists());
+    assert!(remembered_drives(&c.data).is_empty());
+    assert!(!forget_drive(&c.data, &id).unwrap());
+    // Read anew it is there again.
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.names(), ["a"]);
+    c.done();
+}
+
+#[test]
+fn what_cannot_be_read_is_learned_anew() {
+    let c = Case::new("damaged");
+    for i in 0..200 {
+        c.put(&format!("{i}"), &[1; 100]);
+    }
+    c.scan(&c.root, &Options::default());
+    let files = c.drive().dir.join("files");
+    let whole = std::fs::read(&files).unwrap();
+    for damage in [
+        b"DGDRIVE1".to_vec(),
+        whole[..whole.len() / 2].to_vec(),
+        vec![0; 50],
+    ] {
+        std::fs::write(&files, damage).unwrap();
+        c.scan(&c.root, &Options::default());
+        assert_eq!(c.known().len(), 200);
+    }
+    // Without what is said about it nobody knows whose files these are.
+    let dir = c.drive().dir;
+    std::fs::remove_file(dir.join(ABOUT)).unwrap();
+    std::fs::remove_file(c.root.join("7")).unwrap();
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.known().len(), 199);
+    c.done();
+}
+
+#[test]
+fn nothing_new_writes_nothing() {
+    let c = Case::new("lean");
+    for i in 0..3_000 {
+        c.put(&format!("{}/{i}", i % 7), format!("{i}").as_bytes());
+    }
+    c.scan(&c.root, &Options::default());
+    let dir = c.drive().dir;
+    let first = std::fs::metadata(dir.join("files")).unwrap();
+    assert!(first.len() < 3_000 * 40, "{}", first.len());
+    c.scan(&c.root, &Options::default());
+    assert!(!dir.join("more").exists());
+    // A single new file is put beside the large one.
+    c.put("0/new", b"new");
+    c.scan(&c.root.join("0"), &Options::default());
+    let more = std::fs::metadata(dir.join("more")).unwrap().len();
+    assert!(more < 300, "{more}");
+    let now = std::fs::metadata(dir.join("files")).unwrap();
+    assert_eq!(first.modified().unwrap(), now.modified().unwrap());
+    assert_eq!(c.known().len(), 3_001);
+    c.done();
+}
+
+#[test]
+fn a_file_with_several_names_is_known_as_one() {
+    let c = Case::new("names");
+    let one = c.put("x/one", &[1; 5_000]);
+    if links(&c.d) {
+        std::fs::hard_link(&one, c.root.join("two")).unwrap();
+        c.put("alone", &[1; 5_000]);
+        c.scan(&c.root, &Options::default());
+        let all = c.known();
+        assert_eq!(all.len(), 3);
+        assert!(!all[0].1.several && all[1].1.several && all[2].1.several);
+        assert!(all[1].1.id.is_some() && all[1].1.id == all[2].1.id);
+        // Seen by one of its names alone it stays the same file.
+        c.scan(&c.root.join("x"), &Options::default());
+        assert_eq!(c.known(), all);
+    }
+    c.done();
+}
+
+fn query(pattern: &str) -> crate::Query {
+    crate::Query {
+        pattern: pattern.into(),
+        top: 100,
+        ..crate::Query::default()
+    }
+}
+
+#[test]
+fn names_are_found_on_a_drive_that_is_not_there() {
+    let c = Case::new("find");
+    for (name, size) in [
+        ("letters/a.txt", 5_000),
+        ("letters/old/b.txt", 9_000),
+        ("letters/old/c.bin", 20_000),
+        ("lettersize", 700_000),
+        ("x/letters", 100_000),
+    ] {
+        c.put(name, &vec![7; size]);
+    }
+    c.scan(&c.root, &Options::default());
+    c.take_off();
+    let found = |q: &crate::Query| {
+        let all = crate::find_everywhere(&c.data, q, &Progress::default()).unwrap();
+        assert!(all.unreadable.is_empty() && all.drives.len() == 1);
+        assert!(all
+            .hits
+            .iter()
+            .all(|h| h.offline && h.drive == all.drives[0].id));
+        let below = |h: &crate::HitOn| {
+            let below = h.hit.path.strip_prefix(&c.root).unwrap();
+            let below = below.to_string_lossy().replace('\\', "/");
+            (below, h.hit.file_count)
+        };
+        (
+            all.files,
+            all.dirs,
+            all.hits.iter().map(below).collect::<Vec<_>>(),
+        )
+    };
+    let is = |name: &str, files| (name.to_string(), files);
+    let (files, dirs, hits) = found(&query("letters"));
+    assert_eq!((files, dirs), (2, 1));
+    let want = [
+        is("lettersize", None),
+        is("x/letters", None),
+        is("letters", Some(3)),
+    ];
+    assert_eq!(hits, want);
+    assert_eq!(found(&query("*.txt")).2.len(), 2);
+    assert_eq!(found(&query("old")).2, [is("letters/old", Some(2))]);
+    assert_eq!(found(&query("letters/old/*")).2.len(), 2);
+    let one = crate::Query {
+        top: 1,
+        exclude: vec!["x".into()],
+        ..query("letters")
+    };
+    let all = crate::find_everywhere(&c.data, &one, &Progress::default()).unwrap();
+    assert_eq!((all.files, all.hits.len(), all.not_listed), (1, 1, 1));
+    assert!(crate::find_everywhere(&c.data, &query(""), &Progress::default()).is_err());
+    // What cannot be read is said, and is no empty drive.
+    std::fs::write(c.drive().dir.join("files"), b"nothing").unwrap();
+    let all = crate::find_everywhere(&c.data, &one, &Progress::default()).unwrap();
+    assert_eq!(all.unreadable.len(), 1);
+    c.done();
+}
+
+/// A search over all drives, with what of the plan is of interest: of each group which
+/// files stay, why, and which go.
+struct Search {
+    found: DuplicatesEverywhere,
+    file: PathBuf,
+    groups: Vec<PlanGroup>,
+}
+
+fn everywhere(c: &Case, opts: &PlanOptions) -> Search {
+    let file = c.d.join("plan.jsonl");
+    let _ = std::fs::remove_file(&file);
+    let progress = Progress::default();
+    let found = find_duplicates_everywhere(&c.data, &file, opts, &progress, None).unwrap();
+    let mut plan = Plan::open(&file).unwrap();
+    let mut groups = Vec::new();
+    while let Some(g) = plan.next_group().unwrap() {
+        groups.push(g);
+    }
+    assert!(plan.end().is_some());
+    Search {
+        found,
+        file,
+        groups,
+    }
+}
+
+impl Search {
+    fn names(files: &[PlanFile]) -> Vec<(String, Option<Stays>)> {
+        let name = |f: &PlanFile| f.place.path.rsplit('/').next().unwrap().to_string();
+        files.iter().map(|f| (name(f), f.why)).collect()
+    }
+    fn alike(all: &Alikes) -> Vec<Vec<String>> {
+        assert_eq!(all.groups, all.listed.len() as u64);
+        let name = |f: &crate::AlikeFile| {
+            let name = Path::new(&f.path).file_name().unwrap().to_string_lossy();
+            format!("{name}{}", if f.offline { " offline" } else { "" })
+        };
+        let all = all.listed.iter();
+        all.map(|a| a.files.iter().map(name).collect()).collect()
+    }
+}
+
+/// Two drives are one here: what is remembered of a folder is made another drive's,
+/// that is taken off.
+#[test]
+fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
+    let c = Case::new("everywhere");
+    let mut ends = vec![5; 90_000];
+    c.put("shelf/proven", &[1; 90_000]);
+    c.put("shelf/proven too", &[1; 90_000]);
+    c.put("shelf/small", &[2; 20_000]);
+    c.put("shelf/likely", &ends);
+    ends[45_000] = 6;
+    c.put("shelf/like it", &ends);
+    c.put("shelf/unread", &[9; 70_000]);
+    let hashes = HashCache::new();
+    let shelf = c.root.join("shelf");
+    // Of the ends alone, as where the search was broken off before it read the rest.
+    let progress = Progress::default();
+    progress.record();
+    find_duplicates_cached(&shelf, 1, &Options::default(), &progress, &hashes);
+    remember(&progress, &c.data, Some(&hashes)).unwrap();
+    let drive = c.drive();
+    let mut read = Vec::new();
+    for (name, past) in c.known() {
+        let folder = key_of(&drive.read[0].place.below().unwrap()).unwrap();
+        let ends = match name.as_str() {
+            "shelf/small" => Some(*blake3::hash(&[2; 20_000]).as_bytes()),
+            _ => past.ends,
+        };
+        let whole = if name.contains("like") {
+            None
+        } else {
+            past.whole
+        };
+        let whole = whole.or(ends.filter(|_| name == "shelf/small"));
+        let name = name.rsplit('/').next().unwrap().as_bytes().to_vec();
+        read.push((
+            folder,
+            name,
+            Past {
+                ends,
+                whole,
+                ..past
+            },
+        ));
+    }
+    let mut out = Writer::new(Vec::new()).unwrap();
+    for (folder, name, past) in &read {
+        out.put(folder, name, Some(past)).unwrap();
+    }
+    memory::drop_all(&drive.dir).unwrap();
+    add(&drive.dir, &out.finish().unwrap()).unwrap();
+    c.take_off();
+    std::fs::rename(&drive.dir, drive.dir.with_file_name("shelf")).unwrap();
+
+    // The other one is there.
+    c.put("here/mine", &[1; 90_000]);
+    c.put("here/mine again", &[1; 90_000]);
+    c.put("here/small one", &[2; 20_000]);
+    c.put("here/perhaps", &ends);
+    c.put("here/as long", &[8; 70_000]);
+    c.put("here/alone", &[8; 71_234]);
+    c.scan(&c.root.join("here"), &Options::default());
+    assert_eq!(remembered_drives(&c.data).len(), 2);
+
+    let s = everywhere(&c, &PlanOptions::default());
+    let away = Some(Stays::Away);
+    let file = |name: &str, why| (name.to_string(), why);
+    assert_eq!(s.groups.len(), 2, "{:?}", s.groups);
+    let g = &s.groups[0];
+    assert_eq!(
+        Search::names(&g.keep),
+        [
+            file("mine", None),
+            file("proven", away),
+            file("proven too", away)
+        ]
+    );
+    assert_eq!(Search::names(&g.remove), [file("mine again", None)]);
+    assert!(g.saves >= 90_000 && s.found.plan.saves == g.saves);
+    // Equal, and nothing of it to win: the other one is not there.
+    let g = &s.groups[1];
+    assert_eq!(
+        Search::names(&g.keep),
+        [file("small one", None), file("small", away)]
+    );
+    assert!(g.remove.is_empty() && g.saves == 0);
+    assert_eq!(
+        Search::alike(&s.found.likely),
+        [["perhaps", "like it offline", "likely offline"]]
+    );
+    assert_eq!(
+        Search::alike(&s.found.same_size),
+        [["as long", "unread offline"]]
+    );
+    assert_eq!(s.found.drives.len(), 2);
+
+    // What was read is known the next time, also when this one is not there.
+    let here = remembered_drives(&c.data)[0].clone();
+    assert_eq!(here.state, DriveState::Online);
+    let mut memory = here.memory().unwrap();
+    let mut whole = 0;
+    while let Some((_, name, past)) = memory.next().unwrap() {
+        assert_eq!(past.ends.is_some(), name != b"alone", "{name:?}");
+        whole += u32::from(past.whole.is_some());
+    }
+    assert_eq!(whole, 3);
+
+    // In the preview nothing of it can go, nor can another file go for it.
+    let mut p = Preview::open(&s.file, false).unwrap();
+    let sum = p.sift(Sift::default()).unwrap();
+    assert_eq!(
+        (sum.groups, sum.files, sum.saves),
+        (2, 6, s.found.plan.saves)
+    );
+    let rows = p.rows(0, 100).unwrap();
+    let mut away = Vec::new();
+    for row in &rows {
+        if let Row::File {
+            group,
+            file,
+            away: true,
+            locked,
+            stays,
+            kept,
+            on,
+            ..
+        } = row
+        {
+            assert!(*locked && !*kept && !*on && *stays == Some(Stays::Away));
+            away.push((*group, *file));
+        }
+    }
+    assert_eq!(away.len(), 3);
+    let on = p.switch(Which::All, true).unwrap();
+    assert_eq!((on.files, on.saves), (1, s.found.plan.saves));
+    for (group, file) in away {
+        assert_eq!(p.keep(Which::File { group, file }).unwrap(), on);
+        assert_eq!(p.switch(Which::File { group, file }, true).unwrap(), on);
+    }
+
+    // Both drives on the shelf: the copies are shown, and nothing can go.
+    let dir = here.dir;
+    let mut about = About::read(&dir).unwrap();
+    about.volume.id = Some("taken off too".into());
+    about.write(&dir).unwrap();
+    let s = everywhere(&c, &PlanOptions::default());
+    assert_eq!(s.groups.len(), 2);
+    for g in &s.groups {
+        assert!(g.remove.is_empty() && g.saves == 0);
+        assert!(g.keep.iter().all(|f| f.why == Some(Stays::Away)));
+    }
+    let mut p = Preview::open(&s.file, false).unwrap();
+    assert_eq!(p.sift(Sift::default()).unwrap().saves, 0);
+    assert_eq!(p.switch(Which::All, true).unwrap().files, 0);
+    c.done();
+}
+
+#[test]
+fn a_search_over_all_drives_goes_by_what_is_there_now() {
+    let c = Case::new("now");
+    for name in [
+        "a", "b", "gone", "written", "x/listed", "x/c.tmp", ".Trash/a",
+    ] {
+        c.put(name, &[1; 50_000]);
+    }
+    c.scan(&c.root, &Options::default());
+    std::fs::remove_file(c.root.join("gone")).unwrap();
+    c.put("written", &[2; 50_000]);
+    c.put("not scanned", &[1; 50_000]);
+    let mut ignore = IgnoreList::default();
+    ignore.add(Ignored::path(&c.root.join("x").join("listed")).unwrap());
+    let opts = PlanOptions {
+        walk: Options {
+            exclude: vec!["*.tmp".into()],
+            ignore,
+            ..Options::default()
+        },
+        ..PlanOptions::default()
+    };
+    let s = everywhere(&c, &opts);
+    assert_eq!(s.groups.len(), 1);
+    assert_eq!(Search::names(&s.groups[0].keep), [("a".to_string(), None)]);
+    assert_eq!(
+        Search::names(&s.groups[0].remove),
+        [("b".to_string(), None)]
+    );
+    assert_eq!(s.found.plan.ignored.unwrap().files, 1);
+    assert_eq!((s.found.likely.groups, s.found.same_size.groups), (0, 0));
+    // Too small for it.
+    let large = PlanOptions {
+        min_size: 50_001,
+        ..PlanOptions::default()
+    };
+    assert!(everywhere(&c, &large).groups.is_empty());
+    c.done();
+}
+
+/// What a walk in another program listed, as the app has it from its helper.
+#[test]
+fn what_was_listed_can_be_handed_over() {
+    let c = Case::new("handed");
+    c.put("a", &[1; 5_000]);
+    c.put("x/b", &[1; 6_000]);
+    c.put("x/y/c", &[1; 6_000]);
+    let opts = Options {
+        max_depth: Some(2),
+        ..Options::default()
+    };
+    let progress = Progress::default();
+    progress.record();
+    ScanTree::build(&c.root, &opts, &progress);
+    let mut all = progress.recorded();
+    assert_eq!(all.len(), 1);
+    assert!(progress.recorded().is_empty());
+    let one = all.pop().unwrap();
+    let file = c.d.join("handed");
+    one.save(&file).unwrap();
+    let back = Recorder::load(&file, &c.root, &opts).unwrap();
+    assert_eq!(
+        (back.whole, back.read, &back.open),
+        (true, one.read, &one.open)
+    );
+    assert_eq!(back.open.len(), 1);
+    back.keep(&c.data, None).unwrap();
+    assert_eq!(c.names(), ["a", "x/b"]);
+    let whole = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &whole[..whole.len() - 3]).unwrap();
+    assert!(Recorder::load(&file, &c.root, &opts).is_err());
+    c.done();
+}
+
+/// What a followed link leads to lies somewhere else, and is not remembered as if it
+/// were here.
+#[cfg(unix)]
+#[test]
+fn what_is_behind_a_link_is_not_remembered_there() {
+    let c = Case::new("links");
+    c.put("a", &[1; 5_000]);
+    std::fs::create_dir_all(c.d.join("elsewhere/deep")).unwrap();
+    std::fs::write(c.d.join("elsewhere/deep/b"), [2; 5_000]).unwrap();
+    std::os::unix::fs::symlink(c.d.join("elsewhere"), c.root.join("link")).unwrap();
+    std::os::unix::fs::symlink(c.d.join("elsewhere/deep/b"), c.root.join("b")).unwrap();
+    let follow = Options {
+        follow_symlinks: true,
+        ..Options::default()
+    };
+    c.scan(&c.root, &follow);
+    assert_eq!(c.names(), ["a"]);
+    c.done();
+}
+
+#[test]
+fn a_file_whose_name_is_no_text_is_remembered_by_it() {
+    #[cfg(windows)]
+    let odd: std::ffi::OsString =
+        std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]);
+    #[cfg(unix)]
+    let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0x61, 0xFF]);
+    let c = Case::new("odd");
+    let path = c.root.join(&odd);
+    // A Mac takes no such name.
+    if std::fs::write(&path, [1; 5_000]).is_ok() {
+        c.scan(&c.root, &Options::default());
+        let drive = c.drive();
+        let mut memory = drive.memory().unwrap();
+        let (_, name, _) = memory.next().unwrap().unwrap();
+        assert_eq!(memory::name_of(name), odd);
+    }
+    c.done();
+}

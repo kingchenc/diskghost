@@ -8,15 +8,18 @@
 //! for finding, not for telling two files apart.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bounds::NotEntered;
+use crate::bounds::{as_shown, NotEntered};
+use crate::drives::{remembered_drives, Drive, DriveState};
 use crate::names::Shared;
+use crate::plan::{failed, PlanError};
 use crate::snapshot::{key_of, path_of_key, Cursor};
-use crate::{build_globset, is_excluded, ScanTree, Snapshot, SnapshotError};
+use crate::{build_globset, is_excluded, Progress, ScanTree, Snapshot, SnapshotError};
 
 /// What a search looks for.
 #[derive(Debug, Clone, Default)]
@@ -503,6 +506,174 @@ impl<'a> Search<'a> {
             not_entered: Vec::new(),
         }
     }
+}
+
+/// A file or folder of a drive that is remembered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HitOn {
+    #[serde(flatten)]
+    pub hit: Hit,
+    /// The drive's [`Drive::id`].
+    pub drive: String,
+    /// The drive is not there: the path is the one it had when that was seen last.
+    pub offline: bool,
+}
+
+/// What a search over all drives that are remembered found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FoundEverywhere {
+    /// How many files and folders match, however many are listed.
+    pub files: u64,
+    pub dirs: u64,
+    pub file_bytes: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub file_bytes_again: u64,
+    /// The largest first.
+    pub hits: Vec<HitOn>,
+    pub not_listed: u64,
+    /// The drives that were searched, with when each was seen last.
+    pub drives: Vec<Drive>,
+    /// Drives of which what is remembered cannot be read, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+}
+
+/// Search by name in all that is remembered of every drive, also of those that are
+/// not there. No drive is read: a file that came since its last scan is not known.
+pub fn find_everywhere(
+    data: &Path,
+    query: &Query,
+    progress: &Progress,
+) -> Result<FoundEverywhere, FindError> {
+    query.check()?;
+    let mut all = FoundEverywhere {
+        files: 0,
+        dirs: 0,
+        file_bytes: 0,
+        file_bytes_again: 0,
+        hits: Vec::new(),
+        not_listed: 0,
+        drives: remembered_drives(data),
+        unreadable: Vec::new(),
+    };
+    for drive in &all.drives {
+        let found = match search_drive(drive, query, progress)? {
+            Ok(found) => found,
+            Err(why) => {
+                all.unreadable.push(why.to_string());
+                continue;
+            }
+        };
+        all.files += found.files;
+        all.dirs += found.dirs;
+        all.file_bytes += found.file_bytes;
+        all.file_bytes_again += found.file_bytes_again;
+        all.hits.extend(found.hits.into_iter().map(|hit| HitOn {
+            hit: Hit {
+                path: as_shown(hit.path),
+                ..hit
+            },
+            drive: drive.id.clone(),
+            offline: drive.state != DriveState::Online,
+        }));
+    }
+    all.hits
+        .sort_by(|a, b| (b.hit.size, &a.hit.path).cmp(&(a.hit.size, &b.hit.path)));
+    all.hits.truncate(query.top);
+    all.not_listed = all.files + all.dirs - all.hits.len() as u64;
+    Ok(all)
+}
+
+/// A folder in the making: how long its key is, what lies in it.
+struct Open {
+    key: usize,
+    size: u64,
+    files: u64,
+}
+
+fn search_drive(
+    drive: &Drive,
+    query: &Query,
+    progress: &Progress,
+) -> Result<Result<FindReport, PlanError>, FindError> {
+    let root = drive.shown_at();
+    let mut search = Search::new(query, &root, &root)?;
+    let mut memory = match drive.memory() {
+        Ok(memory) => memory,
+        Err(why) => return Ok(Err(why)),
+    };
+    // The folders from the root down to the one that is read, and its key.
+    let (mut open, mut at) = (Vec::<Open>::new(), Vec::new());
+    let mut several: HashMap<u64, u32> = HashMap::new();
+    let close = |search: &mut Search, open: &mut Vec<Open>, at: &[u8]| {
+        let Some(done) = open.pop() else { return };
+        search.see(
+            &at[..done.key],
+            true,
+            done.size,
+            done.files,
+            Shared::default(),
+        );
+        if let Some(above) = open.last_mut() {
+            above.size += done.size;
+            above.files += done.files;
+        }
+    };
+    loop {
+        let next = match memory.next() {
+            Ok(next) => next,
+            Err(e) => return Ok(Err(failed(drive.name(), e))),
+        };
+        let Some((folder, name, past)) = next else {
+            break;
+        };
+        if progress.cancelled() {
+            break;
+        }
+        progress.files.fetch_add(1, Ordering::Relaxed);
+        let mut key: Vec<u8> = folder.to_vec();
+        key.iter_mut().filter(|b| **b == 0).for_each(|b| *b = b'/');
+        if key != at {
+            let within = |o: &Open| {
+                key.len() >= o.key
+                    && key[..o.key] == at[..o.key]
+                    && key.get(o.key).is_none_or(|b| *b == b'/')
+            };
+            while open.last().is_some_and(|o| !within(o)) {
+                close(&mut search, &mut open, &at);
+            }
+            let from = open.last().map_or(0, |o| o.key + 1);
+            let ends = (from..key.len()).filter(|i| key[*i] == b'/');
+            let ends = ends.chain((from < key.len()).then_some(key.len()));
+            open.extend(ends.map(|key| Open {
+                key,
+                size: 0,
+                files: 0,
+            }));
+            at.clone_from(&key);
+        }
+        if !key.is_empty() {
+            key.push(b'/');
+        }
+        key.extend_from_slice(name);
+        let mut shared = Shared::default();
+        let mut again = false;
+        if let Some(id) = past.id.filter(|_| past.several) {
+            let next = several.len() as u32;
+            let file = *several.entry(id).or_insert(next);
+            again = file != next;
+            shared = Shared::new(file, false, again);
+        }
+        search.see(&key, false, past.disk, 0, shared);
+        if let Some(folder) = open.last_mut().filter(|_| !again) {
+            folder.size += past.disk;
+            folder.files += 1;
+        }
+    }
+    while !open.is_empty() {
+        close(&mut search, &mut open, &at);
+    }
+    Ok(Ok(search.finish(None, true, true)))
 }
 
 impl ScanTree {

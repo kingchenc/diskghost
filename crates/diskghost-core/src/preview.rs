@@ -151,6 +151,9 @@ pub enum Row {
         stays: Option<Stays>,
         /// It cannot be switched on.
         locked: bool,
+        /// Which of the plan's volumes it is on, and whether that is not there.
+        volume: u32,
+        away: bool,
         /// It has a name elsewhere, or takes no space: nothing comes free by it.
         frees_nothing: bool,
     },
@@ -400,7 +403,9 @@ struct Face {
     /// Files with one number are names of one file.
     copy: u32,
     hidden: Option<Hidden>,
-    /// It is another name of the file that stays, or on another drive.
+    /// Its drive is not there.
+    away: bool,
+    /// It is another name of the file that stays, on another drive, or not there.
     locked: Option<Stays>,
     /// The plan proposes that it goes.
     proposed: bool,
@@ -483,9 +488,13 @@ impl Looked {
         self.kept = kept;
         let planned = self.planned;
         let (copy, volume) = (self.files[kept].copy, self.files[kept].file.place.volume);
+        let away = self.files[kept].away;
         for (i, f) in self.files.iter_mut().enumerate() {
             f.locked = if i == kept {
                 None
+            } else if away || f.away {
+                // Nobody can look whether the other one is still there.
+                Some(Stays::Away)
             } else if f.copy == copy {
                 Some(Stays::SameFile)
             } else if f.file.place.volume != volume {
@@ -516,7 +525,8 @@ impl Looked {
     /// Let another file stay. Where that one was to go, the one that stayed goes in
     /// its place.
     fn keep(&mut self, kept: usize) -> bool {
-        if kept == self.kept || self.files[kept].hidden.is_some() {
+        let new = &self.files[kept];
+        if kept == self.kept || new.hidden.is_some() || new.away {
             return false;
         }
         let was = self.files[kept].on && self.can(kept);
@@ -719,7 +729,9 @@ impl Preview {
                 } else {
                     self.rules.hides(&now, folders)
                 };
+                let root = self.roots.get(file.place.volume as usize);
                 Face {
+                    away: root.is_none_or(Option::is_none),
                     copy: file.copy.unwrap_or(u32::MAX - i as u32),
                     hidden,
                     locked: None,
@@ -745,8 +757,9 @@ impl Preview {
         };
         let own = self.kept.get(&group).map(|k| *k as usize);
         let own = own.or((!self.another_rule()).then_some(0));
-        let own = own.filter(|i| l.files[*i].hidden.is_none());
+        let own = own.filter(|i| l.files[*i].hidden.is_none() && !l.files[*i].away);
         let kept = own.or_else(|| self.best(&l, &|_| true));
+        let kept = kept.or_else(|| Some(l.seen().next()?.0));
         l.keeps(kept.unwrap_or(0));
         Ok(l)
     }
@@ -760,8 +773,8 @@ impl Preview {
         self.keep_by() != self.head.keep
     }
 
-    /// Which file stays of those that are shown and `inside`, as the plan would have
-    /// chosen it.
+    /// Which file stays of those that are shown, there and `inside`, as the plan would
+    /// have chosen it.
     fn best(&self, l: &Looked, inside: &dyn Fn(&Face) -> bool) -> Option<usize> {
         let keep = self.keep_by();
         let name = |f: &Face| {
@@ -789,7 +802,7 @@ impl Preview {
                 keep.rank(downloaded, copied[*i], time, place.shown.clone()),
             )
         };
-        let all = l.seen().filter(|(_, f)| inside(f));
+        let all = l.seen().filter(|(_, f)| inside(f) && !f.away);
         Some(all.min_by_key(rank)?.0)
     }
 
@@ -977,13 +990,13 @@ impl Preview {
             }
             let files = l.seen().skip(skip.saturating_sub(1) as usize);
             for (i, f) in files.take(n - out.len()) {
-                let kept = i == l.kept;
+                let kept = i == l.kept && !f.away;
                 let left = if f.stay {
                     Some(Stays::KeepIn)
                 } else {
                     f.file.why.filter(|_| !f.proposed)
                 };
-                let left = left.filter(|_| !kept);
+                let left = left.filter(|_| !kept).or(f.away.then_some(Stays::Away));
                 out.push(Row::File {
                     group: s.group,
                     file: i as u32,
@@ -991,7 +1004,9 @@ impl Preview {
                     kept,
                     on: f.on && l.can(i),
                     stays: f.locked.or(left),
-                    locked: f.locked.is_some(),
+                    locked: f.locked.is_some() || f.away,
+                    volume: f.file.place.volume,
+                    away: f.away,
                     frees_nothing: f.file.frees == Some(0),
                 });
             }

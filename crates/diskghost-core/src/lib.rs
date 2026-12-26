@@ -27,6 +27,7 @@ mod as_root;
 mod bounds;
 mod careful;
 mod disk;
+mod drives;
 mod du;
 mod dupes;
 mod find;
@@ -35,6 +36,7 @@ mod ignore;
 mod journal;
 #[cfg(windows)]
 mod listing;
+mod memory;
 #[cfg(windows)]
 mod mft;
 mod mounts;
@@ -51,9 +53,13 @@ mod walk;
 pub use bounds::{NotEntered, Reason};
 pub use careful::{Seen, Why};
 pub use disk::is_hard_disk;
+pub use drives::{
+    forget_drive, remember, remembered_drives, Drive, DriveState, Kept, NotKept, ReadFolder,
+    Recorder,
+};
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};
-pub use find::{FindError, FindReport, Hit, Kind, Query};
+pub use find::{find_everywhere, FindError, FindReport, FoundEverywhere, Hit, HitOn, Kind, Query};
 pub use held::{
     apply_plan, data_dir, empty_held, held_files, held_left_out, held_plans, undo, undo_one,
     ApplyReport, EmptyReport, HeldFile, HeldLeftOut, HeldPlan, HeldState, HoldOptions, Left,
@@ -63,8 +69,9 @@ pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
 pub use mounts::{mounts, Mount};
 pub use original::Originals;
 pub use plan::{
-    write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
-    PlanSummary, Stays,
+    find_duplicates_everywhere, write_plan, Alike, AlikeFile, Alikes, DuplicatesEverywhere, Keep,
+    Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions, PlanSummary,
+    Stays,
 };
 pub use preview::{
     Asked, Endings, FolderSet, On, Preview, Reclaimed, Row, Sift, Sifted, Sort, Which, Written,
@@ -139,6 +146,8 @@ pub struct Progress {
     total_bytes: Arc<AtomicU64>,
     not_entered: Arc<Mutex<Vec<NotEntered>>>,
     ignored: Arc<Mutex<Option<LeftOut>>>,
+    recording: Arc<AtomicBool>,
+    recorded: Arc<Mutex<Vec<Recorder>>>,
 }
 
 /// What a duplicate search is doing (see [`Progress::phase`]).
@@ -187,6 +196,30 @@ impl Progress {
     /// ([`Options::ignore`]).
     pub fn ignored(&self) -> Option<LeftOut> {
         self.ignored.lock().ok()?.clone()
+    }
+    /// Write down what the walks of this operation list, for [`remember`].
+    pub fn record(&self) {
+        self.recording.store(true, Ordering::Relaxed);
+    }
+    /// What was written down since [`Progress::record`], each folder that was walked
+    /// by itself.
+    pub fn recorded(&self) -> Vec<Recorder> {
+        let recorded = self.recorded.lock();
+        recorded.map_or_else(|_| Vec::new(), |mut all| std::mem::take(&mut *all))
+    }
+    /// A recorder for a walk of `root`, where one is asked for. The walks within it
+    /// have none of their own until it is given back.
+    pub(crate) fn recorder(&self, root: &Path, opts: &Options) -> Option<Recorder> {
+        let on = self.recording.swap(false, Ordering::Relaxed);
+        on.then(|| Recorder::new(root, opts))
+    }
+    /// The walk it is for is done.
+    pub(crate) fn give_back(&self, recorder: Option<Recorder>) {
+        let Some(recorder) = recorder else { return };
+        self.recording.store(true, Ordering::Relaxed);
+        if let Ok(mut all) = self.recorded.lock() {
+            all.push(recorder.ended(!self.cancelled()));
+        }
     }
     /// Set the counters from outside — for an operation that runs in another
     /// process and reports its progress back (the elevated MFT helper).

@@ -18,6 +18,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::bounds::{NotEntered, Reason};
+use crate::memory::Past;
 use crate::names::{Names, Place, Shared};
 use crate::snapshot::{cmp_key, key_of, reason_of, ENTRY_DIR, ENTRY_FILE};
 use crate::walk::{walk, Batch, Engine};
@@ -298,6 +299,7 @@ impl Builder {
         table: &crate::mft::Table,
         opts: &Options,
         progress: &Progress,
+        recorder: &mut Option<crate::Recorder>,
     ) -> Result<(), crate::mft::MftError> {
         use std::sync::atomic::Ordering;
         let start = table.find(&self.tree.root)?;
@@ -319,8 +321,12 @@ impl Builder {
             let descend = opts.max_depth.is_none_or(|m| child_depth < m);
             self.tree.nodes[id].listed = true;
             let (mut size, mut count) = (0u64, 0u64);
+            let (mut folders, mut files) = (Vec::new(), Vec::new());
             for e in table.children(dir) {
                 if e.is_dir {
+                    if recorder.is_some() {
+                        folders.push(PathBuf::from(e.name));
+                    }
                     let child = self.push(id, e.name);
                     if descend {
                         if e.cloud {
@@ -336,6 +342,16 @@ impl Builder {
                         bytes = crate::compressed_size(&path).unwrap_or(bytes);
                     }
                     let ext = self.ext_id(e.name);
+                    if recorder.is_some() {
+                        let past = Past {
+                            length: e.logical,
+                            disk: bytes,
+                            modified: e.modified,
+                            id: e.known().map(|k| k.id.1),
+                            ..Past::default()
+                        };
+                        files.push((e.name.as_os_str(), past));
+                    }
                     if let Some(known) = e.known() {
                         let place = self.tree.nodes[id].files.len();
                         self.names.add(known, id, place);
@@ -350,6 +366,9 @@ impl Builder {
                     size += bytes;
                     count += 1;
                 }
+            }
+            if let Some(r) = recorder {
+                r.folder(&self.tree.path_of(id), true, folders.iter(), files);
             }
             let node = &mut self.tree.nodes[id];
             node.size += size;
@@ -374,6 +393,9 @@ impl Builder {
             self.pending.insert(path.clone(), id);
             let _ = walk(&path, &local, progress, |mut b| {
                 crate::mft::numbered_as_here(&mut b);
+                if let Some(r) = recorder {
+                    r.batch(&b);
+                }
                 self.add(b);
             });
         }
@@ -394,7 +416,10 @@ fn fill(
     let every = opts.exclude.is_empty() && opts.ignore.is_empty() && !opts.hide_held;
     if opts.mft && every && !opts.follow_symlinks {
         let direct = crate::mft::Table::read(root, opts.threads, progress).and_then(|mut table| {
-            b.add_mft(&table, opts, progress)?;
+            let mut recorder = progress.recorder(root, opts);
+            let done = b.add_mft(&table, opts, progress, &mut recorder);
+            progress.give_back(recorder.filter(|_| done.is_ok()));
+            done?;
             table.mark("build tree");
             Ok(())
         });
@@ -1396,7 +1421,8 @@ mod tests {
         let root = Path::new(r"C:\r");
         let mut b = builder(root);
         let p = Progress::default();
-        b.add_mft(&table, &Options::default(), &p).unwrap();
+        b.add_mft(&table, &Options::default(), &p, &mut None)
+            .unwrap();
         let tree = b.finish(false);
         let shown = |t: &ScanTree, root: &Path| {
             let r = t.root_report(9);
