@@ -7,12 +7,12 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand, ValueEnum};
 use diskghost_core::{
     apply_plan, data_dir, empty_held, format_timestamp, held_plans, human_size, write_plan,
-    ApplyReport, EmptyReport, HashCache, HeldPlan, HeldState, HoldOptions, Keep, Left, Options,
-    PlanError, PlanOptions, PlanSummary, UndoReport, HASH_SAVE_INTERVAL,
+    ApplyReport, EmptyReport, HashCache, HeldPlan, HeldState, HoldOptions, Keep, Kept, Left,
+    Options, PlanError, PlanOptions, PlanSummary, UndoReport, HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
-use crate::{check_globs, ignore, print_not_entered, with_progress};
+use crate::{check_globs, drives, ignore, print_not_entered, with_progress};
 
 #[derive(Args)]
 pub struct PlanArgs {
@@ -52,6 +52,10 @@ pub struct PlanArgs {
     /// Keep file hashes in this file between runs, as `dupes --cache` does.
     #[arg(long, value_name = "FILE")]
     cache: Option<PathBuf>,
+    /// Remember the files of these drives and what was read of them, for searches with
+    /// --everywhere (see `diskghost drives`).
+    #[arg(long)]
+    remember: bool,
     /// Plan what is on your ignore list too, this time (see `diskghost ignore`).
     /// `diskghost apply` leaves it alone unless it is told the same.
     #[arg(long)]
@@ -113,7 +117,12 @@ pub fn plan(args: PlanArgs, json: bool) -> ExitCode {
         },
     };
     let hashes = args.cache.as_deref().map(HashCache::load);
+    let mut recorded = None;
     let done = with_progress(|p| {
+        if args.remember {
+            p.record();
+            recorded = Some(p.clone());
+        }
         let write = || write_plan(&args.roots, &args.output, &opts, p, hashes.as_ref());
         match (&hashes, &args.cache) {
             (Some(h), Some(file)) => h.saving_while(file, HASH_SAVE_INTERVAL, write),
@@ -125,15 +134,30 @@ pub fn plan(args: PlanArgs, json: bool) -> ExitCode {
             eprintln!("warning: cannot save hash cache: {e}");
         }
     }
+    let done = done.and_then(|sum| {
+        let kept = recorded.map(|p| drives::keep(&p, hashes.as_ref()));
+        Ok((sum, kept.transpose()?.unwrap_or_default()))
+    });
     match done {
-        Ok(sum) if json => print_json(&sum),
-        Ok(sum) => print_plan(&sum),
+        Ok((plan, remembered)) if json => print_json(&PlanOutput { plan, remembered }),
+        Ok((sum, remembered)) => {
+            print_plan(&sum);
+            drives::print_kept(&remembered);
+        }
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     }
     ExitCode::SUCCESS
+}
+
+#[derive(Serialize)]
+struct PlanOutput {
+    #[serde(flatten)]
+    plan: PlanSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remembered: Vec<Kept>,
 }
 
 fn print_plan(s: &PlanSummary) {

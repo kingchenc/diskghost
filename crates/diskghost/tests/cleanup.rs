@@ -93,6 +93,108 @@ fn what_is_named_as_a_copy_goes_first() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// What the command line remembers it was asked to; a drive that is not there is one
+/// whose number was changed.
+#[test]
+fn drives_are_remembered_searched_and_forgotten() {
+    let d = scratch("drives");
+    let ok = |args: &[&str]| {
+        let out = run(&d, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        out
+    };
+    let none = ok(&["drives"]);
+    assert!(text(&none).contains("No drive is remembered"));
+    assert!(text(&ok(&["dupes", "--everywhere"])).contains("No drive is remembered"));
+    ok(&["scan", "root"]);
+    ok(&["dupes", "root", "--min-mb", "0"]);
+    assert!(!d.join("data/drives").exists());
+    let kept = json(&ok(&["scan", "root", "--remember", "--json"]));
+    if kept["remembered"][0].get("not").is_some() {
+        // A machine whose drives have no number: a container.
+        assert!(text(&ok(&["scan", "root", "--remember"])).contains("not remembered"));
+        std::fs::remove_dir_all(&d).ok();
+        return;
+    }
+    let drive = |n: usize| json(&ok(&["drives", "--json"]))[n].clone();
+    let (id, at) = (drive(0)["id"].clone(), drive(0)["at"].clone());
+    let (id, at) = (id.as_str().unwrap(), at.as_str().unwrap());
+    assert_eq!(kept["remembered"][0]["drive"], id);
+    assert_eq!(
+        (&drive(0)["files"], &drive(0)["state"]),
+        (&4.into(), &"online".into())
+    );
+
+    // With what a search has read a copy is proven also when it cannot be read.
+    let search = ["dupes", "root", "--min-mb", "0", "--remember", "--json"];
+    assert_eq!(json(&ok(&search))["remembered"][0]["drive"], id);
+    let about = d.join("data/drives").join(id).join("drive.json");
+    let there = std::fs::read_to_string(&about).unwrap();
+    let mut gone: serde_json::Value = serde_json::from_str(&there).unwrap();
+    gone["volume"]["id"] = "taken off".into();
+    gone["last_seen"] = 86_400.into();
+    std::fs::write(&about, gone.to_string()).unwrap();
+    assert_eq!(drive(0)["state"], "offline");
+    assert!(text(&ok(&["drives"])).contains("last seen 1970-01-02 00:00"));
+    let found = json(&ok(&["dupes", "--everywhere", "--min-mb", "0", "--json"]));
+    let groups = found["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{found}");
+    for g in groups {
+        assert_eq!((&g["size"], &g["saves"]), (&60_000.into(), &0.into()));
+        assert!(g["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["offline"] == true));
+    }
+    assert_eq!(
+        (&found["likely"]["groups"], &found["same_size"]["groups"]),
+        (&0.into(), &0.into())
+    );
+    assert!(text(&ok(&["dupes", "--everywhere", "--min-mb", "0"])).contains("[not there"));
+    // Nothing of that search stays behind.
+    assert_eq!(
+        std::fs::read_dir(d.join("data/searches")).unwrap().count(),
+        0
+    );
+
+    let hits = json(&ok(&["find", "on", "--everywhere", "--files", "--json"]));
+    assert_eq!(
+        (&hits["files"], &hits["hits"][0]["offline"]),
+        (&2.into(), &true.into())
+    );
+    assert!(text(&ok(&["find", "copies", "--everywhere"])).contains("1 folder(s)"));
+    for args in [
+        &["find", "x", "root", "--everywhere"][..],
+        &["dupes", "root", "--everywhere"],
+        &["dupes", "--everywhere", "--reclaim", "delete"],
+        &["dupes"],
+        &["drives", "forget", "no such"],
+    ] {
+        assert!(!run(&d, args).status.success(), "{args:?}");
+    }
+    // By the place it was at last, as people write that.
+    ok(&["drives", "forget", at.trim_end_matches('\\')]);
+    assert_eq!(json(&ok(&["drives", "--json"])), serde_json::json!([]));
+    assert!(d.join("root/one").exists());
+
+    let plan = [
+        "plan",
+        "root",
+        "-o",
+        "p.jsonl",
+        "--min-mb",
+        "0",
+        "--remember",
+        "--json",
+    ];
+    assert_eq!(json(&ok(&plan))["remembered"][0]["drive"], id);
+    let found = json(&ok(&["dupes", "--everywhere", "--min-mb", "0", "--json"]));
+    assert_eq!(found["groups"].as_array().unwrap().len(), 2);
+    assert!(found["groups"][0]["saves"].as_u64().unwrap() > 0);
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn the_ignore_list_is_kept_and_gone_by() {
     let d = scratch("ignore");
