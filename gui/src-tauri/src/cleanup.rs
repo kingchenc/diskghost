@@ -308,7 +308,8 @@ pub async fn carry_out(
             ..sift
         };
         if preview.sift(sift).map_err(text)?.on != asked {
-            return Err("what is switched on has changed: look at it again".into());
+            // The page has the words for it.
+            return Err("changed".into());
         }
         let done = match action {
             None => {

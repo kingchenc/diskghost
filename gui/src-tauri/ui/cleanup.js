@@ -439,6 +439,8 @@ async function carryOut(j) {
       const r = await invoke("carry_out", { job: j.id, run, how, sift: siftOf(settings, j.choose), asked });
       j.shown = r.shown;
       j.outcome = { ...r, text: t(`done_${how}`)(filesOf(r.files), human(r.bytes)), held: calm && r.files > 0 };
+    } catch (e) {
+      throw errText(e) === "changed" ? t("onChanged") : e;
     } finally {
       // Whatever went is out of the scans in memory too.
       j.sifted = null;
