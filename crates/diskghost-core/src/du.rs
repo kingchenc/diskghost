@@ -207,7 +207,7 @@ impl Walk<'_> {
                 }
             }
             let number = self.first_part + part as u32;
-            if item.id.map_or(true, |id| self.seen.first(id, number)) {
+            if item.id.is_none_or(|id| self.seen.first(id, number)) {
                 allocated += item.allocated;
                 apparent += item.apparent;
             }
@@ -276,7 +276,7 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
         if let Some(file) = root {
             walk.files.store(1, Relaxed);
             walk.length.store(file.length, Relaxed);
-            if file.id.map_or(true, |id| seen.first(id, parts)) {
+            if file.id.is_none_or(|id| seen.first(id, parts)) {
                 walk.own.allocated.store(file.allocated, Relaxed);
                 walk.own.apparent.store(file.apparent, Relaxed);
             }

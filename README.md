@@ -50,11 +50,21 @@ The Windows, `.deb` and `.rpm` installers also bring the `diskghost` command. Op
 <details>
 <summary><b>Only the command line</b></summary>
 
-Every release has the program on its own (`diskghost-…`) for Windows, macOS and Linux, on Intel and ARM, with a SHA-256 checksum beside it. Or build it with Rust:
+Every release has the program on its own (`diskghost-…`) for Windows, macOS and Linux, on Intel and ARM, with a SHA-256 checksum beside it.
+
+</details>
+
+<details>
+<summary><b>With Rust, from crates.io</b></summary>
 
 ```bash
-cargo install --git https://github.com/kingchenc/diskghost diskghost-cli
+cargo install diskghost --locked        # the command line
+cargo install diskghost-gui --locked    # the app
 ```
+
+The command line needs Rust 1.87 and a C compiler, the app Rust 1.88. On Debian and Ubuntu the app also needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `librsvg2-dev`.
+
+Installed this way, the app is the bare program: no entry in the start menu, and no command line with it. The installers above bring both.
 
 </details>
 
@@ -215,7 +225,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 You need [Rust](https://rustup.rs); for the app also [Node](https://nodejs.org), the Tauri command line (`cargo install tauri-cli`) and, on Linux, [Tauri's system packages](https://tauri.app/start/prerequisites/).
 
 ```bash
-cargo build --release -p diskghost-cli     # the command line
+cargo build --release -p diskghost         # the command line
 cd gui/src-tauri && cargo tauri build      # the app with its installers
 ```
 
@@ -225,11 +235,11 @@ cd gui/src-tauri && cargo tauri build      # the app with its installers
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-node --test gui/ui/lib.test.js
+node --test gui/src-tauri/ui/lib.test.js
 ```
 
 - `crates/diskghost-core`: the engine, a library
-- `crates/diskghost-cli`: the `diskghost` command
+- `crates/diskghost`: the `diskghost` command
 - `gui`: the app (Tauri)
 
 </details>

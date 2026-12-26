@@ -1,6 +1,6 @@
 "use strict";
 
-// Unit tests for the pure UI helpers. Run with: node --test gui/ui/lib.test.js
+// Unit tests for the pure UI helpers. Run with: node --test gui/src-tauri/ui/lib.test.js
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const lib = require("./lib.js");

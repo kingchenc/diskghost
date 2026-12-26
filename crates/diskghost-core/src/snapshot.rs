@@ -1086,10 +1086,7 @@ fn settle_names(o: &mut Side, n: &mut Side, at: &[u8]) -> Result<(), SnapshotErr
         }
         let by_link = c.shared.by_link();
         // They come in the order of their paths: the first stays.
-        let better = one
-            .both
-            .as_ref()
-            .map_or(true, |(link, _)| *link && !by_link);
+        let better = one.both.as_ref().is_none_or(|(link, _)| *link && !by_link);
         if both && better && !side.is_cut(&c.key) {
             one.both = Some((by_link, c.key.clone()));
         }

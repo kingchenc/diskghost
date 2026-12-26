@@ -4,7 +4,7 @@
   "version": "0.14.0",
   "identifier": "org.diskghost.app",
   "build": {
-    "frontendDist": "../ui",
+    "frontendDist": "ui",
     "beforeDevCommand": { "script": "node scripts/build-cli.mjs", "cwd": ".", "wait": true },
     "beforeBuildCommand": { "script": "node scripts/build-cli.mjs", "cwd": "." }
   },

@@ -253,7 +253,7 @@ fn list(
     // Entries of this directory sit at `depth + 1`; descend only while the
     // next level is still within `max_depth` (the root is depth 0).
     let child_depth = dir.depth + 1;
-    let descend = ctx.max_depth.map_or(true, |m| child_depth < m);
+    let descend = ctx.max_depth.is_none_or(|m| child_depth < m);
     let mut bytes = 0u64;
     for entry in entries {
         // Each entry can cost a look at the disk, so each one asks.
@@ -404,7 +404,8 @@ mod system {
     use super::{modified_ns, Measured};
     use crate::listing::{opened, unix_ns, Entries, Entry, ATTRIBUTES};
     use crate::names::{numbered, Known};
-    use crate::{on_disk_size, size_by_attributes};
+    use crate::{compressed_size, on_disk_size, size_by_attributes};
+    use std::os::windows::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
     pub(super) use crate::listing::Volume;
@@ -476,8 +477,17 @@ mod system {
                     } else {
                         None
                     };
+                    // Windows hides that it keeps a file compressed (CompactOS,
+                    // `compact /exe`). All the listing tells is that nothing is
+                    // set aside for its length.
+                    let hidden = volume.hard_links && length > 0 && e.allocation == 0;
+                    let size = if hidden {
+                        compressed_size(&e.path).unwrap_or(length)
+                    } else {
+                        size_by_attributes(e.attributes, length, &e.path)
+                    };
                     Some(Measured {
-                        size: size_by_attributes(e.attributes, length, &e.path),
+                        size,
                         length,
                         modified: unix_ns(e.written),
                         known: known.map(|id| Known { id, by_link: false }),
@@ -486,7 +496,7 @@ mod system {
                 Found::Plain(e) => {
                     let meta = e.metadata().ok()?;
                     Some(Measured {
-                        size: on_disk_size(&meta, &e.path()),
+                        size: size_by_attributes(meta.file_attributes(), meta.len(), &e.path()),
                         length: meta.len(),
                         modified: modified_ns(&meta),
                         known: None,
@@ -728,6 +738,38 @@ mod tests {
         for d in [d, away] {
             std::fs::remove_dir_all(&d).ok();
         }
+    }
+
+    /// As CompactOS keeps programs. A folder's listing does not say it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_windows_keeps_compressed_counts_what_it_takes() {
+        let d = tmpdir("compact");
+        let (plain, small) = (d.join("plain.bin"), d.join("small.bin"));
+        for path in [&plain, &small] {
+            std::fs::write(path, vec![7u8; 1 << 20]).unwrap();
+        }
+        let done = std::process::Command::new("compact")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(
+                d.join("small.bin")
+                    .to_str()
+                    .unwrap()
+                    .trim_start_matches(r"\\?\"),
+            )
+            .output()
+            .unwrap();
+        let mut sizes = Vec::new();
+        walk(&d, &Options::default(), &Progress::default(), |b| {
+            let of = |f: &FileEntry| (f.path.clone(), f.size, f.logical_size);
+            sizes.extend(b.files.iter().map(of));
+        });
+        sizes.sort();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(sizes[0], (plain, 1 << 20, 1 << 20));
+        assert_eq!((&sizes[1].0, sizes[1].2), (&small, 1 << 20));
+        let took = sizes[1].1;
+        assert!(took > 0 && took < 1 << 19, "{took} {done:?}");
     }
 
     #[cfg(windows)]
