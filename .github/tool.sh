@@ -39,7 +39,8 @@ if [ "${have%% *}" != "$sum" ]; then
   exit 1
 fi
 case $file in
-  *.zip) unzip -qo "$file" ;;
+  # The Bash of the Windows machines has no unzip; Windows' own tar reads both.
+  *.zip) if [ "$RUNNER_OS" = Windows ]; then "$SYSTEMROOT/System32/tar.exe" -xf "$file"; else unzip -qo "$file"; fi ;;
   *) tar -xzf "$file" ;;
 esac
 rm "$file"
