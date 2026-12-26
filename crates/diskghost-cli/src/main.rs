@@ -223,8 +223,8 @@ struct WalkArgs {
     /// Follow symbolic links / junctions.
     #[arg(long)]
     follow_symlinks: bool,
-    /// Threads listing directories (default: twice the CPU cores; 2-4 suits a
-    /// spinning disk).
+    /// Threads listing directories (default: twice the CPU cores, 3 on a hard
+    /// disk). On a hard disk `dupes` reads as many files at once (default: 2).
     #[arg(long)]
     threads: Option<usize>,
     /// Read the NTFS Master File Table instead of listing directories (much

@@ -355,7 +355,7 @@ fn fill(
     progress: &Progress,
 ) -> (Engine, Option<String>) {
     if opts.mft && opts.exclude.is_empty() && !opts.follow_symlinks {
-        let direct = crate::mft::Table::read(root, progress).and_then(|mut table| {
+        let direct = crate::mft::Table::read(root, opts.threads, progress).and_then(|mut table| {
             b.add_mft(&table, opts, progress)?;
             table.mark("build tree");
             Ok(())

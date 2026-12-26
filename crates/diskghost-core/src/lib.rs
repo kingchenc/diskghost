@@ -23,6 +23,7 @@
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
 mod bounds;
+mod disk;
 mod du;
 mod dupes;
 mod find;
@@ -34,6 +35,7 @@ mod tree;
 mod walk;
 
 pub use bounds::{NotEntered, Reason};
+pub use disk::is_hard_disk;
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
@@ -65,7 +67,9 @@ pub struct Options {
     /// `node_modules` and `*.tmp` both work).
     pub exclude: Vec<String>,
     /// Threads listing directories (`None` = twice the CPU cores, which keeps
-    /// SSDs busy; a spinning disk is better served by 2-4).
+    /// SSDs busy, or three where the root is on a hard disk). A duplicate search
+    /// reads as many files at once on a hard disk (`None` = two) and takes all
+    /// cores everywhere else.
     pub threads: Option<usize>,
     /// Read the NTFS Master File Table instead of listing directories: a
     /// whole drive in seconds. Needs administrator rights and a local NTFS

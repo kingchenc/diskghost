@@ -35,8 +35,8 @@ pub(crate) struct Batch {
     pub(crate) skipped: u64,
 }
 
-/// Threads for a walk with `Options::threads == None`: directory listing is
-/// latency-bound, so twice the cores keeps fast SSDs busy.
+/// Threads for a walk that is told no number and is on no hard disk: directory
+/// listing is latency-bound, so twice the cores keeps fast SSDs busy.
 pub(crate) fn default_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     (cores * 2).clamp(4, 64)
@@ -139,7 +139,7 @@ fn walk_in(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) {
-    let threads = opts.threads.unwrap_or_else(default_threads).max(1);
+    let threads = crate::disk::listers(opts.threads, root);
     let (tx, rx) = mpsc::channel();
     let ctx = Ctx {
         root,

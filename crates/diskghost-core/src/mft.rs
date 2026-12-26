@@ -384,6 +384,7 @@ const HANDLES: usize = 4;
 /// indexed by record number.
 fn read_table(
     root: &Path,
+    threads: Option<usize>,
     progress: &Progress,
     trace: &mut Trace,
 ) -> Result<Vec<Option<Node>>, MftError> {
@@ -452,7 +453,7 @@ fn read_table(
     trace.mark("boot sector + other handles");
 
     let record = g.record as usize;
-    let parsed: Vec<Vec<(u64, Rec)>> = chunks
+    let chunk = chunks
         .par_iter()
         .enumerate()
         .map(|(c, &(off, n, first_no))| {
@@ -485,8 +486,10 @@ fn read_table(
             // Records are not files: progress counts files once the tree is
             // built from them.
             Ok(out)
-        })
-        .collect::<Result<_, std::io::Error>>()?;
+        });
+    let threads = crate::disk::readers(threads, root);
+    let parsed: Vec<Vec<(u64, Rec)>> =
+        crate::disk::with_threads(threads, || chunk.collect::<Result<_, std::io::Error>>())?;
     trace.mark(&format!("read + parse {} MB", table_size >> 20));
 
     // Merge extension records into their base records.
@@ -566,9 +569,13 @@ pub(crate) struct Entry<'a> {
 
 impl Table {
     /// Read the MFT of the volume holding `root`.
-    pub(crate) fn read(root: &Path, progress: &Progress) -> Result<Table, MftError> {
+    pub(crate) fn read(
+        root: &Path,
+        threads: Option<usize>,
+        progress: &Progress,
+    ) -> Result<Table, MftError> {
         let mut trace = Trace::new();
-        let nodes = read_table(root, progress, &mut trace)?;
+        let nodes = read_table(root, threads, progress, &mut trace)?;
         let mut links: Vec<Link> = Vec::new();
         for (index, n) in nodes.iter().enumerate() {
             let Some(n) = n else { continue };
@@ -671,7 +678,7 @@ pub(crate) fn walk(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) -> Result<(), MftError> {
-    let mut table = Table::read(root, progress)?;
+    let mut table = Table::read(root, opts.threads, progress)?;
     if progress.cancelled() {
         return Ok(());
     }

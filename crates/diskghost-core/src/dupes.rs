@@ -10,6 +10,9 @@
 //!    full with BLAKE3, again in parallel per file (big files additionally
 //!    use several threads each, through a memory map).
 //!
+//! On a hard disk few files are read at once, in the order of their paths, and
+//! each from its start to its end: its head can only be in one place.
+//!
 //! A [`HashCache`] remembers identity and hashes by path, size and
 //! modification time, so searching the same place again reads only files
 //! that changed. It learns of each file as soon as that was read, and
@@ -28,6 +31,7 @@ use std::time::Duration;
 use rayon::prelude::*;
 
 use crate::bounds::NotEntered;
+use crate::disk::with_threads;
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::walk;
 use crate::{phase, DupGroup, Options, Progress};
@@ -412,9 +416,13 @@ const HASH_STEP: usize = 64 << 20;
 
 /// BLAKE3 of the whole file: memory-mapped (several threads for big files),
 /// streamed where mapping is not possible. Nothing where the search is cancelled.
-fn full_hash(path: &Path, size: u64, progress: &Progress) -> Option<[u8; 32]> {
+/// `gentle`: always streamed, for a hard disk.
+fn full_hash(path: &Path, size: u64, gentle: bool, progress: &Progress) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     let mut f = std::fs::File::open(path).ok()?;
+    if gentle {
+        return streamed(&mut f, h, progress);
+    }
     // SAFETY: only read. Another program that changes the file meanwhile gets a
     // wrong hash of it, as it would from any other way of reading; one that cuts
     // it off is refused by Windows, and elsewhere ends this as blake3's own
@@ -430,19 +438,25 @@ fn full_hash(path: &Path, size: u64, progress: &Progress) -> Option<[u8; 32]> {
                 h.update(part);
             }
         }
+        Some(*h.finalize().as_bytes())
     } else {
-        let mut part = vec![0u8; 1 << 20];
-        loop {
-            if progress.cancelled() {
-                return None;
-            }
-            match f.read(&mut part).ok()? {
-                0 => break,
-                n => h.update(&part[..n]),
-            };
-        }
+        streamed(&mut f, h, progress)
     }
-    Some(*h.finalize().as_bytes())
+}
+
+/// Read in pieces so big that a head going to and fro between two files spends
+/// its time reading.
+fn streamed(f: &mut std::fs::File, mut h: blake3::Hasher, progress: &Progress) -> Option<[u8; 32]> {
+    let mut part = vec![0u8; 8 << 20];
+    loop {
+        if progress.cancelled() {
+            return None;
+        }
+        match f.read(&mut part).ok()? {
+            0 => return Some(*h.finalize().as_bytes()),
+            n => h.update(&part[..n]),
+        };
+    }
 }
 
 /// See the module docs. `cache` is read, and learns each file as it is read: a
@@ -506,11 +520,15 @@ fn find_watched(
     }
     cands.retain(|c| per_size[&c.size] > 1);
     drop(per_size);
+    // Not as the walk's threads came by: the same each time, and on a hard disk
+    // what is close by path is mostly close on the disk.
+    cands.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let threads = crate::disk::readers(opts.threads, root);
 
     // 2. Identity and both ends, file by file in parallel (cache first).
     let sample_bytes = cands.iter().map(|c| c.size.min(2 * SAMPLE)).sum();
     progress.enter(phase::SAMPLE, cands.len() as u64, sample_bytes);
-    cands.par_iter_mut().for_each(|c| {
+    let look = |c: &mut Cand| {
         if progress.cancelled() {
             return;
         }
@@ -526,7 +544,8 @@ fn find_watched(
         progress
             .bytes
             .fetch_add(c.size.min(2 * SAMPLE), Ordering::Relaxed);
-    });
+    };
+    with_threads(threads, || cands.par_iter_mut().for_each(look));
     if progress.cancelled() {
         return Vec::new();
     }
@@ -548,6 +567,7 @@ fn find_watched(
         .flatten()
         .collect();
 
+    alike.sort_unstable();
     // 3. Whole-file hashes for whatever still looks alike, in parallel.
     let need: Vec<usize> = alike
         .iter()
@@ -556,23 +576,21 @@ fn find_watched(
         .collect();
     let need_bytes = need.iter().map(|&i| cands[i].size).sum();
     progress.enter(phase::HASH, need.len() as u64, need_bytes);
-    let fulls: Vec<(usize, Option<[u8; 32]>)> = need
-        .par_iter()
-        .map(|&i| {
-            if progress.cancelled() {
-                return (i, None);
-            }
-            let c = &cands[i];
-            let h = full_hash(&c.path, c.size, progress);
-            if let (Some(k), Some(_)) = (c.known, h) {
-                cache.learn(&c.path, Known { full: h, ..k });
-                read(&c.path);
-            }
-            progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(c.size, Ordering::Relaxed);
-            (i, h)
-        })
-        .collect();
+    let hash = need.par_iter().map(|&i| {
+        if progress.cancelled() {
+            return (i, None);
+        }
+        let c = &cands[i];
+        let h = full_hash(&c.path, c.size, threads.is_some(), progress);
+        if let (Some(k), Some(_)) = (c.known, h) {
+            cache.learn(&c.path, Known { full: h, ..k });
+            read(&c.path);
+        }
+        progress.files.fetch_add(1, Ordering::Relaxed);
+        progress.bytes.fetch_add(c.size, Ordering::Relaxed);
+        (i, h)
+    });
+    let fulls: Vec<(usize, Option<[u8; 32]>)> = with_threads(threads, || hash.collect());
     for (i, h) in fulls {
         if let Some(k) = cands[i].known.as_mut() {
             k.full = h;
@@ -590,7 +608,6 @@ fn find_watched(
     cache.keep_only(root, &there, &left_out);
 
     // Group by size and full hash.
-    alike.sort_unstable();
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for i in alike {
         let c = &cands[i];
@@ -655,6 +672,25 @@ mod tests {
         assert_eq!(g[0].files, vec![d.join("a.bin"), d.join("b.bin")]);
         assert_eq!(g[0].wasted, 200_000);
         assert_eq!(cache.len(), 3);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_file_has_one_hash_however_it_is_read() {
+        let d = tmpdir("gentle");
+        // Longer than one piece of either way.
+        let long: Vec<u8> = (0..70_000_000u32).map(|i| (i >> 7) as u8).collect();
+        write(&d.join("long.bin"), &long);
+        let p = Progress::default();
+        let size = long.len() as u64;
+        let want = Some(*blake3::hash(&long).as_bytes());
+        for gentle in [false, true] {
+            assert_eq!(full_hash(&d.join("long.bin"), size, gentle, &p), want);
+        }
+        p.cancel();
+        for gentle in [false, true] {
+            assert_eq!(full_hash(&d.join("long.bin"), size, gentle, &p), None);
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

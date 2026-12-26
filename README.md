@@ -36,8 +36,13 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
   trash. Parallel unlink for speed, never follows symlinks (can't escape the
   target), refuses a drive root, dry-run by default, reports how long it took.
 - **Scan options** — exclude globs (`node_modules`, `*.tmp`; case-insensitive
-  on Windows), max depth, follow-symlinks, `--threads` (2-4 suit a spinning
-  disk), `--mft`, `-x` to stay on one file system.
+  on Windows), max depth, follow-symlinks, `--threads`, `--mft`, `-x` to stay on
+  one file system.
+- **Gentle with hard disks** — where the scanned folder lies on a disk that spins,
+  few folders are listed and few files are read at once, in the order of their
+  paths, so its head is not sent to and fro. SSDs are read with all there is.
+  Windows, Linux and macOS are asked which it is; where they do not know, it is
+  read like an SSD. `--threads` overrules it.
 - **Stops at network drives** — a scan, a search or a duplicate search of a local
   folder does not run on into a network drive (NFS, SMB, `sshfs` and other FUSE
   mounts) mounted below it or behind a followed link. It is named as not measured,
@@ -239,8 +244,8 @@ A modern Tauri UI lives in `gui/`:
   files per ecosystem (Node, Python, Rust, .NET, Gradle, C/C++, VCS, IDE folders,
   temp files, Windows/macOS system files …), turn single patterns off, or add
   your own; patterns are validated before they are used.
-- **Settings** — scan engine (**Fast** for SSD/NVMe: many directories at once;
-  **Gentle** for spinning disks, network drives or scanning in the background;
+- **Settings** — scan engine (**Fast**: many directories at once, few on a hard
+  disk; **Gentle** for network drives or scanning in the background;
   **Ultra** = the NTFS MFT engine: the window itself never runs elevated —
   so dragging folders in keeps working — and on the first Ultra scan Windows
   asks once for a hidden helper that reads the drives and hands each scan back
