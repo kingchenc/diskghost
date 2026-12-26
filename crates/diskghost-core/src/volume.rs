@@ -35,18 +35,6 @@ impl Volume {
         locate(self)
     }
 
-    /// The path of a file that was `shown` at a path of this volume, now that the
-    /// volume is mounted at `root`: the same one while that is where it was. On a
-    /// Mac it is another than the volume's own, `/Users/...` for
-    /// `/System/Volumes/Data/Users/...`.
-    pub(crate) fn path_now(&self, root: &Path, below: &Path, shown: &str) -> PathBuf {
-        if !cfg!(windows) && self.at == readable(root) {
-            shown.into()
-        } else {
-            readable(&root.join(below)).into()
-        }
-    }
-
     fn is(&self, other: &Volume) -> bool {
         // A volume of Windows has 32 bits to be known by: not enough alone.
         self.id.is_some()
@@ -78,6 +66,20 @@ impl Volumes {
         });
         Ok((nth as u32, below))
     }
+}
+
+/// The path `below` a volume that is mounted at `root` now, as people write it.
+/// `shown` is what a plan or a journal says: a file anybody can have written, so it
+/// counts only where it is that very path. On a Mac that can be `/Users/...` for
+/// `/System/Volumes/Data/Users/...`.
+pub(crate) fn path_now(root: &Path, below: &Path, shown: &str) -> PathBuf {
+    if below.as_os_str().is_empty() {
+        return readable(root).into();
+    }
+    if cfg!(target_os = "macos") && Path::new("/").join(below) == Path::new(shown) {
+        return shown.into();
+    }
+    readable(&root.join(below)).into()
 }
 
 fn locate(volume: &Volume) -> Result<PathBuf, Why> {

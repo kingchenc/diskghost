@@ -31,7 +31,7 @@ use crate::journal::{
 };
 use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
-use crate::volume::{readable, Volume, Volumes};
+use crate::volume::{path_now, readable, Volume, Volumes};
 use crate::{format_timestamp, phase, NotEntered, Progress, Reason, HELD_DIR};
 
 /// So many files are written down before they are moved: one wait for the disk
@@ -381,32 +381,20 @@ pub struct HeldFile {
     pub bytes: u64,
 }
 
-/// The files that wait in the holding folder `folder`, by their old places. `data`:
-/// the folder that remembers it.
-pub fn held_files(folder: &Path, data: &Path) -> Result<Vec<HeldFile>, PlanError> {
+/// The files that wait in the holding folder `folder`, by their old places.
+pub fn held_files(folder: &Path) -> Result<Vec<HeldFile>, PlanError> {
     let bad = |why: Why| failed(readable(folder), why);
-    let shown = readable(&std::fs::canonicalize(folder).map_err(|e| bad(e.into()))?);
-    let mut here = notes(data).into_iter().filter_map(|note| {
-        let (root, dir) = note.locate().ok()?;
-        (readable(&dir) == shown).then_some((note.volume, root, dir))
-    });
-    let (volume, root, dir) = match here.next() {
-        Some(here) => here,
-        None => {
-            let dir = std::fs::canonicalize(folder).map_err(|e| bad(e.into()))?;
-            let mut volumes = Volumes::default();
-            volumes.of(&dir).map_err(|e| bad(e.into()))?;
-            let (volume, root) = volumes.all.swap_remove(0);
-            (volume, root, dir)
-        }
-    };
+    let dir = std::fs::canonicalize(folder).map_err(|e| bad(e.into()))?;
+    let mut volumes = Volumes::default();
+    volumes.of(&dir).map_err(|e| bad(e.into()))?;
+    let root = volumes.all.swap_remove(0).1;
     let all = peek_all(&dir).map_err(bad)?;
     let waiting = all.files.into_iter().filter(|f| f.state != State::Lost);
     let mut files: Vec<HeldFile> = waiting
         .map(|f| HeldFile {
             path: match f.place.below() {
                 Some(below) => {
-                    let now = volume.path_now(&root, &below, &f.place.shown);
+                    let now = path_now(&root, &below, &f.place.shown);
                     now.to_string_lossy().into_owned()
                 }
                 None => f.place.shown,

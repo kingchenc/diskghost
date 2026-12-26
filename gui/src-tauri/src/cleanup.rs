@@ -158,9 +158,8 @@ pub async fn find_dupes(
 }
 
 fn found(preview: &Preview) -> Found {
-    let roots = preview.head.roots.iter();
     Found {
-        roots: roots.map(|r| r.shown.clone()).collect(),
+        roots: preview.searched(),
         made: preview.head.made,
         not_entered: Vec::new(),
         skipped: 0,
@@ -357,12 +356,8 @@ pub async fn held_list(app: tauri::AppHandle) -> Result<Vec<HeldPlan>, String> {
 
 /// The files that wait in one of them.
 #[tauri::command]
-pub async fn held_files(app: tauri::AppHandle, folder: String) -> Result<Vec<HeldFile>, String> {
-    blocking(move || {
-        let data = data_dir(&app)?;
-        diskghost_core::held_files(Path::new(&folder), &data).map_err(text)
-    })
-    .await
+pub async fn held_files(folder: String) -> Result<Vec<HeldFile>, String> {
+    blocking(move || diskghost_core::held_files(Path::new(&folder)).map_err(text)).await
 }
 
 /// Bring back what waits in `folder`, or only `file`, by its old place.

@@ -557,19 +557,16 @@ fn only_what_is_on_is_written_and_the_opened_plan_stays_as_it_was() {
         .any(|f| f.ends_with("b.txt") || f.ends_with("/b.txt")));
     // What is held is listed by its old place, and one of them brought back.
     let folder = held_plans(&opts.data).remove(0).folder;
-    let held = held_files(Path::new(&folder), &opts.data).unwrap();
+    let held = held_files(Path::new(&folder)).unwrap();
     let paths: Vec<String> = held.iter().map(|h| c.below(&h.path)).collect();
     assert_eq!(paths, ["a.jpg", "copies/b.txt"]);
     let only = Path::new(&held[1].path);
     undo(Some(&folder), Some(only), &opts.data, &Progress::default()).unwrap();
-    assert_eq!(
-        held_files(Path::new(&folder), &opts.data).unwrap(),
-        held[..1]
-    );
+    assert_eq!(held_files(Path::new(&folder)).unwrap(), held[..1]);
     let sum = p.look_for_returned().unwrap();
     assert_eq!((sum.groups, sum.on), (4, On::default()));
     assert!(c.files(&mut p).contains(&"copies/b.txt".into()));
-    assert!(held_files(&c.d.join("nowhere"), &opts.data).is_err());
+    assert!(held_files(&c.d.join("nowhere")).is_err());
     c.done();
 }
 
@@ -601,6 +598,196 @@ fn copies_are_deleted_or_linked_after_a_look_at_each() {
     progress.cancel();
     let done = p.reclaim(ReclaimAction::Delete, &progress).unwrap();
     assert!(done.cancelled && done.removed == 0);
+    c.done();
+}
+
+/// The case's plan as it was made while its drive was mounted `at` another place.
+/// Nothing where the drive has no number to be found by.
+fn moved(c: &Case, at: &str, id: Option<&str>) -> Option<Preview> {
+    let mut plan = Plan::open(&c.file).unwrap();
+    let mut head = plan.head.clone();
+    head.volumes[0].id.as_ref()?;
+    let there = |place: &mut Place| {
+        let below = place.below().unwrap();
+        place.shown = Path::new(at).join(below).to_string_lossy().into_owned();
+    };
+    head.volumes[0].at = at.into();
+    head.volumes[0].id = id.map(String::from).or(head.volumes[0].id.take());
+    head.roots.iter_mut().for_each(there);
+    let file = c.d.join("moved.jsonl");
+    let _ = std::fs::remove_file(&file);
+    let mut out = Writer::new(&file, 0).unwrap();
+    out.line(&head).unwrap();
+    while let Some(mut g) = plan.next_group().unwrap() {
+        let all = g.keep.iter_mut().chain(&mut g.remove);
+        all.for_each(|f| there(&mut f.place));
+        out.group(&g).unwrap();
+    }
+    out.close().unwrap();
+    Some(Preview::open(&file, false).unwrap())
+}
+
+const ELSEWHERE: &str = if cfg!(windows) { "Q:\\" } else { "/was/here" };
+
+#[test]
+fn a_drive_that_is_mounted_elsewhere_now_is_shown_and_ignored_where_it_is() {
+    let c = Case::new("moved");
+    let before = c.files(&mut c.open());
+    let ignoring = |path: &Path| {
+        let mut ignore = IgnoreList::default();
+        ignore.add(Ignored::path(path).unwrap());
+        Sift {
+            ignore,
+            ..Sift::default()
+        }
+    };
+    let Some(mut p) = moved(&c, ELSEWHERE, None) else {
+        return c.done();
+    };
+    p.sift(Sift::default()).unwrap();
+    // `files` takes the path of now off every row, and fails with another.
+    assert_eq!(c.files(&mut p), before);
+    assert_eq!(p.searched(), [c.root.display().to_string()]);
+    let (group, file) = c.find(&mut p, "copies/a.jpg");
+    let folder = c.root.join("copies");
+    assert_eq!(p.path(group, file, Some(0)).unwrap(), folder);
+    // What is ignored where it is now stays, however the rest goes. The trash takes
+    // the same files as the two others; a test has nothing to throw into it.
+    let there = || {
+        let all = FILES.iter().filter(|f| f.0.starts_with("copies/"));
+        all.filter(|f| c.root.join(f.0).exists()).count()
+    };
+    let d = "other/node_modules/x/d";
+    for action in [ReclaimAction::Delete, ReclaimAction::Hardlink] {
+        c.put(d, &[4; 700]);
+        c.plan(&Options::default());
+        let mut p = moved(&c, ELSEWHERE, None).unwrap();
+        let sum = p.sift(ignoring(&folder)).unwrap();
+        assert_eq!((sum.ignored, sum.groups), (7, 1), "{action:?}");
+        assert_eq!(p.switch(Which::All, true).unwrap().files, 1);
+        let done = p.reclaim(action, &Progress::default()).unwrap();
+        assert_eq!(there(), 7, "{action:?}");
+        if action == ReclaimAction::Delete {
+            assert_eq!(done.removed, 1);
+            // By the path an open scan knows it by.
+            let gone = p.settle().unwrap().0;
+            assert_eq!(gone.len(), 1);
+            assert_eq!(c.below(&gone[0].to_string_lossy()), d);
+        }
+    }
+    // The list can be from the time of the plan too: in doubt it is left out.
+    c.put(d, &[4; 700]);
+    c.plan(&Options::default());
+    let mut p = moved(&c, ELSEWHERE, None).unwrap();
+    let below = Plan::open(&c.file).unwrap().head.roots[0].below().unwrap();
+    let then = Path::new(ELSEWHERE).join(below).join("copies");
+    assert_eq!(p.sift(ignoring(&then)).unwrap().ignored, 7);
+    // Written down again it has the paths of now.
+    p.sift(Sift::default()).unwrap();
+    p.switch(Which::All, true).unwrap();
+    let new = c.d.join("now.jsonl");
+    p.write(&new).unwrap();
+    let text = std::fs::read_to_string(&new).unwrap();
+    assert!(!text.contains(ELSEWHERE.trim_end_matches('\\')), "{text}");
+    c.done();
+}
+
+#[test]
+fn a_drive_that_is_not_there_is_shown_as_it_was_and_nothing_counts_as_gone() {
+    let c = Case::new("away");
+    let Some(mut p) = moved(&c, ELSEWHERE, Some("0000beef")) else {
+        return c.done();
+    };
+    let sum = p.sift(Sift::default()).unwrap();
+    let rows = p.rows(0, usize::MAX).unwrap();
+    let there = |r: &Row| match r {
+        Row::File { path, .. } => path.starts_with(ELSEWHERE),
+        Row::Group { .. } => true,
+    };
+    assert!(rows.iter().all(there), "{rows:?}");
+    let on = p.switch(Which::All, true).unwrap();
+    let done = p.reclaim(ReclaimAction::Delete, &Progress::default());
+    let done = done.unwrap();
+    assert_eq!((done.removed, done.left.len()), (0, 7));
+    let (gone, after) = p.settle().unwrap();
+    assert_eq!((gone.len(), after.groups, after.on), (0, sum.groups, on));
+    c.done();
+}
+
+/// A plan is a file: what it says for people may be another path than the one it
+/// means.
+#[test]
+fn the_path_that_is_shown_is_the_one_that_goes() {
+    let c = Case::new("forged");
+    let text = std::fs::read_to_string(&c.file).unwrap();
+    let shown = |name: &str| {
+        let path = c.root.join("copies").join(name);
+        serde_json::to_string(&path.display().to_string()).unwrap()
+    };
+    let (real, said) = (shown("b.txt"), shown("junk.tmp"));
+    assert_eq!(text.matches(&real).count(), 1);
+    std::fs::write(&c.file, text.replace(&real, &said)).unwrap();
+    let files = c.files(&mut c.open());
+    assert!(files.contains(&"copies/b.txt".into()), "{files:?}");
+    c.done();
+}
+
+#[test]
+fn a_folder_that_stays_stays_whole() {
+    let c = Case::empty("stays");
+    for name in ["c.bin", "X/aa.bin", "X/bbb.bin"] {
+        c.put(name, &[1; 9_000]);
+    }
+    c.plan(&Options::default());
+    let mut p = c.open();
+    let sorted = |p: &mut Preview| {
+        let mut files = c.files(p);
+        files.sort();
+        files
+    };
+    let (group, file) = c.find(&mut p, "X/aa.bin");
+    let which = Which::Folder { group, file, up: 0 };
+    p.switch(Which::All, true).unwrap();
+    // One in there was to go: the file outside goes for it.
+    let on = p.keep(which).unwrap();
+    assert_eq!(sorted(&mut p), ["*X/aa.bin", "+c.bin", "X/bbb.bin"]);
+    assert_eq!((on.files, on), (1, summed(&mut p)));
+    // Nor is the other one in there proposed any more: all does not mean it.
+    assert_eq!(p.switch(Which::All, true).unwrap(), on);
+    let stays = |p: &mut Preview| {
+        let rows = p.rows(0, 9).unwrap();
+        let of = rows.into_iter().find_map(|r| match r {
+            Row::File { path, stays, .. } if path.ends_with("bbb.bin") => Some(stays),
+            _ => None,
+        });
+        of.unwrap()
+    };
+    assert_eq!(stays(&mut p), Some(Stays::KeepIn));
+    // The file that stays is in there already, another one there is on.
+    c.click(&mut p, "X/bbb.bin", true);
+    assert_eq!(p.on().files, 2);
+    assert_eq!(p.keep(which).unwrap().files, 1);
+    assert_eq!(sorted(&mut p), ["*X/aa.bin", "+c.bin", "X/bbb.bin"]);
+    // It is written down so.
+    let new = c.d.join("new.jsonl");
+    p.write(&new).unwrap();
+    let mut mine = Preview::open(&new, false).unwrap();
+    mine.sift(Sift::default()).unwrap();
+    assert_eq!(stays(&mut mine), Some(Stays::KeepIn));
+    assert_eq!(mine.switch(Which::All, true).unwrap().files, 1);
+    // Nothing in there was to go: then nothing goes for it.
+    p.switch(Which::All, false).unwrap();
+    let (group, outside) = c.find(&mut p, "c.bin");
+    p.keep(Which::File {
+        group,
+        file: outside,
+    })
+    .unwrap();
+    assert_eq!(p.keep(which).unwrap(), On::default());
+    assert_eq!(sorted(&mut p), ["*X/aa.bin", "X/bbb.bin", "c.bin"]);
+    // Asked for with its folder it may go again.
+    assert_eq!(p.switch(which, true).unwrap().files, 1);
+    assert_eq!(sorted(&mut p), ["*X/aa.bin", "+X/bbb.bin", "c.bin"]);
     c.done();
 }
 
