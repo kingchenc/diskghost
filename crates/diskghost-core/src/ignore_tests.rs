@@ -1,5 +1,6 @@
 use super::*;
 use crate::careful::tests::tmpdir;
+use crate::volume::readable;
 use crate::{
     apply_plan, find_duplicates_cached, write_plan, DupGroup, HashCache, HoldOptions, PlanOptions,
     Progress,
@@ -326,4 +327,46 @@ fn a_plan_goes_by_it_and_so_does_what_is_moved() {
     let done = apply(IgnoreList::default(), false);
     assert_eq!((done.moved, done.before), (2, 1));
     std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn an_app_takes_only_what_says_where_it_begins() {
+    let what = |text: &str| Ignored::of_whole(text).unwrap().map(|e| (e.kind, e.what));
+    let pattern = |text: &str| Some((IgnoredKind::Pattern, text.to_string()));
+    for name in ["*.iso", "node_modules", "a?.[jp]pg"] {
+        assert_eq!(what(name), pattern(name));
+    }
+    let sep = MAIN_SEPARATOR;
+    let anywhere = format!("*{sep}sub{sep}*");
+    assert_eq!(what(&anywhere), pattern(&anywhere));
+    for part in [
+        format!("sub{sep}*.jpg"),
+        format!("Photos{sep}2024"),
+        format!(".{sep}a"),
+        format!("..{sep}a"),
+        ".".into(),
+        "..".into(),
+    ] {
+        assert_eq!(what(&part), None, "{part}");
+    }
+    if cfg!(windows) {
+        for part in [r"\Photos", "/Photos", "D:Photos", r"D:*.jpg"] {
+            assert_eq!(what(part), None, "{part}");
+        }
+    }
+    // Whole ones are taken as they are, also where nothing is there.
+    let root = if cfg!(windows) {
+        r"Q:\"
+    } else {
+        "/no such folder/"
+    };
+    let path = format!("{root}Photos{sep}2024");
+    assert_eq!(what(&path), Some((IgnoredKind::Path, path.clone())));
+    let jpgs = format!("{path}{sep}*.jpg");
+    assert_eq!(what(&jpgs), pattern(&jpgs));
+    if cfg!(windows) {
+        let drive = Some((IgnoredKind::Path, r"Q:\".to_string()));
+        assert_eq!((what("Q:"), what(r"Q:\")), (drive.clone(), drive));
+    }
+    assert!(Ignored::of_whole(" ").is_err());
 }

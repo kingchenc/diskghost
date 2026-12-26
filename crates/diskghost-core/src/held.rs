@@ -31,7 +31,7 @@ use crate::journal::{
 };
 use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
-use crate::volume::{readable, Volume, Volumes};
+use crate::volume::{path_now, readable, Volume, Volumes};
 use crate::{format_timestamp, phase, NotEntered, Progress, Reason, HELD_DIR};
 
 /// So many files are written down before they are moved: one wait for the disk
@@ -80,6 +80,11 @@ pub struct Left {
     pub path: String,
     /// In words, for people.
     pub why: String,
+    /// The same for programs.
+    pub reason: Why,
+    /// Where a file that the journal does not know was, by its place in the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
 }
 
 /// What came of [`apply_plan`].
@@ -184,10 +189,12 @@ fn stopped(why: Why) -> PlanError {
     PlanError(why.to_string())
 }
 
-fn left(path: impl Into<String>, why: &Why) -> Left {
+pub(crate) fn left(path: impl Into<String>, why: &Why) -> Left {
     Left {
         path: path.into(),
         why: why.to_string(),
+        reason: why.clone(),
+        was: None,
     }
 }
 
@@ -202,7 +209,9 @@ fn strangers(root: &Path, dir: &Path, all: Vec<(PathBuf, Why)>, below: Option<&P
         }
         let mut left = left(readable(&path), &why);
         if let (Some(from), Why::NotInTheJournal) = (from, &why) {
-            left.why += &format!("; by its place it was {}", readable(&root.join(from)));
+            let was = readable(&root.join(from));
+            left.why += &format!("; by its place it was {was}");
+            left.was = Some(was);
         }
         Some(left)
     });
@@ -361,6 +370,49 @@ pub fn held_plans(data: &Path) -> Vec<HeldPlan> {
         plan
     })
     .collect()
+}
+
+/// A file that waits in a holding folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldFile {
+    /// Its number in the folder's journal: the path can be of a name that is no
+    /// valid text, and no file has that.
+    pub n: u32,
+    /// Where it was, and is brought back to.
+    pub path: String,
+    /// Its size on the disk.
+    pub bytes: u64,
+}
+
+/// Where a held file was, for people.
+fn old_path(root: &Path, place: &Place) -> String {
+    match place.below() {
+        Some(below) => {
+            let now = path_now(root, &below, &place.shown);
+            now.to_string_lossy().into_owned()
+        }
+        None => place.shown.clone(),
+    }
+}
+
+/// The files that wait in the holding folder `folder`, by their old places.
+pub fn held_files(folder: &Path) -> Result<Vec<HeldFile>, PlanError> {
+    let bad = |why: Why| failed(readable(folder), why);
+    let dir = std::fs::canonicalize(folder).map_err(|e| bad(e.into()))?;
+    let mut volumes = Volumes::default();
+    volumes.of(&dir).map_err(|e| bad(e.into()))?;
+    let root = volumes.all.swap_remove(0).1;
+    let all = peek_all(&dir).map_err(bad)?;
+    let waiting = all.files.into_iter().filter(|f| f.state != State::Lost);
+    let mut files: Vec<HeldFile> = waiting
+        .map(|f| HeldFile {
+            n: f.n,
+            path: old_path(&root, &f.place),
+            bytes: f.disk,
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
 }
 
 /// What a walk left out of holding folders ([`Options::hide_held`](crate::Options)).
@@ -954,12 +1006,31 @@ pub fn undo(
     data: &Path,
     progress: &Progress,
 ) -> Result<UndoReport, PlanError> {
-    undo_watched(which, only, data, progress, &unwatched)
+    undo_watched(which, only.map(Only::Below), data, progress, &unwatched)
+}
+
+/// [`undo`] for one file of the holding folder `folder`, as [`held_files`] has it.
+pub fn undo_one(
+    folder: &str,
+    file: &HeldFile,
+    data: &Path,
+    progress: &Progress,
+) -> Result<UndoReport, PlanError> {
+    let only = Some(Only::File(file));
+    undo_watched(Some(folder), only, data, progress, &unwatched)
+}
+
+/// What is to be brought back, where that is not all.
+#[derive(Clone, Copy)]
+pub(crate) enum Only<'a> {
+    /// What was at this path, or below it.
+    Below(&'a Path),
+    File(&'a HeldFile),
 }
 
 pub(crate) fn undo_watched(
     which: Option<&str>,
-    only: Option<&Path>,
+    only: Option<Only<'_>>,
     data: &Path,
     progress: &Progress,
     watch: Watch<'_>,
@@ -989,7 +1060,14 @@ pub(crate) fn undo_watched(
             ))
         }
     };
-    let only = only.map(own_place).transpose()?;
+    let one = match only {
+        Some(Only::File(file)) => Some(file),
+        _ => None,
+    };
+    let only = match only {
+        Some(Only::Below(path)) => Some(own_place(path)?),
+        _ => None,
+    };
     let mut report = UndoReport {
         plan,
         ..UndoReport::default()
@@ -1013,6 +1091,14 @@ pub(crate) fn undo_watched(
         };
         let mut held = Held::take(&dir, &root, &note.plan, note.made)?;
         let wanted = |held: &mut Held, n: u32| -> Result<bool, PlanError> {
+            if let Some(file) = one {
+                // The same number, and still the same file.
+                if n != file.n {
+                    return Ok(false);
+                }
+                let place = held.record(n)?.file.place;
+                return Ok(old_path(&held.root, &place) == file.path);
+            }
             let Some((own_root, below)) = &only else {
                 return Ok(true);
             };
@@ -1053,7 +1139,7 @@ pub(crate) fn undo_watched(
         let below = only
             .as_ref()
             .map(|(own, below)| (*own == held.root, &**below));
-        if below.is_none_or(|b| b.0) {
+        if one.is_none() && below.is_none_or(|b| b.0) {
             let unknown = strangers(&root, &dir, held.unknown(), below.map(|b| b.1));
             met += unknown.len();
             report.left.extend(unknown);
@@ -1064,7 +1150,7 @@ pub(crate) fn undo_watched(
         let emptied = held.contents.any(State::Dropped);
         held.close(|| forget(&dir, &note.plan, data, emptied))?;
     }
-    if met == 0 && unreached == 0 && only.is_some() {
+    if met == 0 && unreached == 0 && (only.is_some() || one.is_some()) {
         return Err(PlanError("no file from there is held".into()));
     }
     Ok(report)

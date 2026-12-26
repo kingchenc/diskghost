@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport, DirSize,
-    DupGroup, FileStats, HashCache, NotEntered, Options, Progress, ReclaimAction, ReclaimReport,
-    RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot, HASH_SAVE_INTERVAL,
+    diff, held_left_out, remove_path, validate_globs, DiffReport, DirSize, FileStats, HashCache,
+    HeldLeftOut, Options, Preview, Progress, RemoveMode, RemoveReport, ScanReport, ScanTree,
+    Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
 use tauri_plugin_dialog::DialogExt;
 
+mod cleanup;
 mod drives;
 mod helper;
 mod path_env;
@@ -35,6 +36,8 @@ struct Cached {
     /// mutex of its own, so it can be filled under the tree's read lock and a
     /// second caller waits for the first capture instead of repeating it.
     current: Mutex<Option<Arc<Snapshot>>>,
+    /// The holding folders the scan left out, and how much is in them.
+    held: Option<HeldLeftOut>,
 }
 
 impl Cached {
@@ -59,6 +62,8 @@ struct AppState {
     /// while a search runs and after it), so searching again only reads changed
     /// files, also after one that was stopped or died with the app.
     hashes: Mutex<Option<Arc<HashCache>>>,
+    /// The duplicates of every search and opened plan by job id.
+    previews: Mutex<HashMap<u64, Arc<Mutex<Preview>>>>,
     /// The elevated MFT helper, once started.
     helper: Mutex<Option<Arc<helper::Helper>>>,
 }
@@ -99,6 +104,8 @@ struct WalkOpts {
     threads: Option<usize>,
     /// Read the NTFS Master File Table (needs administrator rights).
     mft: bool,
+    /// Leave the holding folders of clean-up plans out.
+    hide_held: bool,
 }
 
 impl WalkOpts {
@@ -109,6 +116,7 @@ impl WalkOpts {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            hide_held: self.hide_held,
             // Network drives on the way are named, not read: the user scans one
             // by choosing it.
             ..Options::default()
@@ -130,9 +138,17 @@ struct View {
     engine: &'static str,
     /// Why the MFT was asked for but not used.
     mft_fallback: Option<String>,
+    /// Holding folders below it that were left out.
+    held: Option<HeldLeftOut>,
 }
 
-fn view_of(tree: &ScanTree, path: &Path, top: usize) -> Option<View> {
+/// Where the app keeps what it remembers, the same folder as the command line's.
+fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let own = || app.path().app_data_dir().map_err(|e| e.to_string());
+    diskghost_core::data_dir().map_or_else(own, Ok)
+}
+
+fn view_of(tree: &ScanTree, path: &Path, top: usize, held: &Option<HeldLeftOut>) -> Option<View> {
     let report = tree.report(path, top)?;
     let nested = report
         .children
@@ -149,6 +165,7 @@ fn view_of(tree: &ScanTree, path: &Path, top: usize) -> Option<View> {
         stats,
         engine: tree.engine(),
         mft_fallback: tree.mft_fallback().map(str::to_string),
+        held: held.clone().filter(|_| path == tree.root()),
     })
 }
 
@@ -232,7 +249,7 @@ impl Drop for Running {
 /// Where snapshots of `root` live: one folder per scanned directory under the
 /// app's data dir, files named by their Unix timestamp.
 fn snapshot_dir(app: &tauri::AppHandle, root: &Path) -> Result<PathBuf, String> {
-    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let base = data_dir(app)?;
     Ok(base.join("snapshots").join(Snapshot::root_key(root)))
 }
 
@@ -299,13 +316,16 @@ async fn scan_dir(
         }
         let (tree, snap) = build_tree(&app, job, &requested, &opts, &running.progress);
         drop(running);
-        let view = view_of(&tree, tree.root(), top).ok_or("scan produced no tree")?;
+        let left_out = tree.report(tree.root(), 0);
+        let held = left_out.and_then(|r| held_left_out(&r.not_entered));
+        let view = view_of(&tree, tree.root(), top, &held).ok_or("scan produced no tree")?;
         let complete = tree.complete();
         let root = tree.root().to_path_buf();
         let shared: Shared = Arc::new(RwLock::new(Cached {
             tree,
             views: HashMap::new(),
             current: Mutex::new(snap.map(Arc::new)),
+            held,
         }));
         if let Ok(mut trees) = app.state::<AppState>().trees.lock() {
             trees.insert(job, shared.clone());
@@ -369,11 +389,7 @@ fn mft_helper(app: &tauri::AppHandle) -> Result<Arc<helper::Helper>, String> {
     if let Some(h) = slot.as_ref().filter(|h| h.alive()) {
         return Ok(h.clone());
     }
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("mft-helper");
+    let dir = data_dir(app)?.join("mft-helper");
     let h = Arc::new(helper::Helper::start(dir)?);
     *slot = Some(h.clone());
     Ok(h)
@@ -396,7 +412,8 @@ async fn view(
         let v = {
             let c = shared.read().map_err(|e| e.to_string())?;
             Arc::new(
-                view_of(&c.tree, &key.0, top).ok_or_else(|| format!("not in this scan: {path}"))?,
+                view_of(&c.tree, &key.0, top, &c.held)
+                    .ok_or_else(|| format!("not in this scan: {path}"))?,
             )
         };
         if let Ok(mut c) = shared.write() {
@@ -518,64 +535,6 @@ async fn diff_since(
     .await
 }
 
-/// What a duplicate search found, and the folders it left out by intent.
-#[derive(Serialize)]
-struct Duplicates {
-    groups: Vec<DupGroup>,
-    not_entered: Vec<NotEntered>,
-}
-
-/// Find duplicate files as job `job` (progress emitted live).
-#[tauri::command]
-async fn find_dupes(
-    app: tauri::AppHandle,
-    job: u64,
-    path: String,
-    mb: u64,
-    opts: WalkOpts,
-) -> Result<Duplicates, String> {
-    let running = Running::start(&app, job);
-    blocking(move || {
-        let p = PathBuf::from(&path);
-        if !p.is_dir() {
-            return Err(format!("not a directory: {path}"));
-        }
-        let file = hash_cache_file(&app)?;
-        let cache = {
-            let state = app.state::<AppState>();
-            let mut slot = state.hashes.lock().map_err(|e| e.to_string())?;
-            slot.get_or_insert_with(|| Arc::new(HashCache::load(&file)))
-                .clone()
-        };
-        let groups = cache.saving_while(&file, HASH_SAVE_INTERVAL, || {
-            find_duplicates_cached(
-                &p,
-                mb * 1024 * 1024,
-                &opts.to_options(),
-                &running.progress,
-                &cache,
-            )
-        });
-        let not_entered = running.progress.not_entered();
-        drop(running);
-        // Persist in the background; the result is shown right away.
-        std::thread::spawn(move || {
-            let _ = cache.save_if_changed(&file);
-        });
-        Ok(Duplicates {
-            groups,
-            not_entered,
-        })
-    })
-    .await
-}
-
-/// Where duplicate-search hashes are kept between runs.
-fn hash_cache_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(base.join("hashes.bin"))
-}
-
 /// Request cancellation of job `job`, if it is still running.
 #[tauri::command]
 fn cancel(state: tauri::State<'_, AppState>, job: u64) {
@@ -600,96 +559,6 @@ fn forget_paths(app: &tauri::AppHandle, paths: &[PathBuf]) {
             c.changed();
         }
     }
-}
-
-/// One reclaim job: keep `keep`, act on each file in `remove` (all `size` bytes),
-/// all found below `root`.
-#[derive(Deserialize)]
-struct ReclaimJob {
-    root: String,
-    keep: FoundFile,
-    remove: Vec<FoundFile>,
-    size: u64,
-}
-
-/// A file as the search found it, with its time as it wrote it.
-#[derive(Deserialize)]
-struct FoundFile {
-    path: String,
-    modified: Option<String>,
-}
-
-impl FoundFile {
-    fn seen(&self) -> Seen {
-        let modified = self.modified.as_ref().and_then(|m| m.parse().ok());
-        Seen {
-            path: PathBuf::from(&self.path),
-            modified: modified.filter(|m| *m != 0),
-        }
-    }
-}
-
-/// Reclaim space across many duplicate groups. `action` is delete/trash/hardlink.
-/// Deleted copies are taken out of every open scan.
-#[tauri::command]
-async fn reclaim_dupes(
-    app: tauri::AppHandle,
-    jobs: Vec<ReclaimJob>,
-    action: String,
-    dry_run: bool,
-) -> Result<ReclaimOutcome, String> {
-    let act = match action.as_str() {
-        "delete" => ReclaimAction::Delete,
-        "trash" => ReclaimAction::Trash,
-        "hardlink" => ReclaimAction::Hardlink,
-        other => return Err(format!("unknown action: {other}")),
-    };
-    blocking(move || {
-        let mut removed = 0usize;
-        let mut reclaimed = 0u64;
-        let mut errors = Vec::new();
-        let mut left = Vec::new();
-        let mut done = Vec::new();
-        // One path at a time, so the outcome of each is known exactly: the
-        // view drops just those copies instead of searching again.
-        for j in jobs {
-            let (root, keep) = (PathBuf::from(&j.root), j.keep.seen());
-            for p in j.remove {
-                let r = reclaim(&root, &keep, &[p.seen()], j.size, act, dry_run);
-                removed += r.removed;
-                reclaimed += r.reclaimed;
-                errors.extend(r.errors);
-                left.extend(r.left);
-                if r.removed > 0 {
-                    done.push(p.path);
-                }
-            }
-        }
-        if !dry_run && act != ReclaimAction::Hardlink {
-            let gone: Vec<PathBuf> = done.iter().map(PathBuf::from).collect();
-            forget_paths(&app, &gone);
-        }
-        Ok(ReclaimOutcome {
-            report: ReclaimReport {
-                removed,
-                reclaimed,
-                errors,
-                left,
-                dry_run,
-            },
-            done,
-        })
-    })
-    .await
-}
-
-/// A reclaim's report plus the copies it actually dealt with.
-#[derive(Serialize)]
-struct ReclaimOutcome {
-    #[serde(flatten)]
-    report: ReclaimReport,
-    /// Paths deleted, sent to the trash or replaced by a hard link.
-    done: Vec<String>,
 }
 
 /// Remove a file or folder as job `job` — permanently or to the OS trash.
@@ -781,8 +650,12 @@ async fn list_drives() -> Result<Vec<drives::Drive>, String> {
     blocking(|| Ok(drives::drives())).await
 }
 
-/// Where the UI's settings are kept.
+/// Where the UI's settings are kept: with the data where that has a folder of its
+/// own.
 fn settings_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if std::env::var_os("DISKGHOST_DATA").is_some_and(|d| !d.is_empty()) {
+        return Ok(data_dir(app)?.join("settings.json"));
+    }
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     Ok(dir.join("settings.json"))
 }
@@ -877,17 +750,37 @@ fn main() {
                 jobs: Mutex::new(HashMap::new()),
                 trees: Mutex::new(HashMap::new()),
                 hashes: Mutex::new(None),
+                previews: Mutex::new(HashMap::new()),
                 helper: Mutex::new(None),
             });
             place_window(app.handle());
+            let handle = app.handle().clone();
+            std::thread::spawn(move || cleanup::sweep(&handle));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             scan_dir,
             view,
-            find_dupes,
             cancel,
-            reclaim_dupes,
+            cleanup::find_dupes,
+            cleanup::pick_plan,
+            cleanup::open_plan,
+            cleanup::forget_dupes,
+            cleanup::sift_dupes,
+            cleanup::dupe_rows,
+            cleanup::dupe_sets,
+            cleanup::switch_dupes,
+            cleanup::keep_dupe,
+            cleanup::save_plan,
+            cleanup::carry_out,
+            cleanup::held_list,
+            cleanup::held_files,
+            cleanup::undo_held,
+            cleanup::empty_held_folder,
+            cleanup::ignore_list,
+            cleanup::ignore_add,
+            cleanup::ignore_dupe,
+            cleanup::ignore_remove,
             remove_path_cmd,
             pick_folders,
             list_snapshots,

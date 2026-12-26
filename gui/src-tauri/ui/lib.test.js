@@ -269,60 +269,86 @@ test("isUnder respects separators and Windows case rules", () => {
   assert.ok(!lib.isUnder("/homer", "/home"));
 });
 
-test("isProtectedPath tells program and game files from the user's own", () => {
-  // By folder (any depth, any case) ...
-  assert.ok(lib.isProtectedPath("D:\\Games\\steamapps\\common\\Some Game\\Data\\Maps\\Forest.bmp"));
-  assert.ok(lib.isProtectedPath("C:\\Program Files\\App\\readme.txt"));
-  assert.ok(lib.isProtectedPath("D:\\Epic Games\\Games\\Some Game\\x64\\metadata.dat"));
-  assert.ok(lib.isProtectedPath("/home/me/proj/node_modules/a/index.js"));
-  // ... or by file type, wherever it sits.
-  assert.ok(lib.isProtectedPath("D:\\Downloads\\setup\\libcef.DLL"));
-  assert.ok(lib.isProtectedPath("D:\\Stuff\\sound.pck"));
-  // The user's own files are not.
-  assert.ok(!lib.isProtectedPath("D:\\Photos\\2024\\IMG_0001.jpg"));
-  assert.ok(!lib.isProtectedPath("C:\\Users\\me\\Videos\\clip.mp4"));
-  assert.ok(!lib.isProtectedPath("/home/me/Documents/report.pdf"));
+test("a category stands for its endings, and the rest for all others", () => {
+  assert.equal(lib.endingsOf(""), null);
+  assert.equal(lib.endingsOf(undefined), null);
+  const video = lib.endingsOf("video");
+  assert.ok(video.of.includes("mp4") && !video.others);
+  const rest = lib.endingsOf("other");
+  assert.ok(rest.others && rest.of.includes("mp4") && rest.of.includes("exe"));
+  // As the map of file types sorts them.
+  for (const cat of ["image", "program", "gamedata", "code"]) {
+    for (const ext of lib.endingsOf(cat).of) assert.equal(lib.categoryOf(ext), cat, ext);
+  }
 });
 
-test("folderSets groups duplicates by the folders their copies are in", () => {
-  const a = "D:\\Some Game\\Sound\\SFX", b = "D:\\Some Game\\Spare\\Sound\\SFX";
-  const sets = lib.folderSets([
-    { files: [`${a}\\x.pck`, `${b}\\x.pck`], wasted: 100 },
-    { files: [`${b}\\y.pck`, `${a}\\y.pck`], wasted: 50 },
-    { files: ["D:\\P\\1.jpg", "D:\\P\\copy of 1.jpg"], wasted: 500 },
+test("siftOf takes the settings as they are now and what the view chose", () => {
+  const s = lib.mergeSettings({ min_mb: 2, max_depth: 3, presets: ["logs"], custom: [{ pattern: "*.bak", on: true }] });
+  assert.deepEqual(lib.siftOf(s), {
+    min_size: 2 * 1024 * 1024, exclude: ["*.log", "*.bak"], max_depth: 3,
+    text: "", endings: null, folders_of: null, sort: "saves",
+  });
+  const chosen = lib.siftOf(s, { text: "abc", cat: "audio", folders: { group: 0, dirs: ["/a"] }, sort: "size" });
+  assert.deepEqual([chosen.text, chosen.folders_of, chosen.sort], ["abc", 0, "size"]);
+  assert.ok(chosen.endings.of.includes("mp3"));
+  // Nothing is left out that the user did not leave out.
+  assert.deepEqual(lib.siftOf(lib.mergeSettings(null)).exclude, []);
+});
+
+test("foldersAbove counts from the nearest folder up to the root", () => {
+  assert.deepEqual(lib.foldersAbove("D:\\a\\b\\c.txt"), [
+    { path: "D:\\a\\b", up: 0 }, { path: "D:\\a", up: 1 }, { path: "D:\\", up: 2 },
   ]);
-  assert.equal(sets.length, 2);
-  assert.deepEqual(sets[0].dirs, ["D:\\P"]);
-  assert.deepEqual(sets[1].dirs, [a, b]);
-  assert.equal(sets[1].groups, 2);
-  assert.equal(sets[1].files, 4);
-  assert.equal(sets[1].wasted, 150);
-  assert.deepEqual(lib.folderSets([]), []);
+  assert.deepEqual(lib.foldersAbove("/a/c.txt"), [{ path: "/a", up: 0 }, { path: "/", up: 1 }]);
+  assert.deepEqual(lib.foldersAbove("\\\\nas\\share\\c.txt"), [{ path: "\\\\nas\\share", up: 0 }]);
 });
 
-test("protectedExcludes covers the protected folders and program file types", () => {
-  const ex = lib.protectedExcludes();
-  assert.ok(ex.includes("steamapps"));
-  assert.ok(ex.includes("program files"));
-  assert.ok(ex.includes("*.dll"));
-  assert.ok(ex.includes("*.pak"));
-  assert.ok(ex.includes("*.pck"));
-  assert.ok(!ex.includes("*.jpg"));
-  assert.equal(new Set(ex).size, ex.length);
-  assert.equal(lib.mergeSettings({ engine: "mft" }).engine, "mft");
-});
-
-test("dropReclaimed removes handled copies and finished groups", () => {
-  const groups = [
-    { hash: "a", size: 10, files: ["/k/a", "/x/a", "/y/a"], wasted: 20 },
-    { hash: "b", size: 5, files: ["/k/b", "/x/b"], wasted: 5 },
-    { hash: "c", size: 7, files: ["/k/c", "/x/c"], wasted: 7 },
-  ];
-  const left = lib.dropReclaimed(groups, ["/x/a", "/x/b"]);
-  assert.deepEqual(left.map((g) => [g.hash, g.files, g.wasted]), [
-    ["a", ["/k/a", "/y/a"], 10],
-    ["c", ["/k/c", "/x/c"], 7],
+test("a backslash is part of a name where paths begin with a slash", () => {
+  const odd = "/home/me/a\\b/c.txt";
+  assert.deepEqual(lib.foldersAbove(odd), [
+    { path: "/home/me/a\\b", up: 0 }, { path: "/home/me", up: 1 }, { path: "/home", up: 2 }, { path: "/", up: 3 },
   ]);
-  assert.equal(groups[0].files.length, 3); // the input is not modified
-  assert.deepEqual(lib.dropReclaimed(groups, []).length, 3);
+  assert.equal(lib.baseName("/home/me/a\\b"), "a\\b");
+  assert.equal(lib.parentPath("/home/me/a\\b"), "/home/me");
+  assert.ok(lib.isUnder(odd, "/home/me/a\\b"));
+  assert.ok(!lib.isUnder(odd, "/home/me/a"));
+  assert.ok(!lib.isUnder("/home/Me/x\\y", "/home/me")); // names differ by their letters there
+  assert.ok(!lib.isUnder("/a/b\\", "/a/b"));
+});
+
+test("a list of any length can be scrolled to its first and its last row", () => {
+  // One that fits is scrolled pixel by pixel.
+  assert.equal(lib.listHeight(1000, 36), 36_000);
+  assert.equal(lib.rowAt(360, 1000, 36, 600), 10);
+  assert.equal(lib.scrollFor(10, 1000, 36, 600), 360);
+  const [rows, rowH, viewH] = [5_000_000, 36, 600];
+  const height = lib.listHeight(rows, rowH);
+  assert.ok(height < 33_000_000);
+  assert.equal(lib.rowAt(0, rows, rowH, viewH), 0);
+  const last = lib.rowAt(height - viewH, rows, rowH, viewH);
+  assert.ok(Math.abs(last + viewH / rowH - rows) < 1e-6, String(last));
+  for (const row of [0, 1, 1234.5, 2_500_000, 4_999_900]) {
+    const back = lib.rowAt(lib.scrollFor(row, rows, rowH, viewH), rows, rowH, viewH);
+    assert.ok(Math.abs(back - row) < 1e-3, `${row} ${back}`);
+  }
+  // Beyond its end there is nothing.
+  assert.ok(lib.rowAt(height * 2, rows, rowH, viewH) <= rows);
+});
+
+test("every text is there in both languages, and none is asked for that is not", () => {
+  const fs = require("node:fs");
+  const read = (name) => fs.readFileSync(`${__dirname}/${name}`, "utf8");
+  const app = read("app.js");
+  const texts = app.slice(app.indexOf("const I18N"), app.indexOf("const lang ="));
+  const { en, de } = new Function(`${texts}; return I18N`)();
+  assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
+  for (const [key, text] of Object.entries(en)) assert.equal(typeof de[key], typeof text, key);
+  const page = app + read("cleanup.js") + read("index.html");
+  const asked = [...page.matchAll(/\bt\("(\w+)"\)|data-i18n(?:-\w+)?="(\w+)"/g)].map((m) => m[1] || m[2]);
+  assert.ok(asked.length > 100);
+  for (const key of asked) assert.ok(key in en, key);
+  // Those that are put together from a word of the backend.
+  const ways = ["hold", "trash", "delete", "hardlink"].flatMap((h) => [`how_${h}`, `go_${h}`, `ask_${h}`, `ask_${h}D`, `run_${h}`, `done_${h}`]);
+  const stays = ["same_file", "keep_in", "other_drive", "off"].map((s) => `stays_${s}`);
+  for (const key of [...ways, ...stays, "held_drive_away", "held_gone", "held_unreadable"]) assert.ok(key in en, key);
 });

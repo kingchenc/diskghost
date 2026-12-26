@@ -34,6 +34,7 @@
     --border: #d7dae2;
     --border-2: #e3e6ee;
     --track: #e4e7ef;
+    --ok: #0b7f55;
     --stripe: rgba(0, 0, 0, 0.03);
     --shadow: 0 10px 30px rgba(20, 20, 40, 0.15);
   }
@@ -337,20 +338,56 @@ tr.added .delta { color: var(--accent-2); text-transform: uppercase; font-weight
 .welcome .hero p { margin: 0; color: var(--text-2); }
 .drive-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 
-/* duplicates */
-.dupview { display: flex; flex-direction: column; gap: 14px; height: 100%; }
+/* duplicates, the preview of a clean-up, what is held */
+.dupview { display: flex; flex-direction: column; gap: 12px; height: 100%; }
+.dupview.busy { opacity: .6; }
+.dupview.scroll { overflow: auto; }
+.dupview .kpis { flex: 0 0 auto; }
+.dupview .kpi { padding: 10px 16px; }
+.dupnotes { display: flex; flex-direction: column; gap: 8px; }
 .dupbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.dupbar .sum { margin-right: auto; font-weight: 700; }
+.dupbar .grow { flex: 1; }
+.dupbar input[type="text"] { width: 260px; }
+.dupbar input[type="number"] { width: 90px; }
 .inlabel { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
-.dupes { display: flex; flex-direction: column; gap: 10px; overflow: auto; flex: 1; min-height: 0; padding-right: 4px; }
-.dup { background: var(--panel); border: 1px solid var(--border-2); border-radius: 12px; padding: 12px 16px; }
-.dhead { display: flex; align-items: center; gap: 10px; font-weight: 700; margin-bottom: 8px; }
-.badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 2px 10px; font-size: 12px; }
-.waste { margin-left: auto; color: var(--accent-2); font-size: 13px; }
-.dupfile { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 2px 0; }
-.dupfile .path { color: var(--muted); }
-.dupfile.kept .path { color: var(--ok); }
-
+.duplist { flex: 1; min-height: 180px; position: relative; padding: 0; overflow: hidden; }
+.duplist .vlist .table th { background: var(--panel); }
+.pad { padding: 16px 18px; }
+.drow { position: absolute; left: 0; right: 0; height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 14px; font-size: 13.5px; white-space: nowrap; }
+.drow > * { flex: 0 0 auto; }
+.drow .grow { flex: 1 1 0; }
+.dgroup { background: var(--panel-2); border-top: 1px solid var(--border); }
+.dfile { border-top: 1px solid var(--border-2); }
+.dfile:hover { background: var(--stripe); }
+.dsw { width: 20px; display: inline-flex; }
+.dkeep { width: 76px; display: inline-flex; align-items: center; gap: 6px; color: var(--ok); font-weight: 600; font-size: 12.5px; }
+.dkeep input { accent-color: var(--ok); }
+.dpath { flex: 1 1 0; min-width: 0; display: flex; }
+.dpath .dir { color: var(--muted); overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; white-space: pre; }
+.dpath .nm { flex: 0 1 auto; max-width: 65%; overflow: hidden; text-overflow: ellipsis; font-weight: 600; white-space: pre; }
+.dfile.kept .nm { color: var(--ok); }
+.dfile.on { background: color-mix(in srgb, var(--danger) 9%, transparent); }
+.dfile.on .nm { text-decoration: line-through; text-decoration-color: var(--danger); }
+.going { color: var(--danger); font-weight: 600; font-size: 12.5px; }
+.waste { color: var(--accent); font-weight: 700; font-size: 13px; }
+.badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 10px; font-size: 12px; font-weight: 700; }
+.drow .why { max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.more { font-size: 18px; line-height: 1; }
+.goes { flex: 0 0 auto; flex-direction: row; align-items: center; padding: 12px 16px; }
+.goes .grow { flex: 1; }
+.goes .sum { font-weight: 700; }
+.dupview .chips:empty { display: none; }
+.menurow { display: flex; flex-wrap: wrap; gap: 8px; }
+.outcome { display: flex; flex-direction: column; gap: 6px; }
+.outcome .bad { color: var(--danger); font-weight: 600; }
+.leftlist { position: relative; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); overflow: hidden; }
+.heldcard { flex: 0 0 auto; }
+.heldsize { font-size: 20px; }
+.heldlist { position: relative; border: 1px solid var(--border-2); border-radius: 10px; overflow: hidden; }
+.ignorelist { max-height: 260px; overflow: auto; border: 1px solid var(--border-2); border-radius: 10px; flex: 0 0 auto; }
+.ignorelist .drow { position: static; }
+.ignorelist > .muted { padding: 10px 14px; }
+.job.held { width: 100%; color: var(--text); font-weight: 500; }
 /* ------------------------------ overlays ------------------------------ */
 .dropzone {
   position: fixed; inset: 0; z-index: 50; display: none; place-items: center;

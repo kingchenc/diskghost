@@ -41,6 +41,7 @@ mod mounts;
 mod names;
 mod owner;
 mod plan;
+mod preview;
 mod snapshot;
 mod tree;
 mod volume;
@@ -53,14 +54,18 @@ pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
 pub use held::{
-    apply_plan, data_dir, empty_held, held_left_out, held_plans, undo, ApplyReport, EmptyReport,
-    HeldLeftOut, HeldPlan, HeldState, HoldOptions, Left, UndoReport,
+    apply_plan, data_dir, empty_held, held_files, held_left_out, held_plans, undo, undo_one,
+    ApplyReport, EmptyReport, HeldFile, HeldLeftOut, HeldPlan, HeldState, HoldOptions, Left,
+    UndoReport,
 };
 pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
 pub use mounts::{mounts, Mount};
 pub use plan::{
     write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
     PlanSummary, Stays,
+};
+pub use preview::{
+    Asked, Endings, FolderSet, On, Preview, Reclaimed, Row, Sift, Sifted, Sort, Which, Written,
 };
 
 pub use snapshot::{

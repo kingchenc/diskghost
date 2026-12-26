@@ -13,7 +13,7 @@ use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 
 use crate::dupes::replace_file;
-use crate::volume::readable;
+use crate::volume::plain;
 use crate::{build_globset, is_excluded, validate_globs, Options};
 
 /// The form of the file this program writes and reads.
@@ -43,15 +43,6 @@ pub struct Ignored {
 
 fn refused(what: &str, why: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, format!("{what}: {why}"))
-}
-
-/// A path as people write it, without what Windows puts before a long one.
-fn plain(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        readable(path).into()
-    } else {
-        path.to_path_buf()
-    }
 }
 
 /// Names compare as in the patterns.
@@ -132,6 +123,23 @@ impl Ignored {
             format!("{folder}{MAIN_SEPARATOR}{rest}")
         };
         Ignored::pattern(with(named), own.map(with))
+    }
+
+    /// [`Ignored::of`] for a program whose current folder no user knows: what has a
+    /// separator in it must say where it begins, by a drive, a share, a `/`, or by a
+    /// `*` for anywhere. Nothing where it does not.
+    pub fn of_whole(text: &str) -> Result<Option<Ignored>> {
+        let bytes = text.as_bytes();
+        let drive = cfg!(windows) && bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic();
+        if drive && bytes.len() == 2 {
+            return Ignored::of(&format!("{text}{MAIN_SEPARATOR}")).map(Some);
+        }
+        let name = !text.contains(is_separator) && !(cfg!(windows) && text.contains(':'));
+        let name = name && text != "." && text != "..";
+        if name || text.starts_with('*') || Path::new(text).is_absolute() {
+            return Ignored::of(text).map(Some);
+        }
+        Ok(None)
     }
 
     fn pattern(what: String, own: Option<String>) -> Result<Ignored> {
@@ -247,6 +255,18 @@ impl IgnoreList {
         done
     }
 
+    /// A list of patterns alone, as they are.
+    pub(crate) fn of_patterns(patterns: &[String]) -> IgnoreList {
+        let entry = |p: &String| Ignored {
+            kind: IgnoredKind::Pattern,
+            what: p.clone(),
+            own: None,
+        };
+        IgnoreList {
+            entries: patterns.iter().map(entry).collect(),
+        }
+    }
+
     pub fn entries(&self) -> &[Ignored] {
         &self.entries
     }
@@ -332,6 +352,11 @@ impl Ignoring {
     /// Whether `path` is on the list, or below a folder that is.
     fn on_it(&self, path: &Path) -> bool {
         !self.paths.is_empty() && path.ancestors().any(|a| self.paths.is_match(a))
+    }
+
+    /// Whether `path` itself is on the list; not whether a folder above it is.
+    pub(crate) fn names(&self, path: &Path) -> bool {
+        self.all.is_match(path) || path.file_name().is_some_and(|n| self.all.is_match(n))
     }
 
     /// Whether a search of the one of `roots` that `path` is below would leave it

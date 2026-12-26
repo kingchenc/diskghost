@@ -9,7 +9,7 @@
 //! that is mounted, on macOS the UUID of the volume. What has none - a network
 //! drive, a memory disk - is known by where it is mounted alone.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,21 @@ impl Volumes {
     }
 }
 
+/// The path `below` a volume that is mounted at `root` now, as people write it: on a
+/// Mac `/Users/...` for `/System/Volumes/Data/Users/...`. `shown` is what a plan or
+/// a journal says. That is a file anybody can have written, so it only tells which
+/// of the two it was.
+pub(crate) fn path_now(root: &Path, below: &Path, shown: &str) -> PathBuf {
+    if below.as_os_str().is_empty() {
+        return plain(root);
+    }
+    let now = root.join(below);
+    if now == Path::new(shown) {
+        return now;
+    }
+    plain(&crate::bounds::as_shown(now))
+}
+
 fn locate(volume: &Volume) -> Result<PathBuf, Why> {
     let mounts = system::mounted();
     let there = spelled(&volume.at);
@@ -106,6 +121,28 @@ pub(crate) fn readable(path: &Path) -> String {
         }
     }
     text.into_owned()
+}
+
+/// [`readable`] without a loss: also with names in it that are no valid text.
+pub(crate) fn plain(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    let mut parts = path.components();
+    let begins = match parts.next() {
+        Some(Component::Prefix(p)) if path.to_str().is_none() => match p.kind() {
+            Prefix::VerbatimDisk(letter) => format!("{}:", char::from(letter)),
+            Prefix::VerbatimUNC(server, share) => {
+                let name = |n: &std::ffi::OsStr| n.to_string_lossy().into_owned();
+                format!(r"\\{}\{}", name(server), name(share))
+            }
+            _ => return path.to_path_buf(),
+        },
+        _ => return readable(path).into(),
+    };
+    let mut plain = std::ffi::OsString::from(begins);
+    plain.push(parts.as_path());
+    plain.into()
 }
 
 /// The other way round: a path the system takes as it is, whatever its names end

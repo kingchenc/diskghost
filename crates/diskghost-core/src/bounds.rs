@@ -209,6 +209,14 @@ struct Firmlink {
     data: PathBuf,
 }
 
+/// A path as a Mac shows it, not as it lies on the data volume. Everywhere else it is
+/// the same.
+pub(crate) fn as_shown(path: PathBuf) -> PathBuf {
+    static ALL: std::sync::LazyLock<Firmlinks> =
+        std::sync::LazyLock::new(Firmlinks::of_this_machine);
+    ALL.as_shown(path)
+}
+
 impl Firmlinks {
     #[cfg(not(target_os = "macos"))]
     fn of_this_machine() -> Firmlinks {

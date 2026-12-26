@@ -901,6 +901,7 @@ pub(crate) fn peek_all(dir: &Path) -> Result<Peeked, Why> {
             places.insert(key(&m.file.place));
             let group = contents.groups.get(m.group as usize);
             files.push(Waiting {
+                n,
                 state: f.state,
                 place: m.file.place,
                 disk: m.disk,
@@ -937,6 +938,8 @@ pub(crate) struct Peeked {
 
 /// A file that waits in the folder, or perhaps does.
 pub(crate) struct Waiting {
+    /// Its number in the journal.
+    pub(crate) n: u32,
     pub(crate) state: State,
     pub(crate) place: Place,
     /// The space it takes.

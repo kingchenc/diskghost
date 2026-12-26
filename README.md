@@ -70,7 +70,7 @@ diskghost scan .
 <details>
 <summary><b>What is needed with Rust, more files, and how to check a download</b></summary>
 
-- The CLI needs Rust 1.87 and a C compiler, the GUI Rust 1.88.
+- The CLI needs Rust 1.87 and a C compiler, the GUI Rust 1.94.
 - On Debian and Ubuntu the GUI also needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `librsvg2-dev`.
 - The GUI from crates.io is the bare program: no entry in the start menu, and no command line with it.
 - For all users of a Windows PC there is `Diskghost_…_x64_en-US.msi`.
@@ -91,8 +91,8 @@ gh attestation verify <file> --repo kingchenc/diskghost
 |---|---|
 | 🗺️ **See what is big** | A map of your disk, the biggest folders and files, and what they are made of. |
 | ⚡ **Fast** | 4.9 million files on an NVMe SSD in about 6 seconds. |
-| 👯 **Find duplicates** | Files with the same content, whatever they are called. The app leaves programs and games alone. |
-| ♻️ **Get the space back** | To the recycle bin, for good, or replaced by a hard link. One copy always stays. |
+| 👯 **Find duplicates** | Files with the same content, whatever they are called. |
+| ♻️ **Get the space back** | Set aside, so that you can bring it back, to the recycle bin, for good, or replaced by a hard link. One copy always stays. |
 | 📈 **See what grew** | Every scan can be kept. Compare two of them, down to the single file. |
 | 🔎 **Find by name** | Search a whole drive, or a scan from last week without touching the disk. |
 | 📏 **Exact sizes** | Every file counts once, even one with several names. `du` says what folders take, block by block. |
@@ -103,7 +103,8 @@ gh attestation verify <file> --repo kingchenc/diskghost
 Drop folders onto the window, click a drive or press **Scan all drives**. Several scans run side by side.
 
 - **The map**: click a block to go in, right-click to go up. Below it are the folders, the biggest files, the file types and the sizes.
-- **Duplicates**: filter them, choose what stays, try it as a dry run, then clean up. **Folder pairs** shows which folders share the same files.
+- **Duplicates**: the first search reads everything and takes longer. After it every filter and setting works on the result at once. **Folder pairs** shows which folders share the same files.
+- **Clean up**: you see every file first and switch on what is to go. Nothing else goes, and one copy always stays.
 - **Since last scan**: after a scan you see what changed since the one before. Colours show what grew and what shrank.
 - **Exclude templates**: leave out build folders, caches and system files with one click.
 - **English and German**.
@@ -114,13 +115,6 @@ Drop folders onto the window, click a drive or press **Scan all drives**. Severa
 - **Fast** reads many folders at once. A hard disk is recognised and read gently by itself.
 - **Gentle** always reads few at once. Better for network drives, or while you work.
 - **Ultra** (Windows, NTFS) reads the drive's file table instead of opening every folder. Windows asks once for administrator rights, for a small helper; the window itself never has them. Without rights, or on another file system, the normal scan runs and the app says why.
-
-</details>
-
-<details>
-<summary><b>What happens to programs and games</b></summary>
-
-Copies inside installed programs and games (Steam, Epic, Program Files, DLLs, game archives and so on) are there on purpose. They are hidden and not even read, unless you ask to see them. While they are hidden, none of them is ever removed.
 
 </details>
 
