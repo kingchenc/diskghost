@@ -363,6 +363,37 @@ pub fn held_plans(data: &Path) -> Vec<HeldPlan> {
     .collect()
 }
 
+/// A file that waits in a holding folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldFile {
+    /// Where it was, and is brought back to.
+    pub path: String,
+    /// Its size on the disk.
+    pub bytes: u64,
+}
+
+/// The files that wait in the holding folder `folder`, by their old places.
+pub fn held_files(folder: &Path) -> Result<Vec<HeldFile>, PlanError> {
+    let bad = |why: Why| failed(readable(folder), why);
+    let dir = std::fs::canonicalize(folder).map_err(|e| bad(e.into()))?;
+    let all = peek_all(&dir).map_err(bad)?;
+    let mut volumes = Volumes::default();
+    volumes.of(&dir).map_err(|e| bad(e.into()))?;
+    let root = volumes.all.swap_remove(0).1;
+    let waiting = all.files.into_iter().filter(|f| f.state != State::Lost);
+    let mut files: Vec<HeldFile> = waiting
+        .map(|f| HeldFile {
+            path: match f.place.below() {
+                Some(below) => readable(&root.join(below)),
+                None => f.place.shown,
+            },
+            bytes: f.disk,
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
 /// What a walk left out of holding folders ([`Options::hide_held`](crate::Options)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldLeftOut {

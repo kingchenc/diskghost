@@ -370,6 +370,8 @@ fn a_place_leads_nowhere_else() {
     let file = PlanFile {
         place: place("", None),
         modified: 1,
+        frees: None,
+        copy: None,
         why: None,
     };
     assert_eq!(file.seen(Path::new("x")), None);

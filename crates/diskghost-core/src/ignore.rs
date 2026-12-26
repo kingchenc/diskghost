@@ -247,6 +247,18 @@ impl IgnoreList {
         done
     }
 
+    /// A list of patterns alone, as they are.
+    pub(crate) fn of_patterns(patterns: &[String]) -> IgnoreList {
+        let entry = |p: &String| Ignored {
+            kind: IgnoredKind::Pattern,
+            what: p.clone(),
+            own: None,
+        };
+        IgnoreList {
+            entries: patterns.iter().map(entry).collect(),
+        }
+    }
+
     pub fn entries(&self) -> &[Ignored] {
         &self.entries
     }
@@ -332,6 +344,11 @@ impl Ignoring {
     /// Whether `path` is on the list, or below a folder that is.
     fn on_it(&self, path: &Path) -> bool {
         !self.paths.is_empty() && path.ancestors().any(|a| self.paths.is_match(a))
+    }
+
+    /// Whether `path` itself is on the list; not whether a folder above it is.
+    pub(crate) fn names(&self, path: &Path) -> bool {
+        self.all.is_match(path) || path.file_name().is_some_and(|n| self.all.is_match(n))
     }
 
     /// Whether a search of the one of `roots` that `path` is below would leave it

@@ -24,7 +24,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -211,6 +211,8 @@ pub enum Stays {
     KeepIn,
     /// It is on another drive than the one that stays: it may be a backup.
     OtherDrive,
+    /// It was left switched off when the plan was looked at.
+    Off,
 }
 
 /// One of the files of a group.
@@ -222,6 +224,13 @@ pub struct PlanFile {
     /// JavaScript has no whole numbers that long.
     #[serde(with = "as_text")]
     pub modified: u64,
+    /// The space that comes free once it goes with all its names in the group:
+    /// nothing where it has one elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frees: Option<u64>,
+    /// Files of a group with the same number are names of one file (hard links).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Stays>,
 }
@@ -369,8 +378,22 @@ impl Plan {
         })
     }
 
+    /// Where the next line begins.
+    pub(crate) fn at(&mut self) -> Result<u64, PlanError> {
+        let at = self.lines.stream_position();
+        at.map_err(|e| failed("cannot read the plan", e))
+    }
+
     /// The next group; nothing after the last one.
     pub fn next_group(&mut self) -> Result<Option<PlanGroup>, PlanError> {
+        let group = self.next_line()?.map(serde_json::from_str);
+        group
+            .transpose()
+            .map_err(|e| failed("cannot read the plan", e))
+    }
+
+    /// The line of the next group; nothing after the last one.
+    pub(crate) fn next_line(&mut self) -> Result<Option<&str>, PlanError> {
         if self.end.is_some() {
             return Ok(None);
         }
@@ -388,7 +411,7 @@ impl Plan {
             self.end = Some(serde_json::from_str(line).map_err(|e| bad(&e))?);
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(line).map_err(|e| bad(&e))?))
+        Ok(Some(line))
     }
 
     /// Its last line, once that was read: without it the plan is not whole.
@@ -495,21 +518,12 @@ fn write_watched(
     let roots = own_roots(roots)?;
     let mut search = Search::new(&roots, opts)?;
     search.at_once = at_once;
-    let out = File::create_new(file).map_err(|e| failed(file.display(), e))?;
+    let mut out = Writer::new(file, 0)?;
     let own = std::fs::canonicalize(file).map_err(|e| failed(file.display(), e))?;
     let classes = search.walk(&roots, &own, progress);
     let made = SystemTime::now().duration_since(UNIX_EPOCH);
     let made = made.unwrap_or_default();
-    let mut out = Writer {
-        out: BufWriter::new(out),
-        file,
-        end: PlanEnd {
-            end: true,
-            skipped: search.skipped,
-            ..PlanEnd::default()
-        },
-        other_drive: 0,
-    };
+    out.end.skipped = search.skipped;
     let head = PlanHead {
         diskghost_plan: FORM,
         id: new_id(made.as_secs(), made.subsec_nanos()),
@@ -544,13 +558,11 @@ fn write_watched(
         };
         search.compare(classes, &how, &mut out, between)?;
     }
-    if !progress.cancelled() {
-        let end = out.end;
-        out.line(&end)?;
+    if progress.cancelled() {
+        out.sync()?;
+    } else {
+        out.close()?;
     }
-    out.flush()?;
-    let synced = out.out.get_ref().sync_all();
-    synced.map_err(|e| failed(file.display(), e))?;
     Ok(PlanSummary {
         file: file.to_path_buf(),
         id: head.id,
@@ -566,7 +578,7 @@ fn write_watched(
 }
 
 /// A name for a plan: when it was made, and something no other has.
-fn new_id(secs: u64, nanos: u32) -> String {
+pub(crate) fn new_id(secs: u64, nanos: u32) -> String {
     let when = format_timestamp(secs);
     let when: String = when.chars().filter(char::is_ascii_digit).collect();
     format!("{when}-{:07x}", nanos ^ std::process::id().rotate_left(12))
@@ -602,7 +614,7 @@ impl At {
     }
 }
 
-struct Writer<'a> {
+pub(crate) struct Writer<'a> {
     out: BufWriter<File>,
     file: &'a Path,
     end: PlanEnd,
@@ -610,7 +622,36 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn line(&mut self, what: &impl Serialize) -> Result<(), PlanError> {
+    /// A new plan; `file` must not be there yet.
+    pub(crate) fn new(file: &Path, skipped: u64) -> Result<Writer<'_>, PlanError> {
+        let out = File::create_new(file).map_err(|e| failed(file.display(), e))?;
+        Ok(Writer {
+            out: BufWriter::new(out),
+            file,
+            end: PlanEnd {
+                end: true,
+                skipped,
+                ..PlanEnd::default()
+            },
+            other_drive: 0,
+        })
+    }
+
+    /// Write the last line: the plan is whole.
+    pub(crate) fn close(&mut self) -> Result<PlanEnd, PlanError> {
+        let end = self.end;
+        self.line(&end)?;
+        self.sync()?;
+        Ok(end)
+    }
+
+    fn sync(&mut self) -> Result<(), PlanError> {
+        self.flush()?;
+        let synced = self.out.get_ref().sync_all();
+        synced.map_err(|e| failed(self.file.display(), e))
+    }
+
+    pub(crate) fn line(&mut self, what: &impl Serialize) -> Result<(), PlanError> {
         let done = serde_json::to_writer(&mut self.out, what).map_err(std::io::Error::from);
         let done = done.and_then(|()| self.out.write_all(b"\n"));
         done.map_err(|e| failed(self.file.display(), e))
@@ -621,7 +662,7 @@ impl Writer<'_> {
         done.map_err(|e| failed(self.file.display(), e))
     }
 
-    fn group(&mut self, group: &PlanGroup) -> Result<(), PlanError> {
+    pub(crate) fn group(&mut self, group: &PlanGroup) -> Result<(), PlanError> {
         self.line(group)?;
         self.end.groups += 1;
         self.end.remove += group.remove.len() as u64;
@@ -938,18 +979,20 @@ impl<'a> Search<'a> {
             .filter(|(_, n)| kept_in.is_none_or(|at| below(at, n)))
             .min_by_key(rank)?;
         let in_there = |c: &Copy| kept_in.is_some_and(|at| c.names.iter().any(|n| below(at, n)));
-        let file = |c: &Copy, n: &Name, why| {
-            let f = folder(n);
+        let file = |i: usize, n: &Name, why| {
+            let (f, c) = (folder(n), &group.copies[i]);
             PlanFile {
                 place: Place::new(f.volume, &f.below.join(&*n.name), shown(n)),
                 modified: c.facts.modified,
+                frees: Some(c.frees()),
+                copy: (c.names.len() > 1).then_some(i as u32),
                 why,
             }
         };
         let own = &group.copies[chosen];
-        let mut keep = vec![file(own, best, None)];
+        let mut keep = vec![file(chosen, best, None)];
         let others = own.names.iter().filter(|n| !std::ptr::eq(*n, best));
-        keep.extend(others.map(|n| file(own, n, Some(Stays::SameFile))));
+        keep.extend(others.map(|n| file(chosen, n, Some(Stays::SameFile))));
         let (mut remove, mut saves) = (Vec::new(), 0u64);
         for (i, c) in group.copies.iter().enumerate() {
             if i == chosen {
@@ -965,10 +1008,10 @@ impl<'a> Search<'a> {
                 Stays::OtherDrive
             } else {
                 saves = saves.saturating_add(c.frees());
-                remove.extend(c.names.iter().map(|n| file(c, n, None)));
+                remove.extend(c.names.iter().map(|n| file(i, n, None)));
                 continue;
             };
-            keep.extend(c.names.iter().map(|n| file(c, n, Some(why))));
+            keep.extend(c.names.iter().map(|n| file(i, n, Some(why))));
         }
         let elsewhere = keep.iter().any(|f| f.why == Some(Stays::OtherDrive));
         (!remove.is_empty() || elsewhere).then(|| PlanGroup {
