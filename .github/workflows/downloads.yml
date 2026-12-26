@@ -1,0 +1,35 @@
+name: Count downloads
+
+# The number on the downloads badge: GitHub and crates.io together, which no
+# ready badge has. Written once a day into a branch of its own, `badges`, so
+# that main has no commits by it.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write # the branch `badges`
+
+concurrency: downloads
+
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Count, and write it down where it changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: repos/${{ github.repository }}/contents/downloads.json
+        run: |
+          node .github/downloads.mjs > new.json
+          cat new.json
+          gh api "$FILE?ref=badges" > old.json
+          if [ "$(jq -r .content old.json | base64 -d)" = "$(cat new.json)" ]; then
+            echo "the same as before"
+            exit 0
+          fi
+          gh api -X PUT "$FILE" -f branch=badges -f message="Downloads: $(jq -r .message new.json)" \
+            -f content="$(base64 -w0 new.json)" -f sha="$(jq -r .sha old.json)" --jq .commit.sha
