@@ -7,7 +7,7 @@ name = "diskghost-gui"
 version = "0.14.0"
 edition = "2021"
 # The lowest that builds it; CI builds with exactly this one.
-rust-version = "1.88"
+rust-version = "1.94"
 license = "MIT"
 authors = ["kingchenc"]
 description = "Diskghost, the desktop app: see what fills a disk, find duplicates, compare scans."
@@ -37,11 +37,11 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
+tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2.9"
 diskghost-core = { path = "../../crates/diskghost-core", version = "=0.14.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

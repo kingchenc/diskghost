@@ -70,7 +70,7 @@ diskghost scan .
 <details>
 <summary><b>What is needed with Rust, more files, and how to check a download</b></summary>
 
-- The CLI needs Rust 1.87 and a C compiler, the GUI Rust 1.88.
+- The CLI needs Rust 1.87 and a C compiler, the GUI Rust 1.94.
 - On Debian and Ubuntu the GUI also needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `librsvg2-dev`.
 - The GUI from crates.io is the bare program: no entry in the start menu, and no command line with it.
 - For all users of a Windows PC there is `Diskghost_…_x64_en-US.msi`.
