@@ -211,7 +211,13 @@ fn every_tool_answers_and_leaves_all_as_it_is() {
     assert!(gone.unwrap_err().contains("in the scan of"));
     used("look_into_folder");
 
+    let folders = c.done(
+        "find_files",
+        json!({"pattern": "cop", "job": job, "only": "folders"}),
+    );
+    assert_eq!(paths(&folders["hits"]), std::slice::from_ref(&copies));
     // By the scan, by the folder, and by what is remembered: all the same, page by page.
+    // By the folder each page is a scan of its own: the one above may be gone after that.
     for place in [
         json!({"job": job}),
         json!({"path": at(&root)}),
@@ -242,11 +248,6 @@ fn every_tool_answers_and_leaves_all_as_it_is() {
         let want: Vec<_> = want.iter().filter(|p| p.ends_with(".txt")).collect();
         assert_eq!(all.iter().collect::<Vec<_>>(), want, "{place}");
     }
-    let folders = c.done(
-        "find_files",
-        json!({"pattern": "cop", "job": job, "only": "folders"}),
-    );
-    assert_eq!(paths(&folders["hits"]), std::slice::from_ref(&copies));
     used("find_files");
 
     let ask = json!({"path": at(&root), "min_bytes": 1, "limit": 2});
