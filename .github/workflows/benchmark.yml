@@ -71,7 +71,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-    steps:
+    steps: &measure
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.BRANCH }}
@@ -87,10 +87,49 @@ jobs:
           name: measured-${{ matrix.system }}
           path: ${{ matrix.system }}.json
 
+  # GitHub gives a job up when no machine takes it within 15 minutes, which happens with
+  # macOS. What is missing gets a second chance, whatever it was.
+  missing:
+    name: What is missing?
+    needs: [look, measure]
+    if: ${{ !cancelled() && needs.look.outputs.needed == 'true' && needs.measure.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      systems: ${{ steps.missing.outputs.systems }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: measured-*
+          path: loaded
+      - id: missing
+        run: |
+          mkdir -p loaded
+          all='[{"system":"linux","on":"ubuntu-latest"},{"system":"windows","on":"windows-latest"},{"system":"macos","on":"macos-latest"}]'
+          there=$(find loaded -name '*.json' -printf '%f\n' | jq -Rsc 'split("\n")')
+          left=$(jq -c --argjson there "$there" 'map(select(.system + ".json" | IN($there[]) | not))' <<<"$all")
+          echo "$left"
+          echo "systems=$left" >> "$GITHUB_OUTPUT"
+
+  measure-again:
+    name: Measure on ${{ matrix.system }}, second try
+    needs: missing
+    if: ${{ !cancelled() && needs.missing.result == 'success' && needs.missing.outputs.systems != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.missing.outputs.systems) }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps: *measure
+
   # Runs no program of others: what they said is data here.
   write:
     name: Write the result down
-    needs: [look, measure]
+    needs: [look, measure, measure-again]
     if: ${{ !cancelled() && needs.look.outputs.needed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

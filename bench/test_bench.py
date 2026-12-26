@@ -210,7 +210,7 @@ class Whole(unittest.TestCase):
         root.mkdir()
         write.write(root, DEFINED, self.plan, {"linux": self.raw})
         said = (root / "README.md").read_text(encoding="utf-8")
-        self.assertIn("Windows: the whole measurement broke off", said)
+        self.assertIn("Windows: no machine of GitHub's was to be had, or it broke off", said)
         with self.assertRaises(SystemExit):
             write.write(root, DEFINED, self.plan, {})
         self.assertTrue((root / "result/result.json").exists())
@@ -241,6 +241,7 @@ class Said(unittest.TestCase):
         for bad in ("|", "<", "[", "@", "`", "\n", "://"):
             self.assertNotIn(bad, said)
         self.assertEqual(write.words(None), "unknown")
+        self.assertEqual(write.words("CPU @ 2 GHz, x86_64 & more_"), "CPU &#64; 2 GHz, x86_64 &#38; more&#95;")
         self.assertEqual([write.number(v) for v in (float("nan"), "5", True, -1)], [None] * 4)
 
     def test_numbers_in_words(self):

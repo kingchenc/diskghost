@@ -53,9 +53,8 @@ def words(text, most=300):
     """What a machine or a program said, as nothing but words in a line of a table."""
     text = " ".join(str(text if text not in (None, "") else UNKNOWN).split())[:most]
     text = "".join(c for c in text if c.isprintable())
-    for c in "\\`*_{}[]<>|#~":
-        text = text.replace(c, f"&#{ord(c)};")
-    return text.replace("@", "&#64;").replace("://", "&#58;//")
+    text = re.sub(r"[\\`*{}\[\]<>|~&@]|(?<!\w)[_#]|[_#](?!\w)", lambda c: f"&#{ord(c[0])};", text)
+    return text.replace("://", "&#58;//")
 
 
 def number(v):
@@ -408,7 +407,7 @@ def page(root, result, defined, drawn, past):
             f"> - {called(k, defined)} {words(v)} on {SYSTEMS[s]} ({where.lower()}): {words(why)}"
             for k, v, s, where, why in broken
         ]
-        lines += [f"> - {s}: the whole measurement broke off, nothing of it is known." for s in gone]
+        lines += [f"> - {s}: no machine of GitHub's was to be had, or it broke off, twice." for s in gone]
         out.append("> [!NOTE]\n> **Needs update** - these did not run, the others went on:\n" + "\n".join(lines))
 
     out += [
