@@ -297,3 +297,53 @@ class Said(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+class Slow(unittest.TestCase):
+    """One that stays below the limit of a single run each time, and still takes too long."""
+
+    def measure(self, share, whole):
+        slow = "import sys, time\ntime.sleep(0 if '--version' in sys.argv else float(sys.argv[1]))\nprint(7)\n"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            d = Path(d).resolve()
+            (d / "slow.py").write_text(slow, encoding="utf-8")
+
+            def load(key, program, release, into):
+                into.mkdir(exist_ok=True)
+                windows = os.name == "nt"
+                out = into / (f"{program}.cmd" if windows else program)
+                head, rest = ("@", "%*") if windows else ("#!/bin/sh\nexec ", '"$@"')
+                wait = 1.2 if program == "gdu" else 0
+                out.write_text(f'{head}"{sys.executable}" "{d / "slow.py"}" {wait} {rest}\n')
+                out.chmod(0o755)
+                return out, "ab"
+
+            two = {"usage": [{"id": k, "program": k, "args": ["{folder}"], "reads": "first_number"} for k in ("gdu", "dua")]}
+            plan = {"programs": {k: v for k, v in plan_with()["programs"].items() if k in ("gdu", "dua")}}
+            kept = measure.SETS, measure.SHARE, measure.WHOLE
+            measure.SETS, measure.SHARE, measure.WHOLE = measure.SETS[:1], share, whole
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return measure.measure({**DEFINED, **two}, plan, d / "run", True, load)
+            finally:
+                measure.SETS, measure.SHARE, measure.WHOLE = kept
+
+    def test_one_that_uses_up_its_share_is_noted_and_the_others_stay(self):
+        raw = self.measure(share=3, whole=3600)
+        failed = {n["task"]: n["failed"] for n in raw["notes"] if "failed" in n}
+        self.assertEqual(list(failed), ["gdu"])
+        self.assertIn("too slow: its runs over this folder took more than 3 seconds", failed["gdu"])
+        self.assertEqual([(r["task"], len(r["seconds"])) for r in raw["runs"]], [("dua", 2)])
+
+    def test_when_all_the_time_is_gone_a_result_is_there(self):
+        raw = self.measure(share=300, whole=0)
+        self.assertEqual({n["task"] for n in raw["notes"] if "no time was left" in n.get("failed", "")}, {"gdu", "dua"})
+        self.assertEqual(raw["runs"], [])
+        self.assertTrue(raw["machine"]["cores"])
+
+    def test_all_of_it_ends_well_inside_the_time_of_the_job(self):
+        flow = (Path(__file__).parents[1] / ".github/workflows/benchmark.yml").read_text(encoding="utf-8")
+        jobs = [int(m) for m in re.findall(r"timeout-minutes: (\d+)", flow)]
+        self.assertEqual(jobs.count(90), 2)
+        self.assertLessEqual(measure.WHOLE + measure.TIME_LIMIT, 70 * 60)
+        self.assertRegex(flow, r"(?m)^cache-mode: none$")
+
+

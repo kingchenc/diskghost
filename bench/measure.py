@@ -31,7 +31,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SYSTEM = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}[platform.system()]
 WINDOWS = SYSTEM == "windows"
+# Seconds: for one run, for all runs of one program over one folder, and for everything.
+# The last is well inside the time the job has: what was measured is always written.
 TIME_LIMIT = 180
+SHARE = 300
+WHOLE = 3600
 MB = 1 << 20
 
 
@@ -319,8 +323,9 @@ def stop(p):
     p.kill()
 
 
-def run(command, env, out):
+def run(command, env, out, limit=None):
     """One run: seconds, most memory at once in bytes, what it said."""
+    limit = TIME_LIMIT if limit is None else limit
     said, wrong = out / "said", out / "wrong"
     measured = out / "memory"
     whole = [str(c) for c in command]
@@ -338,13 +343,13 @@ def run(command, env, out):
         except OSError as why:
             raise Failed(f"it does not start: {why}") from why
         # Not by `wait(timeout=...)`: that only looks every 50 milliseconds.
-        late = threading.Timer(TIME_LIMIT, stop, (p,))
+        late = threading.Timer(limit, stop, (p,))
         late.start()
         code = p.wait()
         seconds = time.perf_counter() - began
         late.cancel()
-    if seconds >= TIME_LIMIT:
-        raise Failed(f"it was not done after {TIME_LIMIT} seconds")
+    if seconds >= limit:
+        raise Failed(f"it was not done after {limit:.0f} seconds")
     if code:
         words = wrong.read_text(encoding="utf-8", errors="replace").strip()
         words = words or said.read_text(encoding="utf-8", errors="replace").strip()
@@ -559,7 +564,37 @@ def machine(folder):
 # ------------------------------ all of it ------------------------------
 
 
+class Clock:
+    """How long a program may still run: none uses up the time of the others."""
+
+    def __init__(self):
+        self.end = time.monotonic() + WHOLE
+        self.used = {}
+
+    def over(self):
+        return time.monotonic() >= self.end
+
+    def run(self, of, command, env, out):
+        used = self.used.get(of, 0)
+        if self.over():
+            raise Failed(f"no time was left for it: all of it may take {WHOLE // 60} minutes")
+        if used >= SHARE:
+            raise Failed(f"it is too slow: its runs over this folder took more than {SHARE} seconds")
+        limit = min(TIME_LIMIT, SHARE - used, self.end - time.monotonic())
+        began = time.monotonic()
+        try:
+            return run(command, env, out, limit)
+        except Failed as e:
+            if limit < TIME_LIMIT and time.monotonic() - began >= limit:
+                self.used[of] = SHARE
+                return self.run(of, command, env, out)
+            raise e
+        finally:
+            self.used[of] = max(self.used.get(of, 0), used + time.monotonic() - began)
+
+
 def measure(defined, plan, base, small, load=load):
+    clock = Clock()
     began = datetime.datetime.now(datetime.timezone.utc)
     result = {
         "system": SYSTEM,
@@ -616,11 +651,11 @@ def measure(defined, plan, base, small, load=load):
                         before = key.endswith("-before")
                         tasks.append((task["id"] + "-before" * before, task, ready[key]))
 
-            def once(task, program):
+            def once(key, task, program):
                 (out / "found").unlink(missing_ok=True)
                 fill = {"folder": place.root / name, "out": out / "found"}
                 command = [program, *(a.format(**fill) for a in task["args"])]
-                seconds, memory, said = run(command, env, out)
+                seconds, memory, said = clock.run((name, key), command, env, out)
                 if "{out}" in task["args"]:
                     try:
                         said = (out / "found").read_text(encoding="utf-8", errors="replace")
@@ -632,7 +667,7 @@ def measure(defined, plan, base, small, load=load):
             running = []
             for key, task, program in tasks:
                 try:
-                    said = once(task, program)[2]
+                    said = once(key, task, program)[2]
                     try:
                         wrong = READS[task["reads"]](said, known)
                     except Failed:
@@ -656,14 +691,20 @@ def measure(defined, plan, base, small, load=load):
                     # By turns, and each round begins with another one.
                     at = i % max(len(running), 1)
                     for key, task, program in running[at:] + running[:at]:
-                        if key not in seen:
+                        if key not in seen or (clock.over() and seen[key]["seconds"]):
                             continue
+                        if mode == "cold" and place.cold is None:
+                            try:
+                                place.forget()
+                            except Exception as e:
+                                place.cold = f"not to the end: {e}"[:300]
+                        if mode == "cold" and place.cold is not None:
+                            break
                         try:
                             if mode == "cold":
-                                place.forget()
                                 # Its own file is in memory again: not that is measured.
-                                run([program, "--version"], env, out)
-                            seconds, memory, _ = once(task, program)
+                                run([program, "--version"], env, out, 30)
+                            seconds, memory, _ = once(key, task, program)
                         except Exception as e:
                             why = f"in a {mode} run: {e}"[:300]
                             result["notes"].append({"set": name, "task": key, "failed": why})
@@ -671,7 +712,11 @@ def measure(defined, plan, base, small, load=load):
                             continue
                         seen[key]["seconds"].append(round(seconds, 5))
                         seen[key]["memory"].append(memory)
+                # One that failed is not tried in another way.
+                running = [r for r in running if r[0] in seen]
                 for key, got in seen.items():
+                    if not got["seconds"]:
+                        continue
                     result["runs"].append({"set": name, "mode": mode, "task": key, **got})
                     print(f"  {mode:4} {key:20} {statistics.median(got['seconds']):.3f} s", flush=True)
         result["cold"] = place.cold or "ok"
