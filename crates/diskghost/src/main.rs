@@ -252,6 +252,7 @@ impl WalkArgs {
             mft: self.mft,
             network: self.network,
             one_file_system: self.one_file_system,
+            ..Options::default()
         }
     }
 }

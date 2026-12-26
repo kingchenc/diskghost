@@ -10,6 +10,7 @@ use diskghost_core::{
     diff, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport, DirSize,
     DupGroup, FileStats, HashCache, NotEntered, Options, Progress, ReclaimAction, ReclaimReport,
     RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot, HASH_SAVE_INTERVAL,
+    PROGRAM_LISTS,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -99,6 +100,8 @@ struct WalkOpts {
     threads: Option<usize>,
     /// Read the NTFS Master File Table (needs administrator rights).
     mft: bool,
+    /// Leave out what belongs to installed programs and games.
+    skip_programs: bool,
 }
 
 impl WalkOpts {
@@ -109,6 +112,7 @@ impl WalkOpts {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            skip_programs: self.skip_programs,
             // Network drives on the way are named, not read: the user scans one
             // by choosing it.
             ..Options::default()
@@ -765,6 +769,13 @@ fn is_elevated() -> bool {
     }
 }
 
+/// What tells programs and games from the user's own files, for the page to mark
+/// them by.
+#[tauri::command]
+fn program_lists() -> &'static str {
+    PROGRAM_LISTS
+}
+
 /// The app's version, for the title bar.
 #[tauri::command]
 fn app_version() -> &'static str {
@@ -896,6 +907,7 @@ fn main() {
             load_settings,
             save_settings,
             app_version,
+            program_lists,
             is_elevated
         ])
         .run(tauri::generate_context!())

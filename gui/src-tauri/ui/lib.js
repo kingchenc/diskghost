@@ -269,14 +269,15 @@
     diskimage: "iso img vhd vhdx vmdk vdi qcow2 dmg wim esd",
     document: "pdf doc docx xls xlsx ppt pptx odt ods odp rtf txt md csv epub",
     code: "js mjs cjs ts tsx jsx py rs go java kt c cc cpp h hpp cs php rb swift dart lua json xml yaml yml toml html htm css scss sql sh ps1 bat cmd vue map",
-    program: "exe dll sys msi msix so dylib lib a jar apk appx pdb node",
-    gamedata: "pak uasset ubulk utoc ucas vpk bsa ba2 unity3d assets resource bundle forge",
     database: "db sqlite sqlite3 mdb accdb mdf ldf ndf",
   };
   const EXT_CATEGORY = new Map();
-  for (const [cat, list] of Object.entries(CATEGORY_EXTS)) {
-    for (const ext of list.split(" ")) EXT_CATEGORY.set(ext, cat);
+  function addCategories(lists) {
+    for (const [cat, list] of Object.entries(lists)) {
+      for (const ext of list.split(" ")) EXT_CATEGORY.set(ext, cat);
+    }
   }
+  addCategories(CATEGORY_EXTS);
   function categoryOf(ext) {
     return EXT_CATEGORY.get(String(ext).toLowerCase()) || "other";
   }
@@ -308,35 +309,34 @@
     return `${short(lo)} – ${short(hi)}`;
   }
 
-  // Folders whose files belong to installed programs and games: duplicates in
-  // there are on purpose (each game ships its own copy of a DLL, a game keeps
-  // two copies of a sound bank) and deleting one breaks the program.
-  const PROTECTED_DIRS = new Set([
-    "steamapps", "program files", "program files (x86)", "programdata", "windows", "windowsapps",
-    "xboxgames", "wpsystem", "epic games", "riot games", "battle.net", "ubisoft", "ubisoft game launcher",
-    "ea games", "electronic arts", "origin games", "gog galaxy", "gog games", "rockstar games",
-    "roberts space industries", "bluestacks", "appdata", "node_modules", "site-packages", ".venv", "venv", ".git",
-  ]);
-  const PROTECTED_EXTS = new Set(["pck", "cab", "sld", "bk2", "bik", "vtf", "mdl", "pdb", "ttf", "otf"]);
-
-  // Whether `path` is part of an installed program or game (by folder or by
-  // file type) rather than one of the user's own files.
-  function isProtectedPath(path) {
-    const parts = String(path).split(/[\\/]+/);
-    const name = parts[parts.length - 1] || "";
-    const ext = (name.match(/\.([^.]+)$/) || [])[1] || "";
-    const cat = categoryOf(ext);
-    if (cat === "program" || cat === "gamedata" || PROTECTED_EXTS.has(ext.toLowerCase())) return true;
-    return parts.slice(0, -1).some((p) => PROTECTED_DIRS.has(p.toLowerCase()));
+  // What belongs to installed programs and games: duplicates in there are on
+  // purpose (each game ships its own copy of a DLL, a game keeps two copies of
+  // a sound bank) and deleting one breaks the program. The lists are the
+  // backend's own (programs.json), told once at the start.
+  let programs = null;
+  function setPrograms(lists) {
+    addCategories({ program: lists.program, gamedata: lists.gamedata });
+    programs = {
+      folders: new Set(lists.folders),
+      endings: new Set(lists.endings),
+      places: lists.places.map((p) => p.slice(1).split("/")),
+      files: new Set([lists.program, lists.gamedata, lists.more].join(" ").split(" ")),
+    };
   }
 
-  // The same protection as exclude patterns, so a duplicate search does not
-  // even read program and game files: their folders as path components,
-  // their file types as `*.ext`.
-  function protectedExcludes() {
-    const exts = new Set(PROTECTED_EXTS);
-    for (const [ext, cat] of EXT_CATEGORY) if (cat === "program" || cat === "gamedata") exts.add(ext);
-    return [...PROTECTED_DIRS, ...[...exts].sort().map((e) => `*.${e}`)];
+  const endingOf = (name) => (name.match(/\.([^.]*)$/) || [])[1];
+
+  // Whether `path` is part of an installed program or game (by a folder or by
+  // file type) rather than one of the user's own files - as the backend has it.
+  function isProtectedPath(path) {
+    const lower = String(path).toLowerCase().split(/[\\/]+/);
+    if (programs.files.has(endingOf(lower.pop()))) return true;
+    if (lower.some((p) => programs.folders.has(p) || programs.endings.has(endingOf(p)))) return true;
+    // On a Mac what is in / is there too.
+    const names = String(path).replace(/^\/System\/Volumes\/Data(?=\/)/, "").split("/");
+    if (names.length < 3 || names.shift() !== "" || names[0] === "") return false;
+    names.pop();
+    return programs.places.some((at) => at.length <= names.length && at.every((n, i) => n === "*" || n === names[i]));
   }
 
   // Duplicate groups by the set of folders their copies sit in, so "these
@@ -434,6 +434,6 @@
     human, humanDelta, unmeasured, cutByDepth, notEnteredText, sizeText, countText, fmtMs, baseName, fmtDate, crumbs, squarify, deltaTint, changesByPath,
     pct, EXCLUDE_PRESETS, DEFAULT_SETTINGS, mergeSettings, activeExcludes, categoryOf,
     categorize, bucketLabel, jobsToStart, driveKey, mapItems, parentPath, isUnder, SETTINGS_VERSION,
-    isProtectedPath, folderSets, protectedExcludes, dropReclaimed,
+    setPrograms, isProtectedPath, folderSets, dropReclaimed,
   };
 });

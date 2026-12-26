@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use rayon::prelude::*;
 
 use crate::names::Known;
+use crate::programs::{is_program_file, is_program_folder};
 use crate::walk::Batch;
 use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
 
@@ -830,6 +831,14 @@ pub(crate) fn walk(
         for e in table.children(dir) {
             let p = path.join(e.name);
             if !glob.is_empty() && is_excluded(&glob, root, &p) {
+                continue;
+            }
+            let program = if e.is_dir {
+                is_program_folder
+            } else {
+                is_program_file
+            };
+            if opts.skip_programs && program(&p) {
                 continue;
             }
             if e.is_dir {

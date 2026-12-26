@@ -20,6 +20,7 @@ use std::sync::{mpsc, Mutex};
 
 use crate::bounds::{Bounds, Leads, NotEntered, Reason};
 use crate::names::Known;
+use crate::programs::{is_program_file, is_program_folder};
 use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
 use system::{Found, Kind, Volume};
 
@@ -85,6 +86,7 @@ struct Dir {
 struct Ctx<'a> {
     root: &'a Path,
     glob: globset::GlobSet,
+    skip_programs: bool,
     max_depth: Option<usize>,
     bounds: &'a Bounds,
     progress: &'a Progress,
@@ -176,6 +178,7 @@ fn walk_in(
     let ctx = Ctx {
         root,
         glob: build_globset(&opts.exclude),
+        skip_programs: opts.skip_programs,
         max_depth: opts.max_depth,
         bounds,
         progress,
@@ -272,6 +275,12 @@ fn list(
             b.skipped += 1;
             continue;
         };
+        if ctx.skip_programs
+            && (kind != Kind::File && is_program_folder(&path)
+                || kind != Kind::Dir && is_program_file(&path))
+        {
+            continue;
+        }
         let real = dir
             .real
             .as_ref()
@@ -886,6 +895,7 @@ mod tests {
         let ctx = Ctx {
             root: &d,
             glob: build_globset(&[]),
+            skip_programs: false,
             max_depth: None,
             bounds: &bounds,
             progress: &progress,

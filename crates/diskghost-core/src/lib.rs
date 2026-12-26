@@ -35,6 +35,7 @@ mod listing;
 mod mft;
 mod mounts;
 mod names;
+mod programs;
 mod snapshot;
 mod tree;
 mod walk;
@@ -46,6 +47,7 @@ pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
 pub use mounts::{mounts, Mount};
+pub use programs::{is_program, PROGRAM_LISTS};
 
 pub use snapshot::{
     diff, format_timestamp, DiffReport, DirDelta, FileDelta, Snapshot, SnapshotError,
@@ -94,6 +96,9 @@ pub struct Options {
     pub network: bool,
     /// Stay on the file system of the root, as `du -x` does.
     pub one_file_system: bool,
+    /// Leave out what belongs to installed programs and games below the root, as
+    /// [`is_program`] knows it.
+    pub skip_programs: bool,
 }
 
 /// Live progress + cancellation shared with a running scan / duplicate search.

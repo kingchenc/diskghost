@@ -5,6 +5,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const lib = require("./lib.js");
 
+// The backend's own lists, and the cases its own test has.
+const core = "../../../crates/diskghost-core/src/";
+lib.setPrograms(require(`${core}programs.json`));
+
 test("human formats bytes like the Rust side", () => {
   assert.equal(lib.human(0), "0 B");
   assert.equal(lib.human(1023), "1023 B");
@@ -270,18 +274,11 @@ test("isUnder respects separators and Windows case rules", () => {
 });
 
 test("isProtectedPath tells program and game files from the user's own", () => {
-  // By folder (any depth, any case) ...
-  assert.ok(lib.isProtectedPath("G:\\Steam\\steamapps\\common\\Patron\\Data\\Maps\\Map_16\\Forest.bmp"));
-  assert.ok(lib.isProtectedPath("C:\\Program Files\\App\\readme.txt"));
-  assert.ok(lib.isProtectedPath("G:\\Epic Games\\Games\\GTAV\\x64\\metadata.dat"));
-  assert.ok(lib.isProtectedPath("/home/me/proj/node_modules/a/index.js"));
-  // ... or by file type, wherever it sits.
-  assert.ok(lib.isProtectedPath("D:\\Downloads\\setup\\libcef.DLL"));
-  assert.ok(lib.isProtectedPath("D:\\Stuff\\sound.pck"));
-  // The user's own files are not.
-  assert.ok(!lib.isProtectedPath("D:\\Photos\\2024\\IMG_0001.jpg"));
-  assert.ok(!lib.isProtectedPath("C:\\Users\\me\\Videos\\clip.mp4"));
-  assert.ok(!lib.isProtectedPath("/home/me/Documents/report.pdf"));
+  const cases = require(`${core}programs.test.json`);
+  for (const p of cases.theirs) assert.ok(lib.isProtectedPath(p), p);
+  for (const p of cases.own) assert.ok(!lib.isProtectedPath(p), p);
+  assert.equal(lib.categoryOf("DLL"), "program");
+  assert.equal(lib.categoryOf("pak"), "gamedata");
 });
 
 test("folderSets groups duplicates by the folders their copies are in", () => {
@@ -300,15 +297,7 @@ test("folderSets groups duplicates by the folders their copies are in", () => {
   assert.deepEqual(lib.folderSets([]), []);
 });
 
-test("protectedExcludes covers the protected folders and program file types", () => {
-  const ex = lib.protectedExcludes();
-  assert.ok(ex.includes("steamapps"));
-  assert.ok(ex.includes("program files"));
-  assert.ok(ex.includes("*.dll"));
-  assert.ok(ex.includes("*.pak"));
-  assert.ok(ex.includes("*.pck"));
-  assert.ok(!ex.includes("*.jpg"));
-  assert.equal(new Set(ex).size, ex.length);
+test("a chosen engine is kept", () => {
   assert.equal(lib.mergeSettings({ engine: "mft" }).engine, "mft");
 });
 
