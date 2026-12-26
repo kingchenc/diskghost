@@ -314,7 +314,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 
 ## How it works
 
-- **Scan**: many folders are read at once, and sizes come from the folder listings; ordinary files are never opened. So a folder of Windows itself, scanned alone, can show more than it takes: a file that Windows packed under its name in another folder still has its old size in this one. A scan of the whole drive counts it right, and `diskghost du` asks each file. The whole tree stays in memory, so clicking through it is instant.
+- **Scan**: many folders are read at once, and sizes come from the folder listings; ordinary files are never opened. So a folder of Windows itself, scanned alone, can show more than it takes: a file that Windows packed under its name in another folder still has its old size in this one. A scan that meets both names counts it right, as one of the whole drive does, and so does the file table (`--mft`). The whole tree stays in memory, so clicking through it is instant.
 - **Duplicates**: only files of the same length are looked at. First both ends are compared, then whatever still looks alike is read whole and compared by its BLAKE3 hash. A small file is read whole at once: opening it again would take longer.
 - **Remembered drives**: one compressed file a drive. What is new is put beside it and worked in now and then, so a small scan writes little.
 - **Kept scans**: every folder and file, compressed to about 8 bytes a file. Two of them are compared in one pass without unpacking them.
