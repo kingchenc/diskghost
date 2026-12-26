@@ -2,311 +2,235 @@
   <img src="https://raw.githubusercontent.com/kingchenc/diskghost/main/assets/banner.png" alt="Diskghost: your disk is haunted. Hunt the space eaters, bust the duplicates." width="100%">
 </h1>
 
-<p align="center"><b>Fast disk-usage &amp; duplicate finder, written in Rust.</b><br>
-Find where your space went, hunt down byte-identical duplicates, and reclaim the space — from a CLI, a JSON API for agents, or a modern desktop app.</p>
+<p align="center">
+  <a href="https://github.com/kingchenc/diskghost/releases/latest"><img src="https://img.shields.io/github/v/release/kingchenc/diskghost?label=release&color=a06bff" alt="Latest release"></a>
+  <a href="https://github.com/kingchenc/diskghost/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kingchenc/diskghost/ci.yml?branch=main&label=tests" alt="Tests"></a>
+  <a href="https://github.com/kingchenc/diskghost/releases"><img src="https://img.shields.io/github/downloads/kingchenc/diskghost/total?color=5b95ff" alt="Downloads"></a>
+  <a href="https://github.com/kingchenc/diskghost/blob/main/LICENSE"><img src="https://img.shields.io/github/license/kingchenc/diskghost?color=2fb8c5" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <b>Diskghost shows what fills your disk, finds duplicate files and gives you the space back.</b><br>
+  A desktop app and a command line for Windows, macOS and Linux. Everything stays on your computer.
+</p>
+
+<p align="center">
+  <a href="#download">Download</a> · <a href="#the-app">The app</a> · <a href="#the-command-line">The command line</a> · <a href="#for-scripts-and-ai-agents">For scripts and AI agents</a> · <a href="#how-it-works">How it works</a>
+</p>
 
 ---
 
-## Features
+## What it does
 
-- **Parallel scan** — total size, biggest sub-folders and biggest files,
-  files-directly-in-root, and a count of unreadable/skipped entries. Also
-  reports the drive's **free / total space** and how long the scan took. Sizes
-  come straight from the directory listing (no file is opened), every scan has
-  its own thread pool, and the tree is built while the walk is still running:
-  4.9 M files / 1.2 TB on an NVMe SSD in about 6 s.
-- **Correct, fast duplicate detection** — group by size → open every
-  candidate **once** (collapsing **hard links**, so `wasted` is real, and
-  hashing its first and last 16 KB) → full **BLAKE3** only for what still
-  matches; every step parallel per file, big files hashed on several threads.
-  An optional **hash cache** (`--cache`, automatic in the GUI) remembers hashes
-  by path, size and modification time: searching the same place again only
-  reads files that changed (a 461-group Steam library: 1.2 s → 0.1 s).
-- **Find by name** — `diskghost find iso D:\`: every file and folder whose name
-  holds a word, matches a glob or ends in something, over a whole drive in the
-  time of a scan — or, from a saved snapshot, in about a second without reading
-  the disk at all. Upper and lower case never count, in any alphabet.
-- **What `du` says** — `diskghost du <paths>`: the space set aside for folders and
-  files, the folders' own with it, a file with several names (hard links) counted
-  once — the figure of `du -s`. On Windows a folder is read in one go instead of
-  file by file, so the first run takes a fraction of the time `du` needs there.
-- **Reclaim duplicates** — delete, send to the **OS trash/recycle bin**, or
-  replace a copy with a **hard link**. Dry-run by default.
-- **Delete a file or folder** — `diskghost rm <path>`, permanently or to the OS
-  trash. Parallel unlink for speed, never follows symlinks (can't escape the
-  target), refuses a drive root, dry-run by default, reports how long it took.
-- **Scan options** — exclude globs (`node_modules`, `*.tmp`; case-insensitive
-  on Windows), max depth, follow-symlinks, `--threads` (2-4 suit a spinning
-  disk), `--mft`.
-- **NTFS MFT engine** (`--mft`, Windows, administrator) — reads the volume's
-  Master File Table in large parallel blocks and builds the tree straight from
-  its records instead of opening every folder. Measured on a system drive:
-  `C:\Users\me` 196 s → 37 s, all of C: (4.8 M files, 4.9 M folders) in about
-  30 s. On a SATA SSD with millions of files the table is bigger than the
-  folders and the normal walk can be quicker. Cloud placeholders and OneDrive
-  folders are sized and listed through Windows; without rights or NTFS it falls
-  back to the walk and says why.
-- **Live progress + cancel** — long scans report files/bytes and can be stopped;
-  a cancelled scan is clearly labelled as a partial result.
-- **One walk, whole tree** — the scan builds an in-memory tree, so the GUI
-  drills into any sub-folder and back up instantly, without touching the disk
-  again. Deleting from the GUI updates the tree in place.
-- **What grew since last time** — save a scan as a snapshot and compare a
-  later one against it: which folders grew or shrank, which are new, which are
-  gone, and **every file** that appeared, disappeared or changed size. Every
-  folder and file is recorded, sorted, front-coded and zstd-compressed (about
-  8 bytes per file: 42 MB for 4.9 M files), and two snapshots are compared in a
-  single streaming pass. The GUI keeps a history per scanned folder
-  automatically.
-- **Three faces, one Rust core**:
-  - a **CLI** with `--json` output for scripts and agents (headless);
-  - a **modern desktop GUI** (Tauri) with a dashboard per scan, several scans
-    side by side, drive overview, exclude templates and one-click reclaim.
+| | |
+|---|---|
+| 🗺️ **See what is big** | A map of your disk, the biggest folders and files, and what they are made of. |
+| ⚡ **Fast** | 4.9 million files on an NVMe SSD in about 6 seconds. |
+| 👯 **Find duplicates** | Files with the same content, whatever they are called. The app leaves programs and games alone. |
+| ♻️ **Get the space back** | To the recycle bin, for good, or replaced by a hard link. One copy always stays. |
+| 📈 **See what grew** | Every scan can be kept. Compare two of them, down to the single file. |
+| 🔎 **Find by name** | Search a whole drive, or a scan from last week without touching the disk. |
+| 📏 **Exact sizes** | The space folders really take, as `du` counts it. |
+| 🤖 **Made for scripts too** | Every command answers in JSON with `--json`. |
 
-## Install
+## Download
 
-The desktop app's installers bring the `diskghost` CLI along, so one install
-gives you both, and updating the app updates the CLI:
+Get the newest version from the **[releases page](https://github.com/kingchenc/diskghost/releases/latest)**:
 
-- **Windows setup (`*-setup.exe`)**: the CLI sits next to the app and its
-  folder goes on your user PATH (removed again on uninstall). Open a new
-  terminal and `diskghost` works.
-- **Windows MSI**: the same, installed for all users, on the system PATH.
-- **Linux `.deb` / `.rpm`**: `/usr/bin/diskghost`.
-- **macOS `.dmg`, AppImage**: inside the app bundle, not on the PATH; use one of
-  the ways below.
+| System | File |
+|---|---|
+| **Windows** | `Diskghost_…_x64-setup.exe` (just for you) or `Diskghost_…_x64_en-US.msi` (for all users) |
+| **macOS** | `Diskghost_…_aarch64.dmg` (Apple Silicon) or `Diskghost_…_x64.dmg` (Intel) |
+| **Linux** | `Diskghost_…_amd64.deb`, `Diskghost-….x86_64.rpm` or `Diskghost_…_amd64.AppImage` |
 
-The CLI on its own:
+The builds are not signed, so Windows and macOS may ask before the first start.
+
+The Windows, `.deb` and `.rpm` installers also bring the `diskghost` command. Open a new terminal and it works.
+
+<details>
+<summary><b>Only the command line</b></summary>
+
+Every release has the program on its own (`diskghost-…`) for Windows, macOS and Linux, on Intel and ARM, with a SHA-256 checksum beside it. Or build it with Rust:
 
 ```bash
-# Install the `diskghost` command globally, straight from GitHub (no crates.io):
 cargo install --git https://github.com/kingchenc/diskghost diskghost-cli
-
-# ...or from a local checkout:
-cargo install --path crates/diskghost-cli
-
-# ...or grab a prebuilt binary from the GitHub Releases page (Linux/macOS/Windows,
-# each with a SHA256 checksum + build-provenance attestation) — no toolchain needed.
 ```
 
-## CLI usage
+</details>
+
+<details>
+<summary><b>Check where a file was built</b></summary>
+
+Every program and installer carries a proof that it was built on GitHub from this repository:
 
 ```bash
-# Biggest sub-folders and files
-diskghost scan "C:\Users\me\Desktop" --top 20
+gh attestation verify <file> --repo kingchenc/diskghost
+```
 
-# Scan options (an invalid exclude glob is an error, never silently skipped)
-diskghost scan . --exclude node_modules --exclude "*.tmp" --follow-symlinks
+</details>
 
-# Read only 2 levels deep: faster, but folders below are not measured
-diskghost scan . --max-depth 2
+## The app
 
-# Find by name: a part of it, a glob for the whole name, or an ending
-diskghost find setup D:\
-diskghost find "*.iso" D:\ --min-mb 100
-diskghost find .log D:\ --ending --files
-diskghost find "src/*.rs" .                  # with a separator: held against the path
-diskghost find node_modules --in last.dgs --dirs --at "D:\Projects"   # in a snapshot, no disk read
+Drop folders onto the window, click a drive or press **Scan all drives**. Several scans run side by side.
 
-# What `du -s` says of each path; --each: the folders right below too
-diskghost du D:\Projects D:\Media --each
+- **The map**: click a block to go in, right-click to go up. Below it are the folders, the biggest files, the file types and the sizes.
+- **Duplicates**: filter them, choose what stays, try it as a dry run, then clean up. **Folder pairs** shows which folders share the same files.
+- **Since last scan**: after a scan you see what changed since the one before. Colours show what grew and what shrank.
+- **Exclude templates**: leave out build folders, caches and system files with one click.
+- **English and German**.
 
-# Duplicates (ignore anything under 5 MB)
+<details>
+<summary><b>Scan engines: Fast, Gentle and Ultra</b></summary>
+
+- **Fast** reads many folders at once. Right for SSDs.
+- **Gentle** reads few at once. Better for hard disks, network drives, or while you work.
+- **Ultra** (Windows, NTFS) reads the drive's file table instead of opening every folder. Windows asks once for administrator rights, for a small helper; the window itself never has them. Without rights, or on another file system, the normal scan runs and the app says why.
+
+</details>
+
+<details>
+<summary><b>What happens to programs and games</b></summary>
+
+Copies inside installed programs and games (Steam, Epic, Program Files, DLLs, game archives and so on) are there on purpose. They are hidden and not even read, unless you ask to see them. While they are hidden, none of them is ever removed.
+
+</details>
+
+## The command line
+
+```bash
+# What is big?
+diskghost scan "C:\Users\me"
+
+# Where are the duplicates? (from 5 MB up)
 diskghost dupes "D:\Media" --min-mb 5
 
-# Reclaim: dry-run first (default), then apply
-diskghost dupes "D:\Media" --min-mb 5 --reclaim trash          # shows what would happen
-diskghost dupes "D:\Media" --min-mb 5 --reclaim trash --apply  # actually acts
-#   --reclaim delete | trash | hardlink   (one file per group is always kept)
+# Find by name
+diskghost find "*.iso" D:\ --min-mb 100
 
-# Delete a file or folder — dry-run first (default), then apply
-diskghost rm "D:\old_project\target"            # shows how many files/dirs/bytes would go
-diskghost rm "D:\old_project\target" --apply    # permanently delete (files unlinked in parallel)
-diskghost rm "D:\old_project\target" --trash --apply   # send to the OS recycle bin instead
-#   never follows symlinks (can't escape the target); refuses a drive root
-
-# What grew since last time: save a snapshot, compare against it later
-diskghost scan "C:\Users\me" --save before.dgs
-diskghost scan "C:\Users\me" --since before.dgs          # scan + what grew/shrank/appeared/vanished, file by file
-diskghost scan "C:\Users\me" --since before.dgs --save after.dgs
-diskghost diff before.dgs after.dgs                      # compare two saved snapshots
-diskghost diff before.dgs after.dgs --at "C:\Users\me\Downloads"   # ...at a sub-folder
+# How much space does it really take?
+diskghost du D:\Projects D:\Media --each
 ```
 
-`--max-depth N` stops the walk N levels below the root (1 = only the
-root's own entries). Folders it cuts off are never shown as empty: one that
-was not read at all reads `?  … (not measured)`, one read only partly
-`≥ 1.2 GB` (a lower bound), and the totals carry `≥` too. Such a scan cannot
-be saved or compared (`--save` / `--since`), since every folder it skipped
-would look emptied. For exact numbers, scan without it.
-
-`find` lists the largest hits first, 100 unless `--top` says otherwise, and
-counts the rest. It takes the scan's options (`--exclude`, `--threads`, `--mft`
-…); of a snapshot `--exclude` leaves out what the scan had not. A snapshot saved
-by 0.8 or earlier only knows folders, and says so. It looks at names, never into
-files.
-
-`du` counts every path in one go: `allocated` is `du -s`, `apparent` is
-`du -s --apparent-size`, `length` the sum of a listing's lengths, where each
-name of a file counts. Links are counted (`links`), never followed, only a path
-given is. `shared` says that a file has names in two of the parts told apart, so
-it counts in one of them; `skipped` and `odd` say what could not be read or is
-no file, folder or link.
-
-A scheduled task (cron, Task Scheduler) that runs
-`diskghost scan <dir> --since last.dgs --save last.dgs --json` gives you a
-daily "what grew" report with nothing else to set up. Snapshots saved by
-0.8 and earlier (JSON, folders only) are still read; against those, only
-folder changes can be reported.
-
-### Headless / agent mode
-
-Add `--json` to any command for machine-readable output:
+**Nothing is deleted by accident:** `dupes --reclaim` and `rm` only show what they would do until you add `--apply`.
 
 ```bash
-diskghost scan . --json          # total_size, children, top_files, root_files, skipped, cancelled …
-diskghost scan . --save last.dgs --json    # ...plus "snapshot_saved": the file written
-diskghost find iso . --json      # files, dirs, file_bytes, hits [{path, kind, size}], not_listed, links; taken_at with --in
-diskghost du . --json        # paths [{allocated, apparent, length, files, dirs, links, odd, skipped, children}], shared
-diskghost dupes . --min-mb 10 --json   # {"groups": [...]}: duplicate groups with reclaimable bytes
-diskghost dupes . --reclaim trash --json   # ...plus "reclaim": removed, reclaimed, errors, dry_run
-diskghost scan . --since old.json --json   # the report plus a "diff" object (grown/shrunk/added/removed)
-diskghost diff old.json new.json --json    # just the diff
+diskghost dupes "D:\Media" --reclaim trash            # shows what would happen
+diskghost dupes "D:\Media" --reclaim trash --apply    # does it (or: delete, hardlink)
+
+diskghost rm "D:\old_project" --trash --apply         # a file or a whole folder
 ```
 
-With `--json`, a successful run writes exactly one JSON document to stdout
-and nothing to stderr (apart from the live progress line when stderr is a
-terminal): notices and warnings are fields of the JSON
-(`snapshot_saved`, `mft_fallback`, `warnings`), so the output stays valid
-even when stdout and stderr end up in the same file (`2>&1`). Errors go to
-stderr with a non-zero exit code and leave stdout empty; only `rm` and
-`dupes --reclaim` still print their report when some files could not be
-removed, with the failures in its `errors`.
-
-A scan cut short by `--max-depth` (or cancelled) has `"complete": false` at
-the top and on every folder in `children` that was not fully read; its
-`size` and `file_count` are then lower bounds, 0 for a folder that was not
-read at all. Complete entries carry no `complete` field.
-
-Perfect for wiring into an automation/agent that decides what to clean.
-
-## Desktop app (GUI)
-
-A modern Tauri UI lives in `gui/`:
-
-- **Many scans at once** — drop any number of folders onto the window, pick
-  several with **Browse**, click a drive, or **Scan all drives**. Each scan gets
-  its own entry in the sidebar with live progress (drive scans show an estimate
-  against the drive's used space); a configurable number run in parallel, the
-  rest wait in a queue — drives nothing is reading yet go first, so "Scan all
-  drives" reads every disk at once. Switch between finished scans without
-  losing your place; cancelling stops a walk at once.
-- **Dashboard per scan** — headline cards (size and share of the drive, files and
-  average size, folders, biggest folder and file, free space, scan speed and
-  skipped entries), a **two-level treemap** (each big folder frames its own
-  biggest sub-folders, with hover details), the drive split into this folder /
-  everything else / free, and **what it is made of** by file type. Tabs below
-  list folders, the biggest files (filterable), every extension, the spread over
-  size ranges, and the changes since an earlier scan. Click anything to drill in
-  — served from the in-memory tree, so it is instant; go back with **Back**, the
-  mouse's back button or Alt+←, and up with **Up**, a right-click on the map,
-  Backspace or Alt+↑. **Rescan** walks again.
-- **Exclude templates** — switch on well-known build output, caches and system
-  files per ecosystem (Node, Python, Rust, .NET, Gradle, C/C++, VCS, IDE folders,
-  temp files, Windows/macOS system files …), turn single patterns off, or add
-  your own; patterns are validated before they are used.
-- **Settings** — scan engine (**Fast** for SSD/NVMe: many directories at once;
-  **Gentle** for spinning disks, network drives or scanning in the background;
-  **Ultra** = the NTFS MFT engine: the window itself never runs elevated —
-  so dragging folders in keeps working — and on the first Ultra scan Windows
-  asks once for a hidden helper that reads the drives and hands each scan back
-  as a snapshot),
-  list length, max depth, symlinks, parallel scans, snapshots kept per folder,
-  duplicate minimum size, Recycle Bin vs. permanent delete, window size at start
-  (1440p if it fits the screen, otherwise maximized; or 1080p / 4K / maximized),
-  language. The version is shown next to the name. With a max depth set,
-  folders below it show "not measured" (or `≥` when partly read) instead of a
-  size, and such a scan is neither kept as a snapshot nor compared.
-- **Find duplicates** — every group is byte-identical content (BLAKE3 over the
-  whole file), whatever the names. Copies inside installed programs and games
-  (Steam, Epic, Battle.net, Program Files, …; DLLs, game archives) are there on
-  purpose, so they are hidden by default, shown with a lock when asked for, and
-  never removed while hidden (by default not even read: the search skips
-  them); the program's copy is the one kept. The search shows its three phases
-  with progress, and hashes are cached between runs. **Folder
-  pairs** sums up which folders share identical files; filter by category or
-  name, then reclaim with one click (dry-run first).
-- **What changed** — every complete scan is kept as a snapshot (in the
-  background, so the result shows at once), and right after a scan a **Since
-  last scan** card compares it with the previous one. **Compare** / **Changes**
-  lists the snapshots with their size on disk, compares the folder on screen
-  against any of them — folders and single files — and tints the treemap and
-  folder rows by what grew or shrank.
-- **Never blocking** — every command runs off the UI thread and each scan has
-  its own lock, so browsing one scan never waits for another.
-
-From `gui/src-tauri`:
+**What grew since last time?**
 
 ```bash
-cargo tauri dev      # run the app
-cargo tauri build    # bundle an installer
+diskghost scan "C:\Users\me" --save monday.dgs        # keep a scan
+diskghost scan "C:\Users\me" --since monday.dgs       # scan again and compare
+diskghost diff monday.dgs friday.dgs                  # compare two kept scans
+diskghost find invoice --in monday.dgs                # search a kept scan, no disk read
 ```
 
-Both first build the CLI that the installers carry (`scripts/build-cli.mjs`,
-needs Node). A plain `cargo build` / `cargo clippy` here needs that file too:
-run `node scripts/build-cli.mjs` once before.
+`diskghost help <command>` lists every option.
 
-## Why it's fast — and correct
+<details>
+<summary><b>More about scan</b></summary>
 
-- Parallel directory walk on a thread pool per scan; a **single pass** counts
-  files *and* directories, and builds the whole tree in memory (names only, not
-  full paths) so navigating it costs no further I/O.
-- File sizes come from the directory listing itself — on Windows no file is
-  opened at all, which used to be most of a scan's cost.
-- Where a disk holds millions of tiny folders, opening the folders themselves
-  becomes the limit: reading the NTFS master file table directly would be faster
-  still, but needs administrator rights, so Diskghost does not do it.
-- Duplicate detection never hashes more than it must: size buckets first, hard
-  links collapsed, a cheap first-block pre-hash, then BLAKE3 — streamed, so large
-  files never load into RAM.
-- Hard links are not counted as duplicates, so the "reclaimable" number is the
-  space you actually get back.
+- `--exclude node_modules --exclude "*.tmp"` leaves out names and patterns. A pattern that is not valid is an error, never skipped without a word.
+- `--max-depth 2` reads only two levels. Folders below are shown as *not measured* or with `≥`, never as empty. Such a scan cannot be kept or compared.
+- `--threads 2` is kinder to a hard disk. The default is twice the number of CPU cores.
+- `--mft` (Windows, NTFS, as administrator) reads the drive's file table. On one system drive this took a user folder from 196 to 37 seconds. If it cannot be used, the normal scan runs and says why.
+- `--follow-symlinks` follows links and junctions; otherwise they are left alone.
 
-## Layout
+</details>
 
-```
-Diskghost/
-├── crates/
-│   ├── diskghost-core/   the engine: scan tree, duplicates, reclaim, snapshots + diff (a library)
-│   └── diskghost-cli/    the `diskghost` command
-└── gui/                  Tauri desktop app (modern dark UI; ui/lib.js has Node unit tests)
-```
+<details>
+<summary><b>More about find</b></summary>
 
-## Roadmap
+- A plain word matches any part of a name. With `*`, `?`, `[…]` or `{…}` the whole name has to match. With a separator in it (`src/*.rs`) the path is searched. `--ending` looks only at the end.
+- Upper and lower case never matter, in any alphabet.
+- The largest hits come first, 100 of them unless `--top` says otherwise; the rest is counted.
+- `--files` or `--dirs` for only one of them. `--at <folder>` searches below one folder of a kept scan.
 
-- [x] Core: parallel scan, folder/file sizes, hard-link-aware duplicate detection
-- [x] CLI with human + JSON output, scan options, reclaim (delete/trash/hardlink)
-- [x] Live progress + cancellation
-- [x] Modern GUI: treemap, folder picker, drag &amp; drop, one-click reclaim
-- [x] Delete files/folders (CLI `rm` + GUI) — permanent or to the OS trash, parallel unlink
-- [x] Drive free/total space + scan &amp; delete timings (CLI + GUI)
-- [x] CI (fmt/clippy/test/bench on 3 OS) + release binaries with checksums + GUI installers
-- [x] Interactive treemap drill-up / breadcrumbs, served from an in-memory tree
-- [x] Snapshots &amp; "what grew since last time" (CLI `--save`/`--since`/`diff`, GUI history)
-- [x] GUI dashboard: parallel scans + queue, drives, nested treemap, file-type and size-range charts, exclude templates, settings
-- [x] Own parallel walker (no per-file open), file-level snapshots (zstd, streaming diff), non-blocking GUI
-- [x] Automatic "since last scan" comparison; duplicate finder that protects program and game files, folder pairs
-- [x] NTFS MFT engine (administrator), per-file parallel duplicate pipeline with a persistent hash cache
+</details>
 
-## Development
+<details>
+<summary><b>More about du</b></summary>
+
+- A file with several names (hard links) counts once, links are not followed, the folders' own space is included: the figure of `du -s`.
+- `--each` adds the folders right below each path.
+- What cannot be counted as `du` would is said, not hidden: folders that could not be read, entries of an unknown kind, files that belong to two of the paths.
+
+</details>
+
+<details>
+<summary><b>More about dupes</b></summary>
+
+- `--cache hashes.bin` remembers what was read, so the next search only reads files that changed.
+- Hard links of one file are never called duplicates: they would free nothing.
+- Recycle bins and trash folders are never searched.
+
+</details>
+
+## For scripts and AI agents
+
+Add `--json` to any command. A run that succeeds writes exactly one JSON document to standard output. An error goes to standard error, with an exit code that is not zero.
 
 ```bash
-cargo test --workspace                                   # unit + integration tests
-cargo clippy --workspace --all-targets -- -D warnings    # lints (CI gate)
-cargo bench -p diskghost-core                             # criterion benchmarks
-node --test gui/ui/lib.test.js                            # GUI helper unit tests
+diskghost scan . --json
+diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew" report
 ```
+
+<details>
+<summary><b>The fields of each command</b></summary>
+
+| Command | What the JSON holds |
+|---|---|
+| `scan` | `total_size`, `total_files`, `children`, `top_files`, `root_files`, `skipped`, `cancelled`, … |
+| `scan --save` | also `snapshot_saved`, the file written |
+| `scan --since` | also `diff`, the same as the command `diff` |
+| `diff` | what grew, shrank, was added and removed: folders and files |
+| `find` | `files`, `dirs`, `file_bytes`, `hits` (`path`, `kind`, `size`), `not_listed`, `links`; `taken_at` for a kept scan |
+| `du` | `paths` (`allocated`, `apparent`, `length`, `files`, `dirs`, `links`, `file_links`, `odd`, `skipped`, `children`), `shared` |
+| `dupes` | `groups` (`hash`, `size`, `files`, `wasted`), with `--reclaim` also `reclaim` |
+
+- Notes are fields too: `mft_fallback`, `warnings`.
+- `"complete": false` marks a scan, or a folder in it, that was not read to the end; its sizes are at least that much.
+- `rm` and `dupes --reclaim` still print their report when a file could not be removed, with the reasons in `errors`.
+- Kept scans from version 0.8 and before only know folders.
+
+</details>
+
+## How it works
+
+- **Scan**: many folders are read at once, and sizes come from the folder listings; ordinary files are never opened. The whole tree stays in memory, so clicking through it is instant.
+- **Duplicates**: only files of the same length are looked at. First both ends are compared, then whatever still looks alike is read whole and compared by its BLAKE3 hash.
+- **Kept scans**: every folder and file, compressed to about 8 bytes a file. Two of them are compared in one pass without unpacking them.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs); for the app also [Node](https://nodejs.org), the Tauri command line (`cargo install tauri-cli`) and, on Linux, [Tauri's system packages](https://tauri.app/start/prerequisites/).
+
+```bash
+cargo build --release -p diskghost-cli     # the command line
+cd gui/src-tauri && cargo tauri build      # the app with its installers
+```
+
+<details>
+<summary><b>Tests and where things are</b></summary>
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+node --test gui/ui/lib.test.js
+```
+
+- `crates/diskghost-core`: the engine, a library
+- `crates/diskghost-cli`: the `diskghost` command
+- `gui`: the app (Tauri)
+
+</details>
+
+Found a bug or have an idea? [Open an issue](https://github.com/kingchenc/diskghost/issues).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](https://github.com/kingchenc/diskghost/blob/main/LICENSE)
