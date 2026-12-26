@@ -92,7 +92,8 @@ fn a_plan_is_carried_out_undone_and_emptied() {
         (&2.into(), &"here".into())
     );
     let shown = text(&ok(&["scan", "hold"]));
-    assert!(shown.contains("across 4 files"), "{shown}");
+    // The copies, the journal, its room and the lock.
+    assert!(shown.contains("across 5 files"), "{shown}");
     assert!(!shown.contains("left out"), "{shown}");
     let hidden = text(&ok(&["scan", "hold", "--hide-held"]));
     assert!(hidden.contains("across 0 files"), "{hidden}");

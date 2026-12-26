@@ -29,6 +29,12 @@ const LOCK: &str = "lock";
 pub(crate) const FILES: &str = "files";
 /// Where a file has a name for a moment that no other file has.
 const ASIDE: &str = "aside";
+/// Room for the journal, taken while there is some: without it nothing could be
+/// deleted, nor brought back, on a drive that is full.
+const ROOM: &str = "room";
+/// So much is taken, or less where that is too much. A line for 256 files in a row
+/// takes some twenty bytes.
+const ROOM_SIZES: [usize; 4] = [256 << 10, 64 << 10, 16 << 10, 4 << 10];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,17 +49,17 @@ pub(crate) enum Record {
     /// A copy is to be moved here. The files count from 0 in the order of these.
     Move(MoveRecord),
     /// They are here - also what could not be brought back or deleted.
-    Here(Vec<u32>),
+    Here(#[serde(with = "runs")] Vec<u32>),
     /// They are to be brought back.
-    Back(Vec<u32>),
+    Back(#[serde(with = "runs")] Vec<u32>),
     /// They are at their old place, again or still.
-    Home(Vec<u32>),
+    Home(#[serde(with = "runs")] Vec<u32>),
     /// They are to be deleted.
-    Drop(Vec<u32>),
+    Drop(#[serde(with = "runs")] Vec<u32>),
     /// They are gone for good.
-    Dropped(Vec<u32>),
+    Dropped(#[serde(with = "runs")] Vec<u32>),
     /// They are at neither place.
-    Lost(Vec<u32>),
+    Lost(#[serde(with = "runs")] Vec<u32>),
 }
 
 /// Whether a journal is in `dir`: an error where that cannot be seen.
@@ -62,6 +68,55 @@ pub(crate) fn has_journal(dir: &Path) -> Result<bool, Why> {
         Ok(_) => Ok(true),
         Err(why) if why.is_not_there() => Ok(false),
         Err(why) => Err(why),
+    }
+}
+
+/// Numbers of files, written as text with its runs in short: `0-255,300`. A drive
+/// that is full has little room for a journal.
+mod runs {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use std::fmt::Write;
+
+    pub(super) fn serialize<S: Serializer>(all: &[u32], s: S) -> Result<S::Ok, S::Error> {
+        let mut out = String::new();
+        let mut rest = all;
+        while let Some(&first) = rest.first() {
+            let next = |by: i64| {
+                let run = rest.iter().zip(0i64..);
+                run.take_while(|(n, i)| i64::from(**n) == i64::from(first) + i * by)
+                    .count()
+            };
+            // Undo counts down.
+            let n = next(1).max(next(-1));
+            let comma = if out.is_empty() { "" } else { "," };
+            let _ = match n {
+                1 => write!(out, "{comma}{first}"),
+                n => write!(out, "{comma}{first}-{}", rest[n - 1]),
+            };
+            rest = &rest[n..];
+        }
+        s.serialize_str(&out)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+        /// More than any line names: a journal can be damaged.
+        const MOST: usize = 1 << 20;
+        let text = std::borrow::Cow::<str>::deserialize(d)?;
+        let number = |n: &str| n.parse::<u32>().map_err(D::Error::custom);
+        let mut out = Vec::new();
+        for run in text.split(',').filter(|r| !r.is_empty()) {
+            let (from, to) = run.split_once('-').unwrap_or((run, run));
+            let (from, to) = (number(from)?, number(to)?);
+            if out.len() + from.abs_diff(to) as usize >= MOST {
+                return Err(D::Error::custom("too many files"));
+            }
+            if from <= to {
+                out.extend(from..=to);
+            } else {
+                out.extend((to..=from).rev());
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -197,6 +252,8 @@ pub(crate) struct Held {
     journal: File,
     /// What is to be written next.
     pending: Vec<u8>,
+    /// What was written and may not be on the disk yet: the end of the journal.
+    unsure: Vec<u8>,
     by_place: HashMap<u64, u32>,
     lock: File,
 }
@@ -256,6 +313,7 @@ impl Held {
             contents,
             journal,
             pending: Vec::new(),
+            unsure: Vec::new(),
             by_place: HashMap::new(),
             lock,
         };
@@ -308,20 +366,69 @@ impl Held {
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), PlanError> {
-        let done = self
-            .journal
-            .seek(SeekFrom::Start(self.contents.end))
-            .and_then(|_| self.journal.write_all(&self.pending));
+        let (at, new) = (self.contents.end, self.pending.len() as u64);
+        let mut done = self.put(at, &self.pending);
+        if done.as_ref().is_err_and(is_full) {
+            self.give_room();
+            done = self.put(at, &self.pending);
+        }
         done.map_err(|e| self.bad(e))?;
-        self.contents.end += self.pending.len() as u64;
-        self.pending.clear();
+        self.contents.end += new;
+        self.unsure.append(&mut self.pending);
         Ok(())
     }
 
     /// Written, and on the disk.
     pub(crate) fn sync(&mut self) -> Result<(), PlanError> {
         self.flush()?;
-        self.journal.sync_data().map_err(|e| self.bad(e))
+        if let Err(e) = self.journal.sync_data() {
+            if !is_full(&e) {
+                return Err(self.bad(e));
+            }
+            // What the system had taken may have found no place: once more.
+            self.give_room();
+            let at = self.contents.end - self.unsure.len() as u64;
+            let again = self.put(at, &self.unsure);
+            let again = again.and_then(|()| self.journal.sync_data());
+            again.map_err(|e| self.bad(e))?;
+        }
+        self.unsure.clear();
+        Ok(())
+    }
+
+    fn put(&self, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if tests::FULL.get() && self.dir.join(ROOM).exists() {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        let mut journal = &self.journal;
+        journal.seek(SeekFrom::Start(at))?;
+        journal.write_all(bytes)
+    }
+
+    /// Take some room for what is to be written when there is none any more. Without
+    /// it things go on all the same.
+    pub(crate) fn take_room(&self) {
+        let path = self.dir.join(ROOM);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return;
+        }
+        // Nothing a file system would keep in less.
+        let mut fill = blake3::Hasher::new().finalize_xof();
+        for size in ROOM_SIZES {
+            let mut bytes = vec![0; size];
+            fill.fill(&mut bytes);
+            let file = File::create_new(&path);
+            let done = file.and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+            if done.is_ok() {
+                return;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn give_room(&self) {
+        let _ = std::fs::remove_file(self.dir.join(ROOM));
     }
 
     /// Say that a copy is to come here, and get its number.
@@ -503,6 +610,7 @@ impl Held {
             return Ok(false);
         }
         let _ = std::fs::remove_dir(self.dir.join(ASIDE));
+        self.give_room();
         let dir = self.dir.clone();
         drop(self.journal);
         let journal = std::fs::remove_file(dir.join(JOURNAL));
@@ -546,6 +654,12 @@ fn finish(old: &Path, new: &Path, outside: &Path, was: State) -> State {
     State::Held
 }
 
+/// Whether the drive has no room, or this user none on it.
+fn is_full(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(e.kind(), StorageFull | QuotaExceeded)
+}
+
 fn is_open(state: State) -> bool {
     matches!(state, State::Moving | State::Returning | State::Dropping)
 }
@@ -582,14 +696,40 @@ pub(crate) fn read_small(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
     type Between = Box<dyn FnOnce()>;
     thread_local! {
+        /// Nothing can be written as long as the room is taken.
+        pub(crate) static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What happens between opening the lock's file and locking it.
         pub(super) static BEFORE_LOCKING: RefCell<Option<Between>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn numbers_in_a_row_take_little() {
+        for (all, text) in [
+            (vec![], ""),
+            (vec![7], "7"),
+            (vec![0, 1, 2, 3], "0-3"),
+            (vec![5, 4, 3], "5-3"),
+            (vec![1, 2, 4, 9, 8, 0], "1-2,4,9-8,0"),
+            (vec![3, 3], "3,3"),
+            (vec![u32::MAX, u32::MAX - 1], "4294967295-4294967294"),
+        ] {
+            let line = serde_json::to_string(&Record::Here(all.clone())).unwrap();
+            assert_eq!(line, format!("{{\"here\":\"{text}\"}}"));
+            match serde_json::from_str(&line).unwrap() {
+                Record::Here(back) => assert_eq!(back, all),
+                other => panic!("{other:?}"),
+            }
+        }
+        for bad in ["x", "1-", "0-4294967295", "-1", "1-2-3"] {
+            let line = format!("{{\"here\":\"{bad}\"}}");
+            assert!(serde_json::from_str::<Record>(&line).is_err(), "{bad}");
+        }
     }
 
     #[test]

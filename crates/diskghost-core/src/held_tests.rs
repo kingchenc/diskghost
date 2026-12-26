@@ -2,7 +2,7 @@ use super::*;
 #[cfg(unix)]
 use crate::careful::tests::WITHOUT_EXCLUSIVE;
 use crate::careful::tests::{links, tmpdir, UNREADABLE};
-use crate::journal::JOURNAL;
+use crate::journal::{tests::FULL, JOURNAL};
 use crate::owner::tests::FOREIGN;
 use crate::plan::{write_plan, Keep, PlanOptions};
 use std::cell::{Cell, RefCell};
@@ -901,8 +901,8 @@ fn a_scan_can_leave_the_holding_folder_out() {
     let (whole, less) = (scan(false), scan(true));
     let (all, own) = (whole.root_report(20), less.root_report(20));
     assert_eq!(own.total_files, 5);
-    // The journal and the lock are in there too.
-    assert_eq!(all.total_files, 5 + 4 + 2);
+    // The journal, its room and the lock are in there too.
+    assert_eq!(all.total_files, 5 + 4 + 3);
     assert!(all.not_entered.is_empty() && held_left_out(&all.not_entered).is_none());
     let hidden = held_left_out(&own.not_entered).unwrap();
     assert_eq!(hidden.folders, [c.root().join(HELD_DIR)]);
@@ -1106,4 +1106,73 @@ fn a_holding_folder_of_somebody_else_is_not_used() {
     assert_eq!(c.undo(&unwatched).unwrap().returned, 4);
     assert_eq!(tree(&c.root()), c.before);
     c.done();
+}
+
+/// On a drive that is full the journal has the room that was kept for it.
+#[test]
+fn a_full_drive_is_emptied_and_undone() {
+    for undone in [true, false] {
+        let c = Case::new(&format!("full-{undone}"));
+        c.apply(&unwatched).unwrap();
+        FULL.set(true);
+        let done = if undone {
+            c.undo(&unwatched).map(|r| r.returned)
+        } else {
+            c.empty(&unwatched).map(|r| r.deleted)
+        };
+        FULL.set(false);
+        assert_eq!(done, Ok(4));
+        assert!(!c.d.join("hold").join(HELD_DIR).exists());
+        assert!(!undone || tree(&c.root()) == c.before);
+        c.done();
+    }
+}
+
+/// The same on a drive that really is full, where the tests may mount one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drive_with_no_byte_left_is_emptied_and_undone() {
+    use std::process::Command;
+    let d = tmpdir("held-nobyte");
+    for undone in [true, false] {
+        let at = d.join(undone.to_string());
+        std::fs::create_dir_all(&at).unwrap();
+        let mut mount = Command::new("mount");
+        mount
+            .args(["-t", "tmpfs", "-o", "size=2m", "tmpfs"])
+            .arg(&at);
+        if !mount.output().is_ok_and(|o| o.status.success()) {
+            break;
+        }
+        for i in 0..40u8 {
+            for name in ["a", "b"] {
+                let path = at.join("root").join(format!("{name}{i}"));
+                put(&path, &vec![i + 1; 9_000], u64::from(i));
+            }
+        }
+        let c = Case::of(at.clone());
+        assert_eq!(c.apply(&unwatched).unwrap().moved, 40);
+        // Down to the last byte.
+        use std::io::Write;
+        let mut rest = std::fs::File::create(at.join("rest")).unwrap();
+        for size in [4096, 1] {
+            while rest.write(&vec![b'x'; size]).is_ok_and(|n| n > 0) {}
+        }
+        drop(rest);
+        let done = if undone {
+            c.undo(&unwatched).map(|r| (r.returned, r.left))
+        } else {
+            c.empty(&unwatched).map(|r| (r.deleted, r.left))
+        };
+        let now = tree(&c.root());
+        let umount = Command::new("umount").arg(&at).output();
+        assert_eq!(done, Ok((40, Vec::new())));
+        assert!(if undone {
+            now == c.before
+        } else {
+            now.len() == 40
+        });
+        assert!(umount.unwrap().status.success());
+    }
+    std::fs::remove_dir_all(&d).ok();
 }

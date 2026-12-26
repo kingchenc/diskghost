@@ -610,6 +610,7 @@ impl Applying<'_> {
                 if unknown {
                     note.write(&self.opts.data)?;
                 }
+                held.take_room();
                 self.by_top
                     .insert(top_of(&root, &dir), Ok(self.holds.len()));
                 self.holds.push(held);
@@ -840,6 +841,7 @@ impl Applying<'_> {
             let _ = held.close(|| {});
             return Err(e);
         }
+        held.take_room();
         self.holds.push(held);
         self.by_top.insert(top, Ok(self.holds.len() - 1));
         Ok(Ok(self.holds.len() - 1))
