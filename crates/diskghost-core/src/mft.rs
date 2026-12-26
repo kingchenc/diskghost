@@ -14,6 +14,7 @@
 //! metafiles (`$MFT`, `$Extend`, …) left out.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -38,9 +39,10 @@ const ATTR_DATA: u32 = 0x80;
 const ATTR_REPARSE_POINT: u32 = 0xC0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 
-/// File attributes that make the on-disk size differ from the logical size
-/// (the same set the walk asks `GetCompressedFileSizeW` about).
-const WEIRD: u32 = 0x200 | 0x400 | 0x800 | 0x1000 | 0x4_0000 | 0x40_0000;
+/// Flags of a data stream whose size on disk is not its length.
+const COMPRESSED_OR_SPARSE: u16 = 0x0001 | 0x8000;
+/// The bit of a reparse tag that says: this stands for something elsewhere.
+const NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// Why the MFT could not be used.
 #[derive(Debug)]
@@ -241,14 +243,15 @@ struct Rec {
     /// The short aliases (8.3) of those, only where this record has no other
     /// name: the long one can stand in another record of the same file.
     short: Vec<(u64, OsString)>,
-    attributes: u32,
     modified: u64,
     /// A symbolic link, junction or other name surrogate: never followed.
     surrogate: bool,
-    /// Any reparse point (cloud placeholders included): its on-disk size is
-    /// the allocated one, like the walk's `GetCompressedFileSizeW`.
+    /// Any reparse point (cloud placeholders included).
     reparse: bool,
-    /// From the unnamed data stream's first extent: (logical, allocated).
+    /// The cluster that holds what the reparse point is, where that is too long
+    /// for the record: a junction to a long path. See [`read_tags`].
+    tag_at: Option<u64>,
+    /// From the unnamed data stream's first extent: (on-disk, logical) size.
     data: Option<(u64, u64)>,
 }
 
@@ -275,7 +278,6 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
                     r.modified = ft
                         .saturating_sub(116_444_736_000_000_000)
                         .saturating_mul(100);
-                    r.attributes = u32_at(v, 0x20).unwrap_or(0);
                 }
             }
             ATTR_FILE_NAME => {
@@ -302,14 +304,19 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
                     // Sizes are only valid in the extent starting at VCN 0.
                     None if u64_at(a.raw, 0x10) == Some(0) => {
                         let logical = u64_at(a.raw, 0x30)?;
-                        let allocated = u64_at(a.raw, 0x28)?;
-                        let compressed_or_sparse = a.flags & 0x0001 != 0 || a.flags & 0x8000 != 0;
-                        let on_disk = if compressed_or_sparse {
-                            u64_at(a.raw, 0x40).unwrap_or(allocated)
+                        // Like the walk reports it: the length, and for a
+                        // compressed or sparse file what is set aside for it,
+                        // which Windows never says to be more than the length.
+                        // The stream itself tells which it is. The file's
+                        // attributes do not: they may stand in another record,
+                        // and one of them means something else on the disk
+                        // (extended attributes) than in a listing (cloud).
+                        let on_disk = if a.flags & COMPRESSED_OR_SPARSE != 0 {
+                            u64_at(a.raw, 0x40)?.min(logical)
                         } else {
-                            allocated
+                            logical
                         };
-                        Some((logical, on_disk))
+                        Some((on_disk, logical))
                     }
                     None => None,
                 };
@@ -318,9 +325,11 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
                 }
             }
             ATTR_REPARSE_POINT => {
-                let tag = a.value.and_then(|v| u32_at(v, 0)).unwrap_or(0);
                 r.reparse = true;
-                r.surrogate = tag & 0x2000_0000 != 0; // symlink, junction, …
+                match a.value {
+                    Some(v) => r.surrogate = is_surrogate(v),
+                    None => r.tag_at = runs(a.raw).first().map(|run| run.0),
+                }
             }
             _ => {}
         }
@@ -329,6 +338,48 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
         r.short = dos_names;
     }
     Some(r)
+}
+
+/// Whether a reparse point of this content is a symlink, a junction or the like.
+fn is_surrogate(content: &[u8]) -> bool {
+    u32_at(content, 0).is_some_and(|tag| tag & NAME_SURROGATE != 0)
+}
+
+/// Fill `buf` from the volume; what was there to be read.
+fn read_at(volume: &File, buf: &mut [u8], from: u64) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = volume.seek_read(&mut buf[got..], from + got as u64)?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    Ok(got)
+}
+
+/// Look up on the volume what those reparse points are whose record has no room
+/// for it. Taken for a cloud folder, a junction would be followed, and all that
+/// is behind it counted here once more.
+fn read_tags(volume: &File, cluster: u64, mut records: Vec<&mut Rec>) -> std::io::Result<()> {
+    /// Read at once, with what lies between: a package manager makes many of
+    /// them in one go, and they lie side by side.
+    const SPAN: u64 = 1 << 20;
+    let place = |r: &Rec| r.tag_at.unwrap_or(0);
+    records.sort_unstable_by_key(|r| place(r));
+    let clusters = (SPAN / cluster).max(1);
+    for group in records.chunk_by_mut(|a, b| place(a) / clusters == place(b) / clusters) {
+        let first = place(group[0]);
+        let last = place(group[group.len() - 1]);
+        let mut buf = Aligned::new(((last - first + 1) * cluster) as usize);
+        let buf = buf.as_mut();
+        let got = read_at(volume, buf, first * cluster)?;
+        for r in group {
+            let at = ((place(r) - first) * cluster) as usize;
+            r.surrogate = buf[..got].get(at..).is_some_and(is_surrogate);
+        }
+    }
+    Ok(())
 }
 
 /// A merged base record.
@@ -469,15 +520,7 @@ fn read_table(
             let len = n.div_ceil(g.cluster) * g.cluster;
             let mut buf = Aligned::new(len as usize);
             let buf = buf.as_mut();
-            let mut got = 0;
-            while got < buf.len() {
-                let r = volume.seek_read(&mut buf[got..], off + got as u64)?;
-                if r == 0 {
-                    break;
-                }
-                got += r;
-            }
-            let got = got.min(n as usize);
+            let got = read_at(volume, buf, off)?.min(n as usize);
             let mut out = Vec::with_capacity(got / record);
             for (i, rec) in buf[..got].chunks_exact_mut(record).enumerate() {
                 let index = first_no + i as u64;
@@ -492,9 +535,17 @@ fn read_table(
             Ok(out)
         });
     let threads = crate::disk::readers(threads, root);
-    let parsed: Vec<Vec<(u64, Rec)>> =
+    let mut parsed: Vec<Vec<(u64, Rec)>> =
         crate::disk::with_threads(threads, || chunk.collect::<Result<_, std::io::Error>>())?;
     trace.mark(&format!("read + parse {} MB", table_size >> 20));
+
+    if progress.cancelled() {
+        return Ok(Vec::new());
+    }
+    let records = parsed.iter_mut().flatten().map(|(_, r)| r);
+    let long = records.filter(|r| r.tag_at.is_some()).collect();
+    read_tags(&handles[0], g.cluster, long)?;
+    trace.mark("look up long links");
 
     let nodes = merge(parsed.into_iter().flatten(), record_no as usize);
     trace.mark("merge records");
@@ -525,14 +576,14 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
             modified: r.modified,
             surrogate: r.surrogate,
             cloud: r.reparse && !r.surrogate,
-            size: size_of(r.data, r.attributes, r.reparse),
+            size: r.data.unwrap_or_default(),
         });
     }
     for r in extensions {
         if let Some(Some(n)) = nodes.get_mut(r.base as usize) {
             n.names.extend(r.names);
-            if r.data.is_some() && n.size == (0, 0) {
-                n.size = size_of(r.data, r.attributes, r.reparse);
+            if let Some(size) = r.data {
+                n.size = size;
             }
             n.surrogate |= r.surrogate;
             n.cloud |= r.reparse && !r.surrogate;
@@ -547,18 +598,6 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
         }
     }
     nodes
-}
-
-/// (on-disk, logical) size like the walk reports it: the logical length,
-/// except where it differs from what the disk holds (sparse, compressed,
-/// cloud placeholders and other reparse points) — then the allocated size.
-fn size_of(data: Option<(u64, u64)>, attributes: u32, reparse: bool) -> (u64, u64) {
-    let (logical, allocated) = data.unwrap_or((0, 0));
-    if attributes & WEIRD != 0 || reparse {
-        (allocated, logical)
-    } else {
-        (logical, logical)
-    }
 }
 
 /// One directory entry: (parent record, child record, which of the child's
@@ -910,5 +949,94 @@ mod tests {
         // One that has no other keeps it.
         let only = record(0, false, &alias);
         assert_eq!(names(&[(40, only)]), [(5, "ALONGN~1.TXT".to_string())]);
+    }
+
+    /// The same record with one more attribute, whose content lies outside of it.
+    fn outside(mut rec: Vec<u8>, kind: u32, flags: u16, sizes: [u64; 3], run: &[u8]) -> Vec<u8> {
+        let [allocated, length, on_disk] = sizes;
+        let mut a = vec![0u8; 0x48];
+        a[..4].copy_from_slice(&kind.to_le_bytes());
+        a[8] = 1; // not in the record
+        a[0x0C..0x0E].copy_from_slice(&flags.to_le_bytes());
+        a[0x20] = 0x48; // the runs
+        a[0x28..0x30].copy_from_slice(&allocated.to_le_bytes());
+        a[0x30..0x38].copy_from_slice(&length.to_le_bytes());
+        a[0x40..0x48].copy_from_slice(&on_disk.to_le_bytes());
+        a.extend_from_slice(run);
+        a.resize((a.len() + 1).next_multiple_of(8), 0);
+        let len = a.len() as u32;
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a.extend_from_slice(&ATTR_END.to_le_bytes());
+        let at = u32_at(&rec, 0x18).unwrap() as usize - 8;
+        rec[at..at + a.len()].copy_from_slice(&a);
+        rec[0x18..0x1C].copy_from_slice(&((at + a.len()) as u32 + 4).to_le_bytes());
+        rec
+    }
+
+    /// A cluster count of one and the cluster it is.
+    fn run(cluster: u16) -> [u8; 4] {
+        let [low, high] = cluster.to_le_bytes();
+        [0x21, 1, low, high]
+    }
+
+    #[test]
+    fn a_size_is_what_the_stream_says_whichever_record_it_is_in() {
+        let size = |records: &[(u64, Vec<u8>)]| {
+            let parsed = records.iter().map(|(i, r)| (*i, parse(*i, r).unwrap()));
+            merge(parsed, 64).swap_remove(40).unwrap().size
+        };
+        let name = [(5, 3, "log")];
+        // flags; allocated, length, set aside for it; what is counted.
+        let cases = [
+            (0, [32768, 28716, 0], (28716, 28716)),
+            (1, [262_144, 200_000, 53_248], (53_248, 200_000)),
+            (0x8000, [1 << 20, 1 << 20, 0], (0, 1 << 20)),
+            // All of it there: rounded up on the disk, not longer than it is.
+            (
+                0x8000,
+                [3_932_160, 3_877_280, 3_932_160],
+                (3_877_280, 3_877_280),
+            ),
+        ];
+        for (flags, sizes, want) in cases {
+            let one = outside(record(0, false, &name), ATTR_DATA, flags, sizes, &run(9));
+            assert_eq!(size(&[(40, one)]), want);
+            // A file in many pieces has its data told in a record of its own.
+            let more = outside(record(40, false, &[]), ATTR_DATA, flags, sizes, &run(9));
+            assert_eq!(size(&[(40, record(0, false, &name)), (50, more)]), want);
+        }
+    }
+
+    #[test]
+    fn a_junction_to_a_long_path_is_a_link_too() {
+        const CLUSTER: usize = 512;
+        const JUNCTION: u32 = 0xA000_0003;
+        const CLOUD: u32 = 0x9000_001A;
+        // Far apart and side by side; the last lies beyond the end.
+        let places = [(4000u16, JUNCTION), (3, CLOUD), (4, JUNCTION), (9000, 0)];
+        let mut volume = vec![0u8; 4001 * CLUSTER];
+        for (at, tag) in &places[..3] {
+            let at = usize::from(*at) * CLUSTER;
+            volume[at..at + 4].copy_from_slice(&tag.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("diskghost-tags-{}", std::process::id()));
+        std::fs::write(&path, volume).unwrap();
+
+        let mut parsed: Vec<(u64, Rec)> = Vec::new();
+        for (i, (at, _)) in places.iter().enumerate() {
+            let rec = record(0, true, &[(5, 3, "a folder")]);
+            let rec = outside(rec, ATTR_REPARSE_POINT, 0, [512, 400, 0], &run(*at));
+            let i = 40 + i as u64;
+            parsed.push((i, parse(i, &rec).unwrap()));
+        }
+        let long = parsed.iter_mut().map(|(_, r)| r).collect();
+        read_tags(&File::open(&path).unwrap(), CLUSTER as u64, long).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let nodes = merge(parsed.into_iter(), 64);
+        let seen: Vec<_> = nodes.iter().flatten().collect();
+        let links: Vec<_> = seen.iter().map(|n| n.surrogate).collect();
+        let cloud: Vec<_> = seen.iter().map(|n| n.cloud).collect();
+        assert_eq!(links, [true, false, true, false]);
+        assert_eq!(cloud, [false, true, false, true]);
     }
 }
