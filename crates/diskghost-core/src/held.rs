@@ -29,7 +29,7 @@ use crate::journal::{
 };
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
 use crate::volume::{readable, Volume, Volumes};
-use crate::{format_timestamp, is_program, phase, Progress, HELD_DIR};
+use crate::{format_timestamp, is_program, phase, NotEntered, Progress, Reason, HELD_DIR};
 
 /// So many files are written down before they are moved: one wait for the disk
 /// for all of them.
@@ -305,6 +305,26 @@ pub fn held_plans(data: &Path) -> Vec<HeldPlan> {
         plan
     })
     .collect()
+}
+
+/// What a walk left out of holding folders ([`Options::hide_held`](crate::Options)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldLeftOut {
+    pub folders: Vec<PathBuf>,
+    /// The space they take on the disk.
+    pub size: u64,
+}
+
+/// How much is in the holding folders among `left_out`; nothing where there is none.
+pub fn held_left_out(left_out: &[NotEntered]) -> Option<HeldLeftOut> {
+    let held = left_out.iter().filter(|n| n.reason == Reason::Held);
+    let folders: Vec<PathBuf> = held.map(|n| n.path.clone()).collect();
+    if folders.is_empty() {
+        return None;
+    }
+    let sizes = crate::du(&folders, false, None).map(|r| r.paths);
+    let size = sizes.map_or(0, |p| p.iter().map(|p| p.allocated).sum());
+    Some(HeldLeftOut { folders, size })
 }
 
 /// How many files wait in a folder, and their size.

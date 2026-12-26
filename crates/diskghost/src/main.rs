@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use diskghost_core::{
-    diff, du, find_duplicates_cached, format_timestamp, human_delta, human_size, phase, reclaim,
-    remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport, HashCache, Kind,
-    NotEntered, Options, Progress, Query, Reason, ReclaimAction, ReclaimReport, RemoveMode,
-    RemoveReport, ScanReport, ScanTree, Seen, Snapshot, HASH_SAVE_INTERVAL,
+    diff, du, find_duplicates_cached, format_timestamp, held_left_out, human_delta, human_size,
+    phase, reclaim, remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport,
+    HashCache, HeldLeftOut, Kind, NotEntered, Options, Progress, Query, Reason, ReclaimAction,
+    ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot,
+    HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
@@ -114,6 +115,10 @@ enum Command {
         /// appeared or vanished since then. Not with --max-depth.
         #[arg(long, value_name = "FILE", conflicts_with = "max_depth")]
         since: Option<PathBuf>,
+        /// Leave out what clean-up plans put aside (`.diskghost-held`), and say in
+        /// a line how much that is.
+        #[arg(long)]
+        hide_held: bool,
     },
     /// Compare two snapshots saved with `scan --save`.
     Diff {
@@ -307,6 +312,7 @@ fn main() -> ExitCode {
             walk,
             save,
             since,
+            hide_held,
         } => {
             if !path.is_dir() {
                 eprintln!("error: not a directory: {}", path.display());
@@ -315,7 +321,10 @@ fn main() -> ExitCode {
             if !check_globs(&walk.exclude) {
                 return ExitCode::FAILURE;
             }
-            let opts = walk.to_options();
+            let opts = Options {
+                hide_held,
+                ..walk.to_options()
+            };
             // Load the old snapshot before scanning, so a bad file fails fast.
             let old = match since.as_deref().map(Snapshot::load) {
                 Some(Ok(s)) => Some(s),
@@ -354,9 +363,11 @@ fn main() -> ExitCode {
                 }
                 _ => None,
             };
+            let held = held_left_out(&report.not_entered);
             if cli.json {
                 let out = ScanOutput {
                     report: &report,
+                    held_left_out: held.as_ref(),
                     diff: changes.as_ref(),
                     engine: tree.engine(),
                     mft_fallback: tree.mft_fallback(),
@@ -364,7 +375,7 @@ fn main() -> ExitCode {
                 };
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
-                print_scan(&report, walk.max_depth);
+                print_scan(&report, held.as_ref(), walk.max_depth);
                 if let Some(d) = &changes {
                     println!();
                     print_diff(d);
@@ -615,6 +626,9 @@ fn main() -> ExitCode {
 struct ScanOutput<'a> {
     #[serde(flatten)]
     report: &'a ScanReport,
+    /// What `--hide-held` left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_left_out: Option<&'a HeldLeftOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<&'a DiffReport>,
     /// "walk" or "mft".
@@ -772,6 +786,8 @@ fn print_not_entered(all: &[NotEntered]) {
     const SHOWN: usize = 5;
     let (twice, all): (Vec<_>, Vec<_>) = all
         .iter()
+        // They have a line of their own.
+        .filter(|n| n.reason != Reason::Held)
         .partition(|n| matches!(n.reason, Reason::ShownElsewhere));
     if let Some(one) = twice.first() {
         println!(
@@ -794,7 +810,7 @@ fn print_not_entered(all: &[NotEntered]) {
     }
 }
 
-fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
+fn print_scan(r: &ScanReport, held: Option<&HeldLeftOut>, max_depth: Option<usize>) {
     println!("Scan of {}", r.root.display());
     let at_least = if r.complete { "" } else { "≥ " };
     println!(
@@ -821,6 +837,14 @@ fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
     }
     if r.skipped > 0 {
         println!("  skipped: {} unreadable entries (permissions?)", r.skipped);
+    }
+    if let Some(h) = held {
+        println!(
+            "  left out: {} in {} holding folder(s) of clean-up plans, like {}",
+            human_size(h.size),
+            h.folders.len(),
+            h.folders[0].display()
+        );
     }
     print_not_entered(&r.not_entered);
     if r.cancelled {

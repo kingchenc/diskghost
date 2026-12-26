@@ -893,3 +893,35 @@ fn a_folder_of_somebody_else_is_not_used() {
     assert!(!is_ours(&d.join("nowhere")));
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// A scan shows the holding folder, or leaves it out and says how much it is.
+#[test]
+fn a_scan_can_leave_the_holding_folder_out() {
+    use crate::{Options, ScanTree, Snapshot};
+    let mut c = Case::new("scan");
+    c.opts.held_in = Some(c.root());
+    c.apply(&unwatched).unwrap();
+    let scan = |hide_held| {
+        let opts = Options {
+            hide_held,
+            ..Options::default()
+        };
+        ScanTree::build(&c.root(), &opts, &Progress::default())
+    };
+    let (whole, less) = (scan(false), scan(true));
+    let (all, own) = (whole.root_report(20), less.root_report(20));
+    assert_eq!(own.total_files, 5);
+    // The journal and the lock are in there too.
+    assert_eq!(all.total_files, 5 + 4 + 2);
+    assert!(all.not_entered.is_empty() && held_left_out(&all.not_entered).is_none());
+    let hidden = held_left_out(&own.not_entered).unwrap();
+    assert_eq!(hidden.folders, [c.root().join(HELD_DIR)]);
+    assert!(hidden.size >= 35_000, "{}", hidden.size);
+    assert!(own.complete);
+    // A snapshot keeps that it was left out.
+    let file = c.d.join("snap");
+    Snapshot::capture(&less).save(&file).unwrap();
+    let back = Snapshot::load(&file).unwrap().to_tree().unwrap();
+    assert_eq!(back.root_report(20).not_entered, own.not_entered);
+    c.done();
+}

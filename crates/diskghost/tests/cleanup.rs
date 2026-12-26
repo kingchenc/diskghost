@@ -91,6 +91,15 @@ fn a_plan_is_carried_out_undone_and_emptied() {
         (&held[0]["files"], &held[0]["state"]),
         (&2.into(), &"here".into())
     );
+    let shown = text(&ok(&["scan", "hold"]));
+    assert!(shown.contains("across 4 files"), "{shown}");
+    assert!(!shown.contains("left out"), "{shown}");
+    let hidden = text(&ok(&["scan", "hold", "--hide-held"]));
+    assert!(hidden.contains("across 0 files"), "{hidden}");
+    assert!(hidden.contains("KB in 1 holding folder"), "{hidden}");
+    let hidden = json(&ok(&["scan", "hold", "--hide-held", "--json"]));
+    let size = hidden["held_left_out"]["size"].as_u64().unwrap();
+    assert!(size >= 120_000, "{size}");
     let one = json(&ok(&["undo", "--file", "root/copies/one", "--json"]));
     assert_eq!((&one["returned"], copies()), (&1.into(), 1));
     // Something new is there: it is named, and the exit code says so.

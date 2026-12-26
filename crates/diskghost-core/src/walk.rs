@@ -58,6 +58,15 @@ pub(crate) fn default_threads() -> usize {
 }
 
 impl Batch {
+    /// `folder` is there and not entered.
+    pub(crate) fn leave_out(&mut self, folder: PathBuf, reason: Reason) {
+        self.subdirs.push(folder.clone());
+        self.not_entered.push(NotEntered {
+            path: folder,
+            reason,
+        });
+    }
+
     pub(crate) fn new(dir: PathBuf) -> Batch {
         Batch {
             dir,
@@ -87,6 +96,7 @@ struct Ctx<'a> {
     root: &'a Path,
     glob: globset::GlobSet,
     skip_programs: bool,
+    hide_held: bool,
     max_depth: Option<usize>,
     bounds: &'a Bounds,
     progress: &'a Progress,
@@ -179,6 +189,7 @@ fn walk_in(
         root,
         glob: build_globset(&opts.exclude),
         skip_programs: opts.skip_programs,
+        hide_held: opts.hide_held,
         max_depth: opts.max_depth,
         bounds,
         progress,
@@ -215,6 +226,11 @@ fn walk_in(
             sink(batch);
         }
     });
+}
+
+/// Whether `folder` has the name of a holding folder.
+pub(crate) fn is_held(folder: &Path) -> bool {
+    folder.file_name().is_some_and(|n| n == crate::HELD_DIR)
 }
 
 /// How a tree was read.
@@ -344,6 +360,10 @@ fn list(
                     continue;
                 }
                 system::measure_target(&link)
+            }
+            Kind::Dir if ctx.hide_held && is_held(&path) => {
+                b.leave_out(path, Reason::Held);
+                continue;
             }
             Kind::Dir => {
                 let at = real.as_ref().unwrap_or(&path);
@@ -896,6 +916,7 @@ mod tests {
             root: &d,
             glob: build_globset(&[]),
             skip_programs: false,
+            hide_held: false,
             max_depth: None,
             bounds: &bounds,
             progress: &progress,

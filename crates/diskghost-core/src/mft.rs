@@ -841,6 +841,10 @@ pub(crate) fn walk(
             if opts.skip_programs && program(&p) {
                 continue;
             }
+            if e.is_dir && opts.hide_held && crate::walk::is_held(&p) {
+                b.leave_out(p, crate::Reason::Held);
+                continue;
+            }
             if e.is_dir {
                 if descend {
                     if e.cloud {

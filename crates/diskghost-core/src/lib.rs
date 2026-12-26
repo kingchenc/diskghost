@@ -50,8 +50,8 @@ pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
 pub use held::{
-    apply_plan, data_dir, empty_held, held_plans, undo, ApplyReport, EmptyReport, HeldPlan,
-    HeldState, HoldOptions, Left, UndoReport,
+    apply_plan, data_dir, empty_held, held_left_out, held_plans, undo, ApplyReport, EmptyReport,
+    HeldLeftOut, HeldPlan, HeldState, HoldOptions, Left, UndoReport,
 };
 pub use mounts::{mounts, Mount};
 pub use plan::{
@@ -111,6 +111,9 @@ pub struct Options {
     /// Leave out what belongs to installed programs and games below the root, as
     /// [`is_program`] knows it.
     pub skip_programs: bool,
+    /// Leave the holding folders of clean-up plans out: they are named as
+    /// [`NotEntered`], and [`held_left_out`] says how much is in them.
+    pub hide_held: bool,
 }
 
 /// Live progress + cancellation shared with a running scan / duplicate search.

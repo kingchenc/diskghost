@@ -29,6 +29,9 @@ pub enum Reason {
     /// The same folder is measured at another place below the root: the data
     /// volume of a Mac shows its folders there and in `/`.
     ShownElsewhere,
+    /// Copies a clean-up plan put aside wait in it, and the walk was to leave
+    /// those out.
+    Held,
 }
 
 impl std::fmt::Display for Reason {
@@ -39,6 +42,7 @@ impl std::fmt::Display for Reason {
             Reason::FirstUse => "mounted when first used",
             Reason::Loop => "the same folders over and over",
             Reason::ShownElsewhere => "measured where it is shown first",
+            Reason::Held => "a clean-up plan's holding folder",
         })
     }
 }
