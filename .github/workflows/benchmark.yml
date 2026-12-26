@@ -1,0 +1,29 @@
+name: Benchmark
+
+# Whether Diskghost has to be measured anew beside other programs: asked once a day, and
+# right after a release. All the rest - what is measured, how, and the results - lies in
+# a branch of its own, `benchmark`; main has nothing of it but this timer, which GitHub
+# starts only from here. Nothing new, nothing done.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      again:
+        description: Measure although nothing is new
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  benchmark:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    uses: kingchenc/diskghost/.github/workflows/benchmark.yml@benchmark
+    permissions:
+      contents: write # the branch `benchmark`; only the job that writes the result gets it
+    with:
+      again: ${{ github.event_name == 'workflow_dispatch' && inputs.again }}
