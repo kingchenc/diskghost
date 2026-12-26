@@ -1,4 +1,6 @@
-<h1 align="center">Diskghost 👻</h1>
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/kingchenc/diskghost/main/assets/banner.png" alt="Diskghost: your disk is haunted. Hunt the space eaters, bust the duplicates." width="100%">
+</h1>
 
 <p align="center"><b>Fast disk-usage &amp; duplicate finder, written in Rust.</b><br>
 Find where your space went, hunt down byte-identical duplicates, and reclaim the space — from a CLI, a JSON API for agents, or a modern desktop app.</p>
