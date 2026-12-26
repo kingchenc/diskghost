@@ -891,8 +891,17 @@ function renderAll() {
   renderHeldButton();
   renderRemembered();
   renderJobs();
+  bringIntoView();
   renderMain();
   renderQueueInfo();
+}
+
+// The list is as long as its scans: one that was just begun can be below what is seen.
+let broughtId = null;
+function bringIntoView() {
+  if (activeId === broughtId) return;
+  broughtId = activeId;
+  jobRows.get(activeId)?.row.scrollIntoView({ block: "nearest" });
 }
 
 function renderQueueInfo() {
