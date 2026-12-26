@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard};
 
 use crate::bounds::{Bounds, Leads, NotEntered, Reason};
 use crate::ignore::{LeftOut, Rules};
@@ -63,6 +63,11 @@ pub(crate) fn default_threads() -> usize {
 }
 
 impl Batch {
+    /// How many it holds, and itself.
+    fn entries(&self) -> usize {
+        1 + self.files.len() + self.subdirs.len() + self.links.len() + self.others.len()
+    }
+
     /// `folder` is there and not entered.
     pub(crate) fn leave_out(&mut self, folder: PathBuf, reason: Reason) {
         self.subdirs.push(folder.clone());
@@ -95,6 +100,61 @@ impl Batch {
     }
 }
 
+/// So many entries wait at most for the caller, who may be slower than the walk: on a
+/// busy machine half of a scan could wait, and need more memory than its tree. Far
+/// more than wait where nothing holds it up, so it slows nothing down.
+const WAIT_MOST: usize = if cfg!(test) { 64 } else { 1 << 17 };
+
+/// The room for batches that are listed and not taken yet.
+#[derive(Default)]
+struct Room {
+    waiting: Mutex<Waiting>,
+    freed: Condvar,
+    #[cfg(test)]
+    order: tests::Order,
+}
+
+#[derive(Default)]
+struct Waiting {
+    entries: usize,
+    /// Nobody takes any more.
+    closed: bool,
+}
+
+impl Room {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until there is room, and take it. A batch is never cut, so the last one in
+    /// may take more than there is.
+    fn enter(&self, entries: usize) {
+        let full = |w: &mut Waiting| w.entries >= WAIT_MOST && !w.closed;
+        let waiting = self.freed.wait_while(self.lock(), full);
+        waiting.unwrap_or_else(|e| e.into_inner()).entries += entries;
+    }
+
+    fn leave(&self, entries: usize) {
+        let mut waiting = self.lock();
+        let before = waiting.entries;
+        waiting.entries -= entries;
+        // Once for all of them, and not for each batch.
+        if before >= WAIT_MOST / 2 && waiting.entries < WAIT_MOST / 2 {
+            self.freed.notify_all();
+        }
+    }
+}
+
+/// Lets all in when it goes, also in a panic: else the walk would wait forever.
+struct Taking<'a>(&'a Room);
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0.freed.notify_all();
+    }
+}
+
 /// A folder to be listed.
 struct Dir {
     path: PathBuf,
@@ -113,6 +173,7 @@ struct Ctx<'a> {
     bounds: &'a Bounds,
     progress: &'a Progress,
     tx: mpsc::Sender<Batch>,
+    room: &'a Room,
     /// The folders already entered, by their own paths — only kept when
     /// following links, where a link back up the tree would otherwise loop
     /// forever.
@@ -219,6 +280,19 @@ fn walk_in(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) {
+    walk_into(&Room::default(), root, real, opts, bounds, progress, sink)
+}
+
+/// [`walk_in`], with the room its batches wait in.
+fn walk_into(
+    room: &Room,
+    root: &Path,
+    real: PathBuf,
+    opts: &Options,
+    bounds: &Bounds,
+    progress: &Progress,
+    sink: &mut dyn FnMut(Batch),
+) {
     let threads = crate::disk::listers(opts.threads, root);
     let (tx, rx) = mpsc::channel();
     let ctx = Ctx {
@@ -229,6 +303,7 @@ fn walk_in(
         bounds,
         progress,
         tx,
+        room,
         seen: Mutex::default(),
         links: Mutex::default(),
     };
@@ -257,7 +332,9 @@ fn walk_in(
             }
             // `ctx` (and with it the sender) drops here, ending the receiver loop.
         });
+        let taking = Taking(room);
         for batch in rx {
+            taking.0.leave(batch.entries());
             sink(batch);
         }
     });
@@ -291,6 +368,9 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: Dir) {
             ..Batch::new(dir.path)
         },
     };
+    #[cfg(test)]
+    let _passed = ctx.room.order.turn(b.dir == ctx.root);
+    ctx.room.enter(b.entries());
     let _ = ctx.tx.send(b);
 }
 
@@ -951,6 +1031,102 @@ mod tests {
         assert!(dirs.iter().any(|d| d == "Users"));
     }
 
+    /// Which batch is the first to be handed over, the root's or a folder's below it:
+    /// that hangs on which thread is faster, so a test says it. Else nobody waits.
+    #[derive(Default)]
+    pub(super) struct Order {
+        root_first: Option<bool>,
+        begun: Mutex<bool>,
+        go: Condvar,
+    }
+
+    /// The first is handed over when this goes.
+    pub(super) struct Passed<'a>(&'a Order);
+
+    impl Order {
+        pub(super) fn turn(&self, root: bool) -> Passed<'_> {
+            if self.root_first == Some(!root) {
+                let begun = self.begun.lock().unwrap();
+                drop(self.go.wait_while(begun, |begun| !*begun).unwrap());
+            }
+            Passed(self)
+        }
+    }
+
+    impl Drop for Passed<'_> {
+        fn drop(&mut self) {
+            if self.0.root_first.is_some() {
+                *self.0.begun.lock().unwrap() = true;
+                self.0.go.notify_all();
+            }
+        }
+    }
+
+    /// A walk over 100 folders of 4 files by 2 threads, whose caller has taken one batch
+    /// and takes no more until the room is full. It always gets full, whichever batch
+    /// that was: the root's has 101 entries, the others 500, and the room 64. The room is
+    /// full with the batch that fills it, so at least one thread waits or will.
+    fn walk_until_full(name: &str, root_first: bool, mut then: impl FnMut(Batch, &Progress)) {
+        let d = tmpdir(name);
+        for i in 0..400 {
+            write(&d.join(format!("{}/{i}.bin", i % 100)));
+        }
+        let (progress, bounds) = (Progress::default(), Bounds::with_network(&[], false));
+        let opts = Options {
+            threads: Some(2),
+            ..Options::default()
+        };
+        let room = Room {
+            order: Order {
+                root_first: Some(root_first),
+                ..Order::default()
+            },
+            ..Room::default()
+        };
+        let mut first = true;
+        walk_into(&room, &d, d.clone(), &opts, &bounds, &progress, &mut |b| {
+            if std::mem::take(&mut first) {
+                assert_eq!(b.dir == d, root_first);
+                while room.lock().entries < WAIT_MOST {
+                    std::thread::yield_now();
+                }
+            }
+            then(b, &progress);
+        });
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A caller that is slower than the walk: it waits, and nothing is lost.
+    #[test]
+    fn what_waits_for_a_slow_caller_is_bounded() {
+        for root_first in [true, false] {
+            let (mut taken, mut most) = (0, 0);
+            walk_until_full("slow", root_first, |b, progress| {
+                if taken == 0 {
+                    // Without a bound the walk would go on now.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                taken += b.files.len() as u64;
+                most = most.max(progress.files().saturating_sub(taken));
+            });
+            assert_eq!(taken, 400);
+            // What waits, and the folder each of the two has just listed.
+            assert!(most <= WAIT_MOST as u64 + 2 * 5, "{most} waited");
+        }
+    }
+
+    /// One that fails does not leave the walk waiting for it.
+    #[test]
+    fn a_caller_that_fails_ends_the_walk() {
+        for root_first in [true, false] {
+            let failed = std::panic::catch_unwind(|| {
+                walk_until_full("fails", root_first, |_, _| panic!("on purpose"));
+            });
+            let why = failed.unwrap_err();
+            assert_eq!(why.downcast_ref(), Some(&"on purpose"));
+        }
+    }
+
     #[test]
     fn cancel_is_asked_at_every_entry() {
         let d = tmpdir("cancel");
@@ -967,6 +1143,7 @@ mod tests {
             bounds: &bounds,
             progress: &progress,
             tx,
+            room: &Room::default(),
             seen: Mutex::default(),
             links: Mutex::default(),
         };

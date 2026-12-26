@@ -83,7 +83,7 @@ impl Case {
 
     fn about(&self, change: impl FnOnce(&mut About)) {
         let dir = self.drive().dir;
-        let mut about = About::read(&dir).unwrap();
+        let mut about = About::read(&dir).unwrap().unwrap();
         change(&mut about);
         about.write(&dir).unwrap();
     }
@@ -263,7 +263,7 @@ fn a_drive_is_known_again_and_can_be_forgotten() {
     assert!(drive.at != "Q:\\" && drive.last_seen > 1_000);
     assert_eq!(c.names(), ["a"]);
     // That was written down.
-    assert!(About::read(&drive.dir).unwrap().last_seen > 1_000);
+    assert!(About::read(&drive.dir).unwrap().unwrap().last_seen > 1_000);
 
     c.about(|a| {
         a.volume.id = Some("taken off".into());
@@ -299,6 +299,8 @@ fn what_cannot_be_read_is_learned_anew() {
     let whole = std::fs::read(&files).unwrap();
     for damage in [
         b"DGDRIVE1".to_vec(),
+        b"DGDRIVE2".to_vec(),
+        Vec::new(),
         whole[..whole.len() / 2].to_vec(),
         vec![0; 50],
     ] {
@@ -312,6 +314,153 @@ fn what_cannot_be_read_is_learned_anew() {
     std::fs::remove_file(c.root.join("7")).unwrap();
     c.scan(&c.root, &Options::default());
     assert_eq!(c.known().len(), 199);
+    c.done();
+}
+
+/// A drive of which something is damaged or gone is listed and says so, a search over
+/// all drives too, and it can be forgotten or learned anew.
+#[test]
+fn a_damaged_drive_does_not_vanish() {
+    let c = Case::new("vanish");
+    c.put("a/one", &[1; 5_000]);
+    c.put("b/two", &[2; 5_000]);
+    c.scan(&c.root, &Options::default());
+    let whole = c.drive();
+    let (dir, id) = (whole.dir.clone(), whole.id.clone());
+    assert_eq!(whole.unreadable, None);
+    let damaged = |d: &Drive| d.unreadable.as_ref().is_some_and(|u| u.damaged);
+    let (about, files) = (dir.join(ABOUT), dir.join("files"));
+    let text = std::fs::read(&about).unwrap();
+    let newer = String::from_utf8(text.clone()).unwrap();
+    let newer = newer.replace("\"diskghost_drive\": 1", "\"diskghost_drive\": 2");
+    let query = crate::Query {
+        pattern: "o".into(),
+        ..crate::Query::default()
+    };
+    let find = || crate::find_everywhere(&c.data, &query, &Progress::default()).unwrap();
+    let dupes = || {
+        let plan = c.d.join("plan");
+        let _ = std::fs::remove_file(&plan);
+        let opts = PlanOptions::default();
+        find_duplicates_everywhere(&c.data, &plan, &opts, &Progress::default(), None).unwrap()
+    };
+    assert_eq!((find().files, find().unreadable.len()), (2, 0));
+
+    // How it is damaged, and whether it is still known which drive it is.
+    type Damage<'a> = (&'a dyn Fn(), bool);
+    let damages: [Damage; 7] = [
+        (&|| std::fs::write(&about, "").unwrap(), false),
+        (
+            &|| std::fs::write(&about, vec![0; text.len()]).unwrap(),
+            false,
+        ),
+        (
+            &|| std::fs::write(&about, &text[..text.len() / 2]).unwrap(),
+            false,
+        ),
+        (&|| std::fs::write(&about, &newer).unwrap(), false),
+        (&|| std::fs::remove_file(&about).unwrap(), false),
+        (&|| std::fs::remove_file(&files).unwrap(), true),
+        (&|| std::fs::write(&files, vec![0; 200]).unwrap(), true),
+    ];
+    for (nth, (damage, named)) in damages.into_iter().enumerate() {
+        damage();
+        let drive = c.drive();
+        assert!(damaged(&drive) && drive.id == id, "{nth}: {drive:?}");
+        assert_eq!((drive.at == whole.at, drive.files == 2), (named, named));
+        assert_eq!(drive.name().contains(&id), !named, "{nth}");
+        for said in [find().unreadable, dupes().unreadable] {
+            assert_eq!(said.len(), 1, "{nth}: {said:?}");
+            assert!(said[0].contains(&drive.name()) && said[0].contains("damaged"));
+        }
+        // Listing it has not put anything right, or worse.
+        assert!(damaged(&c.drive()));
+        // Only what is read now is known, and said to have been read.
+        c.scan(&c.root.join("a"), &Options::default());
+        let drive = c.drive();
+        assert_eq!(
+            (&drive.unreadable, drive.folders.len()),
+            (&None, 1),
+            "{nth}"
+        );
+        assert!(drive.folders[0].path.ends_with('a'), "{nth}: {drive:?}");
+        assert_eq!(c.names(), ["a/one"], "{nth}");
+        c.scan(&c.root, &Options::default());
+        assert_eq!(c.names(), ["a/one", "b/two"], "{nth}");
+        assert_eq!(c.drive().folders.len(), 1);
+
+        damage();
+        assert!(forget_drive(&c.data, &id).unwrap(), "{nth}");
+        assert!(!dir.exists() && remembered_drives(&c.data).is_empty());
+        c.scan(&c.root, &Options::default());
+    }
+    // A drive with no file at all has no files to miss, and a strange folder is none.
+    for name in ["a", "b"] {
+        std::fs::remove_dir_all(c.root.join(name)).unwrap();
+    }
+    forget_drive(&c.data, &id).unwrap();
+    c.scan(&c.root, &Options::default());
+    assert_eq!((c.drive().files, c.drive().unreadable), (0, None));
+    std::fs::create_dir(c.data.join("drives/strange")).unwrap();
+    c.drive();
+    c.done();
+}
+
+/// What cannot be read now, and is not damaged, is said with its own reason, and a
+/// scan does not throw it away. A folder in the place of a file cannot be read by
+/// anybody, on any system.
+#[test]
+fn what_is_only_not_to_be_had_is_not_called_damaged() {
+    let c = Case::new("held-back");
+    c.put("a", &[1; 5_000]);
+    c.scan(&c.root, &Options::default());
+    let whole = c.drive();
+    for (file, named) in [(ABOUT, false), ("files", true), ("more", true)] {
+        let (at, aside) = (whole.dir.join(file), c.d.join("aside"));
+        let is_there = at.exists();
+        if is_there {
+            std::fs::rename(&at, &aside).unwrap();
+        }
+        std::fs::create_dir(&at).unwrap();
+        let reason = std::fs::read(&at).unwrap_err().to_string();
+
+        let query = crate::Query {
+            pattern: "a".into(),
+            ..crate::Query::default()
+        };
+        let found = crate::find_everywhere(&c.data, &query, &Progress::default()).unwrap();
+        let (plan, opts) = (c.d.join("plan"), PlanOptions::default());
+        let progress = Progress::default();
+        let dupes = find_duplicates_everywhere(&c.data, &plan, &opts, &progress, None).unwrap();
+        std::fs::remove_file(&plan).unwrap();
+        for (drives, said) in [
+            (&found.drives, &found.unreadable),
+            (&dupes.drives, &dupes.unreadable),
+        ] {
+            let bad = drives[0].unreadable.as_ref().unwrap();
+            assert!(!bad.damaged && bad.why.contains(&reason), "{file}: {bad:?}");
+            assert!(!bad.why.contains("damaged"), "{bad:?}");
+            assert_eq!(said, &[format!("{}: {}", drives[0].name(), bad.why)]);
+        }
+        let listed = c.drive();
+        // That the pieces beside the files cannot be read is seen when they are.
+        assert_eq!(listed.unreadable.is_some(), file != "more", "{file}");
+        assert_eq!(listed.id, whole.id);
+        let known = |d: &Drive| (d.at.clone(), d.state, d.files, d.folders.clone());
+        assert_eq!(known(&listed) == known(&whole), named, "{file}: {listed:?}");
+
+        // A scan says it too, and leaves all as it is.
+        let progress = Progress::default();
+        progress.record();
+        ScanTree::build(&c.root, &Options::default(), &progress);
+        let failed = remember(&progress, &c.data, None).unwrap_err().to_string();
+        assert!(failed.contains(&reason), "{failed}");
+        std::fs::remove_dir(&at).unwrap();
+        if is_there {
+            std::fs::rename(&aside, &at).unwrap();
+        }
+        assert_eq!((c.drive().unreadable, c.names()), (None, vec!["a".into()]));
+    }
     c.done();
 }
 
@@ -616,7 +765,7 @@ fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
 
     // Both drives on the shelf: the copies are shown, and nothing can go.
     let dir = here.dir;
-    let mut about = About::read(&dir).unwrap();
+    let mut about = About::read(&dir).unwrap().unwrap();
     about.volume.id = Some("taken off too".into());
     about.write(&dir).unwrap();
     let s = everywhere(&c, &PlanOptions::default());

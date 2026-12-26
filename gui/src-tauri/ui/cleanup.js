@@ -269,7 +269,7 @@ function dupeNotes(j, preview) {
   if (j.outcome) out.push(outcomeBox(j.outcome, () => { j.outcome = null; dupUi?.refresh(false); }));
   if (j.siftError) say(`⚠ ${j.siftError}`, false);
   if (j.found.broken_off) say(`⚠ ${t("brokenOff")}`, false);
-  for (const why of j.found.unreadable || []) say(`⚠ ${why}. ${t("scanAgain")}`, false);
+  for (const text of unreadNotes(j.found.drives || [])) say(text, false);
   const leftOut = notEnteredNote(j.notEntered);
   if (leftOut) out.push(leftOut);
   const s = j.shown;
