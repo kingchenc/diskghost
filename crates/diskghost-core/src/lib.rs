@@ -702,6 +702,19 @@ pub fn reclaim(
     action: ReclaimAction,
     dry_run: bool,
 ) -> ReclaimReport {
+    reclaim_across(root, root, keep, remove, size, action, dry_run)
+}
+
+/// [`reclaim`] where the file that stays lies below another folder than the copies.
+pub(crate) fn reclaim_across(
+    kept_root: &Path,
+    root: &Path,
+    keep: &Seen,
+    remove: &[Seen],
+    size: u64,
+    action: ReclaimAction,
+    dry_run: bool,
+) -> ReclaimReport {
     let mut report = ReclaimReport {
         removed: 0,
         reclaimed: 0,
@@ -710,7 +723,7 @@ pub fn reclaim(
         dry_run,
     };
     for copy in remove.iter().filter(|c| c.path != keep.path) {
-        match reclaim_one(root, keep, copy, size, action, dry_run) {
+        match reclaim_one((kept_root, root), keep, copy, size, action, dry_run) {
             Ok(freed) => {
                 report.removed += 1;
                 report.reclaimed = report.reclaimed.saturating_add(freed);
@@ -732,14 +745,14 @@ pub fn reclaim(
 
 /// The bytes that came free.
 fn reclaim_one(
-    root: &Path,
+    (kept_root, root): (&Path, &Path),
     keep: &Seen,
     copy: &Seen,
     size: u64,
     action: ReclaimAction,
     dry_run: bool,
 ) -> Result<u64, Why> {
-    let (kept, facts) = careful::look_at_both(root, keep, copy, size)?;
+    let (kept, facts) = careful::look_at_both(kept_root, root, keep, copy, size)?;
     let freed = if facts.names > 1 { 0 } else { size };
     let both = ((&*keep.path, &kept), (&*copy.path, &facts));
     // Where nothing could tell that they are two, not even a dry run counts it.

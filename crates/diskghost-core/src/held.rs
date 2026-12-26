@@ -26,8 +26,8 @@ use crate::careful::{
 use crate::dupes::{replace_file, thrown_away};
 use crate::ignore::{IgnoreList, Ignoring};
 use crate::journal::{
-    is_there, peek, peek_all, read_small, GroupRecord, Held, MoveRecord, Record, State, Waiting,
-    FILES,
+    is_there, peek, peek_all, read_small, Elsewhere, GroupRecord, Held, MoveRecord, Record, State,
+    Waiting, FILES,
 };
 use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
@@ -574,8 +574,19 @@ struct Job {
 struct Together {
     size: u64,
     hash: String,
-    /// The files that stay on the same volume.
-    keep: Vec<(PlanFile, Seen)>,
+    /// The files that stay: those on the same volume first, and where the plan goes
+    /// over drives those on others that are there.
+    keep: Vec<Stay>,
+    /// The drive of one that stays is not there.
+    away: bool,
+}
+
+/// A file that stays.
+struct Stay {
+    file: PlanFile,
+    seen: Seen,
+    /// Where its volume is mounted.
+    root: PathBuf,
 }
 
 struct Applying<'a> {
@@ -647,13 +658,20 @@ pub(crate) fn apply_watched(
         let mut together: HashMap<u32, Arc<Together>> = HashMap::new();
         for f in &g.remove {
             let group = together.entry(f.place.volume).or_insert_with(|| {
-                let root = run.root(f.place.volume).ok();
-                let same = g.keep.iter().filter(|k| k.place.volume == f.place.volume);
-                let keep = same.filter_map(|k| Some((k.clone(), k.seen(root?)?)));
+                let same = |k: &&PlanFile| k.place.volume == f.place.volume;
+                let across = run.head.across_drives;
+                let others = g.keep.iter().filter(|k| across && !same(k));
+                let keep = g.keep.iter().filter(same).chain(others.clone());
+                let keep = keep.filter_map(|k| {
+                    let root = run.root(k.place.volume).ok()?.clone();
+                    let (file, seen) = (k.clone(), k.seen(&root)?);
+                    Some(Stay { file, seen, root })
+                });
                 Arc::new(Together {
                     size: g.size,
                     hash: g.hash.clone(),
-                    keep: keep.filter(|(_, k)| !thrown_away(&k.path)).collect(),
+                    keep: keep.filter(|k| !thrown_away(&k.seen.path)).collect(),
+                    away: others.clone().any(|k| run.root(k.place.volume).is_err()),
                 })
             });
             match run.job(line, f, group) {
@@ -748,8 +766,8 @@ impl Applying<'_> {
     fn witness(&self, job: &Job) -> Result<(usize, Facts, Facts), Why> {
         let root = self.root(job.volume as u32)?;
         let mut first = None;
-        for (nth, (_, kept)) in job.group.keep.iter().enumerate() {
-            match look_at_both(root, kept, &job.copy, job.group.size) {
+        for (nth, kept) in job.group.keep.iter().enumerate() {
+            match look_at_both(&kept.root, root, &kept.seen, &job.copy, job.group.size) {
                 Ok((kept, copy)) => return Ok((nth, kept, copy)),
                 Err(why) if why.is_of_kept() => {
                     first.get_or_insert(why);
@@ -758,7 +776,10 @@ impl Applying<'_> {
             }
         }
         // None on this drive: one on another may be there to have two of it.
-        Err(first.unwrap_or(Why::OtherDrive))
+        Err(first.unwrap_or(match job.group.away {
+            true => Why::KeptDriveAway,
+            false => Why::OtherDrive,
+        }))
     }
 
     fn batch(&mut self, jobs: Vec<Job>, progress: &Progress) -> Result<(), PlanError> {
@@ -873,7 +894,7 @@ impl Applying<'_> {
             std::fs::create_dir_all(folder)?;
         }
         move_new(&old, &new, &facts, &held.outside(&old, n), self.watch)?;
-        let why = match look_again(&job.group.keep[nth].1.path) {
+        let why = match look_again(&job.group.keep[nth].seen.path) {
             Ok(now) if kept.unchanged(&now) => return Ok(()),
             // It went away with the copy: one file, seen at two paths.
             Err(Why::Gone) => Why::OneFileTwoPaths,
@@ -890,13 +911,22 @@ impl Applying<'_> {
                 return Ok(*nth);
             }
         }
+        let keep = job.group.keep.iter();
+        let others = keep.clone().enumerate();
+        let others = others.filter(|(_, k)| k.file.place.volume as usize != job.volume);
+        let elsewhere = others.map(|(n, k)| Elsewhere {
+            file: n as u32,
+            volume: self.head.volumes[k.file.place.volume as usize].clone(),
+        });
+        let elsewhere = elsewhere.collect();
         let held = &mut self.holds[hold];
         let nth = held.groups();
         held.write(&Record::Group(GroupRecord {
             n: nth,
             size: job.group.size,
             hash: job.group.hash.clone(),
-            keep: job.group.keep.iter().map(|k| k.0.clone()).collect(),
+            keep: keep.map(|k| k.file.clone()).collect(),
+            elsewhere,
         }))?;
         self.last_group.insert(hold, (job.line, nth));
         Ok(nth)
@@ -1340,6 +1370,8 @@ fn delete(
     }
     let all = of(held, State::Held);
     let mut witness: Option<(u32, Result<Witness, Why>)> = None;
+    // Where the drives of files that stay elsewhere are: asked once.
+    let mut drives: Vec<(Volume, Result<PathBuf, Why>)> = Vec::new();
     for part in all.chunks(AT_ONCE) {
         if progress.cancelled() {
             report.cancelled = true;
@@ -1353,7 +1385,7 @@ fn delete(
             let m = held.record(n)?;
             if witness.as_ref().is_none_or(|w| w.0 != m.group) {
                 let kept = match held.group(m.group)? {
-                    Some(group) => still_there(&held.root, &group, progress),
+                    Some(group) => still_there(&held.root, &group, &mut drives, progress),
                     None => Err(Why::NoKeptKnown),
                 };
                 witness = Some((m.group, kept));
@@ -1391,9 +1423,32 @@ fn delete(
 
 /// The first of the files that stayed whose content is still the group's. Where all
 /// have another one by now, the first that can be read: the copy may have it too.
-fn still_there(root: &Path, group: &GroupRecord, progress: &Progress) -> Result<Witness, Why> {
+fn still_there(
+    root: &Path,
+    group: &GroupRecord,
+    drives: &mut Vec<(Volume, Result<PathBuf, Why>)>,
+    progress: &Progress,
+) -> Result<Witness, Why> {
     let (mut first, mut other) = (None, None);
-    for kept in &group.keep {
+    for (nth, kept) in group.keep.iter().enumerate() {
+        let elsewhere = group.elsewhere.iter().find(|e| e.file as usize == nth);
+        let root = match elsewhere.map(|e| &e.volume) {
+            None => root,
+            Some(volume) => {
+                if !drives.iter().any(|(v, _)| v == volume) {
+                    let there = volume.locate().map_err(|_| Why::KeptDriveAway);
+                    drives.push((volume.clone(), there));
+                }
+                let known = drives.iter().find(|(v, _)| v == volume);
+                match known.map(|k| &k.1) {
+                    Some(Ok(root)) => root,
+                    _ => {
+                        first = first.or(Some(Why::KeptDriveAway));
+                        continue;
+                    }
+                }
+            }
+        };
         let read = match kept.seen(root) {
             Some(k) if behind_a_link(root, &k.path) => Err(Why::KeptBehindALink),
             Some(k) => Witness::read(&k.path, progress),

@@ -130,7 +130,7 @@ function dupesFollow() {
 function foundIt(j, found) {
   j.found = found;
   j.notEntered = found.not_entered;
-  j.choose = { sort: "saves", asPlanned: j.kind === "plan" };
+  j.choose = { sort: "saves", asPlanned: j.kind === "plan", across: found.across_drives };
   j.outcome = null;
   j.sifted = null;
 }
@@ -175,6 +175,7 @@ function dupesView(j) {
       numberInput(settings.min_mb, 0, 1_000_000, (v) => { settings.min_mb = v ?? 0; saveSettings(); }), " MB"),
     el("label", { class: "inlabel" }, `${t("sort")} `,
       selectInput(j.choose.sort, [["saves", t("sortWasted")], ["size", t("sortSize")], ["files", t("sortCount")]], (sort) => choose({ sort }))),
+    preview && j.shown?.volumes?.length > 1 ? acrossSwitch(j, choose) : null,
     el("span", { class: "grow" }),
     preview ? null : el("button", { type: "button", class: "primary", id: "btn-clean", onclick: () => { j.preview = true; renderMain(); } }, `🧹 ${t("cleanUp")}`));
   wrap.append(bar);
@@ -253,6 +254,14 @@ function dupesView(j) {
   return wrap;
 }
 
+// Copies on another drive than the file that stays may be a backup: they go only
+// where that is switched on here.
+function acrossSwitch(j, choose) {
+  const box = el("input", { type: "checkbox", id: "across", onchange: (e) => choose({ across: e.target.checked }) });
+  box.checked = Boolean(j.choose.across);
+  return el("label", { class: "inlabel", title: t("acrossD") }, box, ` ${t("across")}`);
+}
+
 // What has to be said of the result, a line each.
 function dupeNotes(j, preview) {
   const out = [];
@@ -264,6 +273,7 @@ function dupeNotes(j, preview) {
   const leftOut = notEnteredNote(j.notEntered);
   if (leftOut) out.push(leftOut);
   const s = j.shown;
+  if (preview && j.choose.across && s?.volumes?.length > 1) say(`⚠ ${t("acrossSay")}`, false);
   if (s?.ignored) {
     say(`🙈 ${t("ignoredSay")(filesOf(s.ignored), s.ignored_like)} `, true,
       el("button", { type: "button", class: "link-btn", onclick: () => openSettings("ignore") }, t("ignoreShow")));

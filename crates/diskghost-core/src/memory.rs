@@ -408,6 +408,9 @@ impl Piece {
 
 // ------------------------------- all of a drive -------------------------------
 
+/// A file: the key of its folder, its name, and what is known of it.
+pub(crate) type Remembered<'a> = (&'a [u8], &'a [u8], Past);
+
 /// The files of a drive, one after the other.
 pub(crate) struct Memory {
     /// The oldest first.
@@ -445,7 +448,7 @@ impl Memory {
     }
 
     /// The next file: its folder, its name, and what is known of it.
-    pub(crate) fn next(&mut self) -> Result<Option<(&[u8], &[u8], Past)>> {
+    pub(crate) fn next(&mut self) -> Result<Option<Remembered<'_>>> {
         loop {
             let open = self.pieces.iter().filter(|p| !p.done);
             let Some(first) = open.map(Piece::at).min() else {

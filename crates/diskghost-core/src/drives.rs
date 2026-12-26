@@ -104,7 +104,7 @@ impl Drive {
     }
 
     pub(crate) fn memory(&self) -> Result<Memory, PlanError> {
-        Memory::open(&self.dir).map_err(|e| failed(&self.name(), e))
+        Memory::open(&self.dir).map_err(|e| failed(self.name(), e))
     }
 
     /// For people: its own name, and where it is or was.

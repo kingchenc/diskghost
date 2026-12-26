@@ -340,6 +340,8 @@
       folders_of: choose.folders?.group ?? null,
       // A plan that was opened has its own rule.
       keep: choose.asPlanned ? null : s.keep_copy,
+      // Copies on another drive may be a backup: off until it is switched on.
+      across_drives: Boolean(choose.across),
       sort: choose.sort || "saves",
     };
   }

@@ -31,7 +31,7 @@ use crate::plan::{
     Writer,
 };
 use crate::volume::{label, path_now, readable, Volume};
-use crate::{phase, reclaim, Left, Progress, ReclaimAction};
+use crate::{phase, reclaim_across, Left, Progress, ReclaimAction};
 
 /// So many groups are read at once, where they lie close together.
 const AT_ONCE: usize = 512;
@@ -61,6 +61,9 @@ pub struct Sift {
     /// Which file of a group stays, where that is not to be what the plan says. A
     /// folder whose files stay in the plan goes before it.
     pub keep: Option<Keep>,
+    /// Whether copies on another drive than the file that stays can go, where that is
+    /// not to be what the plan says.
+    pub across_drives: Option<bool>,
     pub sort: Sort,
 }
 
@@ -443,6 +446,8 @@ struct Looked {
     planned: usize,
     /// Which one stays; it means nothing where no file is shown.
     kept: usize,
+    /// Copies on other drives can go too.
+    across: bool,
 }
 
 fn folder_of(path: &str) -> &Path {
@@ -513,7 +518,7 @@ impl Looked {
                 Some(Stays::Away)
             } else if f.copy == copy {
                 Some(Stays::SameFile)
-            } else if f.file.place.volume != volume {
+            } else if f.file.place.volume != volume && !self.across {
                 Some(Stays::OtherDrive)
             } else {
                 None
@@ -771,6 +776,7 @@ impl Preview {
             files,
             planned,
             kept: 0,
+            across: self.across(),
         };
         let own = self.kept.get(&group).map(|k| *k as usize);
         let own = own.or((!self.another_rule()).then_some(0));
@@ -779,6 +785,11 @@ impl Preview {
         let kept = kept.or_else(|| Some(l.seen().next()?.0));
         l.keeps(kept.unwrap_or(0));
         Ok(l)
+    }
+
+    fn across(&self) -> bool {
+        let own = self.head.across_drives;
+        self.rules.sift.across_drives.unwrap_or(own)
     }
 
     fn keep_by(&self) -> Keep {
@@ -806,7 +817,7 @@ impl Preview {
         let rank = |(i, f): &(usize, &Face)| {
             let tier = match f.file.why {
                 Some(Stays::KeepIn) => 0,
-                Some(Stays::OtherDrive) if !self.another_rule() => 2,
+                Some(Stays::OtherDrive) if !self.another_rule() && !l.across => 2,
                 _ => 1,
             };
             let place = &f.file.place;
@@ -1195,6 +1206,7 @@ impl Preview {
             min_size: self.rules.sift.min_size.max(self.head.min_size),
             exclude: self.rules.sift.exclude.clone(),
             keep: self.keep_by(),
+            across_drives: self.across(),
             ..self.head_now()
         };
         let mut out = Writer::new(file, 0)?;
@@ -1241,12 +1253,15 @@ impl Preview {
         }
         for group in groups {
             let l = self.looked(group)?;
-            let volume = l.files[l.kept].file.place.volume;
-            let root = match roots.get(volume as usize) {
+            let root = |f: &Face| match roots.get(f.file.place.volume as usize) {
                 Some(Ok(root)) => Ok(root),
                 Some(Err(why)) => Err(why.clone()),
                 None => Err(Why::NoSuchVolume),
             };
+            let kept = &l.files[l.kept];
+            let kept = root(kept)
+                .map_err(|_| Why::KeptDriveAway)
+                .and_then(|root| Ok((root, kept.file.seen(root).ok_or(Why::NoPath)?)));
             for (i, f) in l.on() {
                 if progress.cancelled() {
                     report.cancelled = true;
@@ -1255,14 +1270,15 @@ impl Preview {
                 let mut leave = |why: &Why| {
                     report.left.push(left(f.file.place.shown.clone(), why));
                 };
-                let seen = |f: &Face, root: &Path| f.file.seen(root).ok_or(Why::NoPath);
-                let both = root.clone().and_then(|root| {
-                    let kept = seen(&l.files[l.kept], root)?;
-                    Ok((root, kept, seen(f, root)?))
+                let both = kept.clone().and_then(|kept| {
+                    let root = root(f)?;
+                    Ok((kept, root, f.file.seen(root).ok_or(Why::NoPath)?))
                 });
                 match both {
-                    Ok((root, kept, copy)) => {
-                        let done = reclaim(root, &kept, &[copy], l.size, action, false);
+                    Ok(((kept_root, kept), root, copy)) => {
+                        let copies = [copy];
+                        let done =
+                            reclaim_across(kept_root, root, &kept, &copies, l.size, action, false);
                         done.left.iter().for_each(|l| leave(&l.reason));
                         if done.removed > 0 {
                             report.removed += 1;

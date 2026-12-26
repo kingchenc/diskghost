@@ -118,6 +118,9 @@ pub struct PlanOptions {
     /// The user's Downloads folder, for [`Keep::Original`]. Asked of the system where
     /// it is not said.
     pub downloads: Option<PathBuf>,
+    /// Copies go also where the file that stays is on another drive. They may be
+    /// backups, so that is asked for by itself.
+    pub across_drives: bool,
     /// What is searched. Links are never followed, whatever this says.
     pub walk: Options,
 }
@@ -329,6 +332,9 @@ pub struct PlanHead {
     /// The user's Downloads folder, where some of it was searched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads: Option<Place>,
+    /// Copies go also where the file that stays is on another drive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub across_drives: bool,
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -1136,6 +1142,7 @@ impl<'a> Search<'a> {
                 .map(named)
                 .collect(),
             downloads: self.downloads.as_ref().map(|(own, at)| at.place(own)),
+            across_drives: self.opts.across_drives,
             exclude: self.opts.walk.exclude.clone(),
         };
         out.line(&head)?;
@@ -1483,10 +1490,10 @@ impl<'a> Search<'a> {
                 Stays::Away
             } else if in_there(c) {
                 Stays::KeepIn
-            } else if c
-                .names
-                .iter()
-                .any(|n| folder(n).volume != folder(best).volume)
+            } else if !self.opts.across_drives
+                && c.names
+                    .iter()
+                    .any(|n| folder(n).volume != folder(best).volume)
             {
                 Stays::OtherDrive
             } else {

@@ -286,13 +286,14 @@ test("siftOf takes the settings as they are now and what the view chose", () => 
   const s = lib.mergeSettings({ min_mb: 2, max_depth: 3, presets: ["logs"], custom: [{ pattern: "*.bak", on: true }] });
   assert.deepEqual(lib.siftOf(s), {
     min_size: 2 * 1024 * 1024, exclude: ["*.log", "*.bak"], max_depth: 3,
-    text: "", endings: null, folders_of: null, keep: "original", sort: "saves",
+    text: "", endings: null, folders_of: null, keep: "original", across_drives: false, sort: "saves",
   });
   const chosen = lib.siftOf(s, { text: "abc", cat: "audio", folders: { group: 0, dirs: ["/a"] }, sort: "size" });
   assert.deepEqual([chosen.text, chosen.folders_of, chosen.sort], ["abc", 0, "size"]);
   assert.ok(chosen.endings.of.includes("mp3"));
   assert.equal(lib.siftOf(lib.mergeSettings({ keep_copy: "newest" })).keep, "newest");
   assert.equal(lib.siftOf(lib.mergeSettings({ keep_copy: "best" })).keep, "original");
+  assert.equal(lib.siftOf(s, { across: true }).across_drives, true);
   // A plan that was opened keeps what it says.
   assert.equal(lib.siftOf(s, { asPlanned: true }).keep, null);
   // Nothing is left out that the user did not leave out.

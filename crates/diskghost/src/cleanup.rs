@@ -33,6 +33,10 @@ pub struct PlanArgs {
     /// has any copy counts). Where none has one, --keep says which stays.
     #[arg(long, value_name = "DIR")]
     keep_in: Vec<PathBuf>,
+    /// Take away copies on other drives than the file that stays too. They may be
+    /// your backup: without this they are listed, and stay.
+    #[arg(long)]
+    across_drives: bool,
     /// Glob(s) to exclude (repeatable), matched on path/component/name.
     #[arg(long)]
     exclude: Vec<String>,
@@ -106,6 +110,7 @@ pub fn plan(args: PlanArgs, json: bool) -> ExitCode {
         keep: args.keep.into(),
         keep_in: args.keep_in,
         downloads: None,
+        across_drives: args.across_drives,
         walk: Options {
             exclude: args.exclude,
             ignore,
@@ -170,7 +175,8 @@ fn print_plan(s: &PlanSummary) {
     );
     if s.other_drive > 0 {
         println!(
-            "  {} file(s) on another drive than the file that stays: listed, and left there",
+            "  {} file(s) on another drive than the file that stays: listed, and left there \
+             (--across-drives takes them too)",
             s.other_drive
         );
     }

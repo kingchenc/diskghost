@@ -60,6 +60,8 @@ pub struct Found {
     not_entered: Vec<NotEntered>,
     /// Entries that could not be read.
     skipped: u64,
+    /// Copies on other drives than the file that stays are proposed too.
+    across_drives: bool,
     /// The search was broken off: the largest savings it had found are there.
     broken_off: bool,
 }
@@ -168,6 +170,7 @@ pub(crate) fn found(preview: &Preview) -> Found {
         made: preview.head.made,
         not_entered: Vec::new(),
         skipped: 0,
+        across_drives: preview.head.across_drives,
         broken_off: !preview.whole,
     }
 }
