@@ -197,7 +197,7 @@ Versions: Diskghost v0.15.0, Diskghost (the version before) v0.14.0, dust v1.2.8
 
 ## Diskghost v0.15.0 against v0.14.0
 
-Both ran by turns in the same measurement. A difference counts only where it is larger than what the runs of one version lie apart, and than 5 %.
+Both ran by turns in the same measurement. **Bold** is what is certain: the middle values lie further apart than the fastest and the slowest run of either version, and more than 5 %. *Not certain*: they do only where the fastest and the slowest run of each are left out, so a stray run, or chance, can be the reason. Only what is certain stands at the top of this page.
 
 <details open>
 <summary><b>Each measurement</b></summary>
@@ -218,13 +218,13 @@ Both ran by turns in the same measurement. A difference counts only where it is 
 | Linux | Duplicates: few large files | read for the first time | Diskghost dupes | 3.24 s → 3.24 s, the same | – |
 | Windows | Many folders | read before | Diskghost scan | 276 ms → 281 ms, the same | 25 MB → 26 MB, the same |
 | Windows | Many folders | read before | Diskghost du | 1.65 s → 1.63 s, the same | 15 MB → 16 MB, the same |
-| Windows | Many folders | read before | Diskghost scan --mft | 553 ms → 493 ms, **▼ 11 % faster** | 105 MB → 104 MB, the same |
+| Windows | Many folders | read before | Diskghost scan --mft | 553 ms → 493 ms, ▼ 11 % faster, not certain | 105 MB → 104 MB, the same |
 | Windows | Many folders | read for the first time | Diskghost scan | 4.01 s → 3.95 s, the same | – |
 | Windows | Many folders | read for the first time | Diskghost du | 7.90 s → 7.88 s, the same | – |
 | Windows | Many folders | read for the first time | Diskghost scan --mft | 390 ms → 394 ms, the same | – |
 | Windows | Few folders, many files | read before | Diskghost scan | 49 ms → 51 ms, the same | 20 MB → 21 MB, the same |
 | Windows | Few folders, many files | read before | Diskghost du | 1.03 s → 1.02 s, the same | 14 MB → 15 MB, the same |
-| Windows | Few folders, many files | read before | Diskghost scan --mft | 592 ms → 452 ms, **▼ 24 % faster** | 104 MB → 105 MB, the same |
+| Windows | Few folders, many files | read before | Diskghost scan --mft | 592 ms → 452 ms, ▼ 24 % faster, not certain | 104 MB → 105 MB, the same |
 | Windows | Few folders, many files | read for the first time | Diskghost scan | 113 ms → 123 ms, **▲ 9 % slower** | – |
 | Windows | Few folders, many files | read for the first time | Diskghost du | 3.39 s → 3.51 s, the same | – |
 | Windows | Few folders, many files | read for the first time | Diskghost scan --mft | 360 ms → 359 ms, the same | – |
@@ -249,7 +249,7 @@ Both ran by turns in the same measurement. A difference counts only where it is 
 
 ## Over time
 
-There is one result so far. From the second on, this shows how each program changes.
+There is one result so far that was measured this way. From the second on, this shows how each program changes.
 
 ## How it is measured
 
