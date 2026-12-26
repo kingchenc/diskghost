@@ -742,10 +742,9 @@ impl Held {
         };
         let away = [State::Home, State::Dropped, State::Missing];
         let done = |f: &Entry| away.contains(&f.state);
-        if !self.contents.files.iter().all(done) || !is_empty(FILES) {
+        if !self.contents.files.iter().all(done) || !is_empty(FILES) || !is_empty(ASIDE) {
             return Ok(false);
         }
-        let _ = std::fs::remove_dir(self.dir.join(ASIDE));
         self.give_room();
         let dir = self.dir.clone();
         drop(self.journal);

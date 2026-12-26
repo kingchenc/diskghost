@@ -986,6 +986,35 @@ fn a_folder_with_nothing_left_in_it_is_gone() {
     c.done();
 }
 
+/// A file that lies aside and that no line knows keeps the folder too.
+#[test]
+fn what_lies_aside_is_not_forgotten() {
+    for undo_first in [true, false] {
+        let c = Case::new("aside");
+        c.apply(&unwatched).unwrap();
+        let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+        let stray = folder.join("aside").join("7");
+        std::fs::write(&stray, b"mine").unwrap();
+        for round in 0..3 {
+            let left = if undo_first == (round == 0) {
+                c.undo(&unwatched).unwrap().left
+            } else {
+                c.empty(&unwatched).unwrap().left
+            };
+            assert_eq!(left.len(), 1, "{round}: {left:?}");
+            assert_eq!(left[0].path, readable(&stray));
+            let held = &held_plans(&c.opts.data)[0];
+            assert_eq!((held.files, held.unknown.len()), (0, 1), "{round}");
+            assert_eq!(std::fs::read(&stray).unwrap(), b"mine");
+        }
+        // Once somebody took it, the folder goes.
+        std::fs::remove_file(&stray).unwrap();
+        c.undo(&unwatched).unwrap();
+        assert!(!folder.exists() && held_plans(&c.opts.data).is_empty());
+        c.done();
+    }
+}
+
 /// One file or folder is asked for: only what came from there is told of.
 #[test]
 fn a_file_no_line_knows_is_named_where_it_is_asked_for() {
