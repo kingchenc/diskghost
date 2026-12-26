@@ -144,3 +144,8 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans sources
+      # The app has a lock file of its own.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources
+          manifest-path: gui/src-tauri/Cargo.toml
