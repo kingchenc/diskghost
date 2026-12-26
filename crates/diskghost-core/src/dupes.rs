@@ -33,8 +33,8 @@ use rayon::prelude::*;
 use crate::bounds::NotEntered;
 use crate::disk::with_threads;
 use crate::snapshot::{get_varint, put_varint};
-use crate::walk::walk;
-use crate::{phase, DupGroup, Options, Progress};
+use crate::walk::{modified_ns, walk};
+use crate::{phase, DupGroup, Options, Progress, Why};
 
 /// Folders a duplicate search never enters (below its root): the recycle bin
 /// and trash of each platform, and Windows' restore-point store. Files there
@@ -334,6 +334,9 @@ struct Cand {
     /// A followed link leads to it; removing that would free nothing.
     by_link: bool,
     known: Option<Known>,
+    /// The time it had when its content was looked at. A listing can say an older
+    /// one of a file that is open, or has several names.
+    seen: u64,
 }
 
 /// Identity of an open file: (volume, file index) / (device, inode).
@@ -385,8 +388,9 @@ fn file_id(_file: &std::fs::File) -> Option<(u64, u64)> {
 
 /// Open the file once: identity plus the hash of both ends (the whole file
 /// when it is small enough).
-fn sample(c: &Cand) -> Option<Known> {
+fn sample(c: &Cand) -> Option<(Known, u64)> {
     let mut f = std::fs::File::open(&c.path).ok()?;
+    let seen = modified_ns(&f.metadata().ok()?);
     let id = file_id(&f).unwrap_or((u64::MAX, 0));
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; SAMPLE as usize];
@@ -404,13 +408,37 @@ fn sample(c: &Cand) -> Option<Known> {
         h.update(&buf);
     }
     let sample = *h.finalize().as_bytes();
-    Some(Known {
+    let known = Known {
         size: c.size,
         modified: c.modified,
         id,
         sample,
         full: whole.then_some(sample),
-    })
+    };
+    Some((known, seen))
+}
+
+/// The time a file has whose content is what was hashed, for whoever acts on it
+/// later to know it by - looked up now, as the hash can be of a time the listing
+/// said. Nothing for one that is gone or another by now; 0 where only the listing
+/// can be asked (a link, something kept in the cloud).
+fn time_now(c: &Cand, gentle: bool, progress: &Progress) -> Option<u64> {
+    if c.by_link {
+        return Some(0);
+    }
+    let now = match crate::careful::look(&c.path) {
+        Err(Why::Gone) => return None,
+        Err(_) => return Some(0),
+        Ok(now) => now,
+    };
+    if now.as_found(c.size, Some(c.seen)) {
+        return Some(c.seen);
+    }
+    let (_, seen) = sample(c)?;
+    let full = full_hash(&c.path, c.size, gentle, progress);
+    let same = full.is_some() && full == c.known.and_then(|k| k.full);
+    let again = crate::careful::look(&c.path).ok()?;
+    (same && again.as_found(c.size, Some(seen))).then_some(seen)
 }
 
 /// How much of a file is hashed between two looks at whether to go on.
@@ -507,6 +535,7 @@ fn find_watched(
                     modified,
                     by_link,
                     known: None,
+                    seen: modified,
                 });
             }
         }
@@ -537,14 +566,14 @@ fn find_watched(
         if progress.cancelled() {
             return;
         }
-        c.known = cache.get(&c.path, c.size, c.modified).or_else(|| {
-            let known = sample(c);
-            if let Some(k) = known {
-                cache.learn(&c.path, k);
+        c.known = cache.get(&c.path, c.size, c.modified);
+        if c.known.is_none() {
+            if let Some((known, seen)) = sample(c) {
+                cache.learn(&c.path, known);
                 read(&c.path);
+                (c.known, c.seen) = (Some(known), seen);
             }
-            known
-        });
+        }
         progress.files.fetch_add(1, Ordering::Relaxed);
         progress
             .bytes
@@ -613,26 +642,34 @@ fn find_watched(
     cache.keep_only(root, &there, &left_out);
 
     // Group by size and full hash.
-    let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
+    let mut by_full: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
     for i in alike {
         let c = &cands[i];
         if let Some(full) = c.known.and_then(|k| k.full) {
-            by_full
-                .entry((c.size, full))
-                .or_default()
-                .push(c.path.clone());
+            by_full.entry((c.size, full)).or_default().push(i);
         }
     }
+    by_full.retain(|_, files| files.len() > 1);
+    let time = |i: &usize| {
+        let time = time_now(&cands[*i], threads.is_some(), progress)?;
+        Some((cands[*i].path.clone(), time))
+    };
     let mut groups: Vec<DupGroup> = by_full
-        .into_iter()
-        .filter(|(_, files)| files.len() > 1)
-        .map(|((size, full), mut files)| {
+        .into_par_iter()
+        .map(|(key, files)| {
+            let mut files: Vec<_> = files.par_iter().filter_map(time).collect();
             files.sort(); // stable order so "keep the first" is deterministic
+            (key, files)
+        })
+        .filter(|(_, files)| files.len() > 1)
+        .map(|((size, full), files)| {
+            let (files, modified): (Vec<_>, Vec<_>) = files.into_iter().unzip();
             DupGroup {
                 hash: blake3::Hash::from(full).to_hex().to_string(),
                 size,
                 wasted: size.saturating_mul(files.len() as u64 - 1),
                 files,
+                modified,
             }
         })
         .collect();

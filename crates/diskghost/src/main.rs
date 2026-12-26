@@ -14,7 +14,7 @@ use diskghost_core::{
     diff, du, find_duplicates_cached, format_timestamp, human_delta, human_size, phase, reclaim,
     remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport, HashCache, Kind,
     NotEntered, Options, Progress, Query, Reason, ReclaimAction, ReclaimReport, RemoveMode,
-    RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
+    RemoveReport, ScanReport, ScanTree, Seen, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
@@ -507,7 +507,7 @@ fn main() -> ExitCode {
                 print_dupes(&groups);
                 print_not_entered(&not_entered);
             }
-            let reclaimed = reclaim_arg.map(|arg| run_reclaim(&groups, arg.into(), !apply));
+            let reclaimed = reclaim_arg.map(|arg| run_reclaim(&path, &groups, arg.into(), !apply));
             if cli.json {
                 let out = DupesOutput {
                     groups: &groups,
@@ -929,7 +929,12 @@ fn print_dupes(groups: &[DupGroup]) {
 }
 
 /// Reclaim space across all groups, keeping the first file of each group.
-fn run_reclaim(groups: &[DupGroup], action: ReclaimAction, dry_run: bool) -> ReclaimReport {
+fn run_reclaim(
+    root: &Path,
+    groups: &[DupGroup],
+    action: ReclaimAction,
+    dry_run: bool,
+) -> ReclaimReport {
     let mut total = ReclaimReport {
         removed: 0,
         reclaimed: 0,
@@ -940,8 +945,8 @@ fn run_reclaim(groups: &[DupGroup], action: ReclaimAction, dry_run: bool) -> Rec
         if g.files.len() < 2 {
             continue;
         }
-        let keep = &g.files[0];
-        let report = reclaim(keep, &g.files[1..], g.size, action, dry_run);
+        let copies: Vec<Seen> = (1..g.files.len()).map(|i| g.seen(i)).collect();
+        let report = reclaim(root, &g.seen(0), &copies, g.size, action, dry_run);
         total.removed += report.removed;
         total.reclaimed += report.reclaimed;
         total.errors.extend(report.errors);
@@ -964,7 +969,7 @@ fn print_reclaim(r: &ReclaimReport) {
         human_size(r.reclaimed)
     );
     if !r.errors.is_empty() {
-        print!(", {} error(s)", r.errors.len());
+        print!(", {} left as they are", r.errors.len());
     }
     println!();
 }

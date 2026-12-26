@@ -23,6 +23,8 @@
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
 mod bounds;
+#[allow(dead_code)] // its moves are for the clean-up plan
+mod careful;
 mod disk;
 mod du;
 mod dupes;
@@ -38,6 +40,7 @@ mod tree;
 mod walk;
 
 pub use bounds::{NotEntered, Reason};
+pub use careful::{Seen, Why};
 pub use disk::is_hard_disk;
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
@@ -309,8 +312,27 @@ pub struct DupGroup {
     pub hash: String,
     pub size: u64,
     pub files: Vec<PathBuf>,
+    /// The time of each of `files` when it was read, in nanoseconds since 1970 (0:
+    /// not known), for [`reclaim`] to know a file that changed since. Written as
+    /// text: JavaScript has no whole numbers that long.
+    #[serde(serialize_with = "as_text")]
+    pub modified: Vec<u64>,
     /// Bytes reclaimable if all but one copy is removed.
     pub wasted: u64,
+}
+
+fn as_text<S: serde::Serializer>(all: &[u64], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(all.iter().map(u64::to_string))
+}
+
+impl DupGroup {
+    /// The `i`th file, as it was found.
+    pub fn seen(&self, i: usize) -> Seen {
+        Seen {
+            path: self.files[i].clone(),
+            modified: self.modified.get(i).copied().filter(|m| *m != 0),
+        }
+    }
 }
 
 /// How to reclaim the space taken by redundant duplicate copies.
@@ -328,7 +350,9 @@ pub enum ReclaimAction {
 #[derive(Debug, Serialize)]
 pub struct ReclaimReport {
     pub removed: usize,
+    /// Bytes that came free: nothing for a copy that has further names.
     pub reclaimed: u64,
+    /// The files left as they were, each with the reason.
     pub errors: Vec<String>,
     pub dry_run: bool,
 }
@@ -564,61 +588,95 @@ pub fn find_duplicates_cached(
 }
 
 /// Reclaim the space of redundant duplicate copies: keep `keep`, act on every
-/// path in `remove` (each assumed to be `size` bytes). When `dry_run` is true no
-/// filesystem changes are made — the report shows what *would* happen.
+/// file in `remove`, all of them `size` bytes long and found below `root`.
+///
+/// Before each one both files are looked at again. One that is gone, changed since
+/// it was found, a link or behind one, or the kept file under another name is left
+/// and named in the errors. Before a copy is deleted for good, or replaced by a
+/// hard link, both are read whole and compared. When `dry_run` is true nothing is
+/// read or changed - the report shows what *would* happen.
 pub fn reclaim(
-    keep: &Path,
-    remove: &[PathBuf],
+    root: &Path,
+    keep: &Seen,
+    remove: &[Seen],
     size: u64,
     action: ReclaimAction,
     dry_run: bool,
 ) -> ReclaimReport {
-    let mut removed = 0usize;
-    let mut reclaimed = 0u64;
-    let mut errors = Vec::new();
-
-    for p in remove {
-        if p == keep {
-            continue;
-        }
-        if dry_run {
-            removed += 1;
-            reclaimed = reclaimed.saturating_add(size);
-            continue;
-        }
-        let result: Result<(), String> = match action {
-            ReclaimAction::Delete => std::fs::remove_file(p).map_err(|e| e.to_string()),
-            ReclaimAction::Trash => trash::delete(p).map_err(|e| e.to_string()),
-            ReclaimAction::Hardlink => {
-                // Safe order: hard-link to a temp name, then atomically replace `p`.
-                // If linking fails (e.g. different volume), `p` is left untouched —
-                // no data-loss window like a remove-then-link would have.
-                let mut tmp = p.clone().into_os_string();
-                tmp.push(".dghtmp");
-                let tmp = PathBuf::from(tmp);
-                std::fs::hard_link(keep, &tmp)
-                    .and_then(|_| std::fs::rename(&tmp, p))
-                    .map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp);
-                        e.to_string()
-                    })
-            }
-        };
-        match result {
-            Ok(()) => {
-                removed += 1;
-                reclaimed = reclaimed.saturating_add(size);
-            }
-            Err(e) => errors.push(format!("{}: {e}", p.display())),
-        }
-    }
-
-    ReclaimReport {
-        removed,
-        reclaimed,
-        errors,
+    let mut report = ReclaimReport {
+        removed: 0,
+        reclaimed: 0,
+        errors: Vec::new(),
         dry_run,
+    };
+    for copy in remove.iter().filter(|c| c.path != keep.path) {
+        match reclaim_one(root, keep, copy, size, action, dry_run) {
+            Ok(freed) => {
+                report.removed += 1;
+                report.reclaimed = report.reclaimed.saturating_add(freed);
+            }
+            Err(why) => report
+                .errors
+                .push(format!("{}: {why}", copy.path.display())),
+        }
     }
+    report
+}
+
+/// The bytes that came free.
+fn reclaim_one(
+    root: &Path,
+    keep: &Seen,
+    copy: &Seen,
+    size: u64,
+    action: ReclaimAction,
+    dry_run: bool,
+) -> Result<u64, Why> {
+    let (kept, facts) = careful::look_at_both(root, keep, copy, size)?;
+    let freed = if facts.names > 1 { 0 } else { size };
+    if dry_run {
+        return Ok(freed);
+    }
+    let both = ((&*keep.path, &kept), (&*copy.path, &facts));
+    let destroy = |end| careful::destroy(both.0, both.1, end, &careful::unwatched);
+    match action {
+        ReclaimAction::Delete => destroy(careful::End::Delete)?,
+        ReclaimAction::Hardlink => destroy(careful::End::Link)?,
+        ReclaimAction::Trash => {
+            // Without the times from the search only the content can tell.
+            if keep.modified.is_none() || copy.modified.is_none() {
+                careful::compare(both.0, both.1)?;
+            }
+            trash::delete(&copy.path).map_err(|e| Why::System(e.to_string()))?;
+            // One file at two paths that no number told: both are gone now.
+            if careful::look(&keep.path) == Err(Why::Gone) {
+                return Err(out_of_the_trash(&copy.path));
+            }
+        }
+    }
+    Ok(freed)
+}
+
+/// Take back what just went to the trash from `path`; what is to be said of it.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn out_of_the_trash(path: &Path) -> Why {
+    let all = trash::os_limited::list().unwrap_or_default();
+    let mine = all.into_iter().filter(|i| i.original_path() == path);
+    let Some(item) = mine.max_by_key(|i| i.time_deleted) else {
+        return still_in_the_trash();
+    };
+    match trash::os_limited::restore_all([item]) {
+        Ok(()) => Why::OneFileTwoPaths,
+        Err(_) => still_in_the_trash(),
+    }
+}
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+fn out_of_the_trash(_path: &Path) -> Why {
+    still_in_the_trash()
+}
+
+fn still_in_the_trash() -> Why {
+    Why::System("was the kept file itself, at another path: take it back from the trash".into())
 }
 
 /// Remove a file or an entire directory tree — permanently, or to the OS trash.
@@ -850,6 +908,14 @@ mod tests {
         f.write_all(content).unwrap();
     }
 
+    /// A file as a search finds it now.
+    fn found(path: &Path) -> Seen {
+        Seen {
+            path: path.to_path_buf(),
+            modified: Some(careful::look(path).unwrap().modified),
+        }
+    }
+
     #[test]
     fn scan_totals_and_children() {
         let d = tmpdir("scan");
@@ -982,17 +1048,18 @@ mod tests {
         write(&dup1, body);
         write(&dup2, body);
         let size = body.len() as u64;
-        let remove = vec![dup1.clone(), dup2.clone()];
+        let remove = [found(&dup1), found(&dup2)];
+        let kept = found(&keep);
 
         // Dry run: nothing deleted, but reported.
-        let dry = reclaim(&keep, &remove, size, ReclaimAction::Delete, true);
+        let dry = reclaim(&d, &kept, &remove, size, ReclaimAction::Delete, true);
         assert_eq!(dry.removed, 2);
         assert_eq!(dry.reclaimed, 2 * size);
         assert!(dry.errors.is_empty());
         assert!(dup1.exists() && dup2.exists() && keep.exists());
 
         // Real delete: dups gone, keep stays.
-        let done = reclaim(&keep, &remove, size, ReclaimAction::Delete, false);
+        let done = reclaim(&d, &kept, &remove, size, ReclaimAction::Delete, false);
         assert_eq!(done.removed, 2);
         assert_eq!(done.reclaimed, 2 * size);
         assert!(done.errors.is_empty());
@@ -1030,8 +1097,9 @@ mod tests {
         write(&keep, body);
         write(&dup, body);
         let rep = reclaim(
-            &keep,
-            std::slice::from_ref(&dup),
+            &d,
+            &found(&keep),
+            &[found(&dup)],
             body.len() as u64,
             ReclaimAction::Hardlink,
             false,
@@ -1050,6 +1118,156 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    const ALL: [ReclaimAction; 3] = [
+        ReclaimAction::Delete,
+        ReclaimAction::Trash,
+        ReclaimAction::Hardlink,
+    ];
+
+    /// The kept file and its copy, found, then `change`d: neither may be touched by
+    /// any action, dry or not, and the copy is named with this reason.
+    fn stays(label: &str, why: Why, change: impl Fn(&Path)) {
+        for (n, action) in ALL.into_iter().enumerate() {
+            let d = tmpdir(&format!("stays-{label}-{n}"));
+            let (keep, dup) = (d.join("k.bin"), d.join("sub/d.bin"));
+            write(&keep, &[5u8; 3000]);
+            write(&dup, &[5u8; 3000]);
+            let (kept, copy) = (found(&keep), found(&dup));
+            change(&d);
+            let before = (std::fs::read(&keep).ok(), std::fs::read(&dup).ok());
+            for dry in [true, false] {
+                let r = reclaim(&d, &kept, std::slice::from_ref(&copy), 3000, action, dry);
+                assert_eq!((r.removed, r.reclaimed), (0, 0), "{label} {action:?}");
+                assert_eq!(r.errors, [format!("{}: {why}", dup.display())]);
+            }
+            let after = (std::fs::read(&keep).ok(), std::fs::read(&dup).ok());
+            assert!(before == after, "{label} {action:?}");
+            let names = std::fs::read_dir(d.join("sub")).unwrap().flatten();
+            let odd = names.filter(|e| e.path().extension().is_some_and(|x| x == "dghtmp"));
+            assert_eq!(odd.count(), 0, "{label} {action:?}");
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    fn set_time(path: &Path, secs: u64) {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn a_copy_stays_when_something_changed_since_the_search() {
+        stays("keptgone", Why::KeptGone, |d| {
+            std::fs::remove_file(d.join("k.bin")).unwrap();
+        });
+        stays("keptcut", Why::KeptChanged, |d| {
+            std::fs::write(d.join("k.bin"), [5u8; 2999]).unwrap();
+        });
+        stays("keptnew", Why::KeptChanged, |d| {
+            std::fs::write(d.join("k.bin"), [6u8; 3000]).unwrap();
+            set_time(&d.join("k.bin"), 1_000_000_000);
+        });
+        stays("copynew", Why::Changed, |d| {
+            std::fs::write(d.join("sub/d.bin"), [6u8; 3000]).unwrap();
+            set_time(&d.join("sub/d.bin"), 1_000_000_000);
+        });
+        stays("keptfolder", Why::KeptChanged, |d| {
+            std::fs::remove_file(d.join("k.bin")).unwrap();
+            std::fs::create_dir(d.join("k.bin")).unwrap();
+        });
+        // Gone already: nothing to do, and said.
+        stays("copygone", Why::Gone, |d| {
+            std::fs::remove_file(d.join("sub/d.bin")).unwrap();
+        });
+        stays("linked", Why::SameFile, |d| {
+            std::fs::remove_file(d.join("sub/d.bin")).unwrap();
+            std::fs::hard_link(d.join("k.bin"), d.join("sub/d.bin")).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_behind_a_link_stays() {
+        stays("behind", Why::BehindALink, |d| {
+            std::fs::rename(d.join("sub"), d.join("other")).unwrap();
+            std::os::unix::fs::symlink("other", d.join("sub")).unwrap();
+        });
+        stays("islink", Why::NotAFile, |d| {
+            std::fs::remove_file(d.join("sub/d.bin")).unwrap();
+            std::os::unix::fs::symlink(d.join("k.bin"), d.join("sub/d.bin")).unwrap();
+        });
+    }
+
+    /// Same length, same time, another content: only reading both can tell.
+    #[test]
+    fn what_cannot_be_taken_back_is_compared_whole() {
+        for action in [ReclaimAction::Delete, ReclaimAction::Hardlink] {
+            let d = tmpdir("wholecompare");
+            let (keep, dup) = (d.join("k.bin"), d.join("d.bin"));
+            write(&keep, &[5u8; 100_000]);
+            let mut other = [5u8; 100_000];
+            other[70_000] = 6;
+            write(&dup, &other);
+            for f in [&keep, &dup] {
+                set_time(f, 1_000_000_000);
+            }
+            let r = reclaim(&d, &found(&keep), &[found(&dup)], 100_000, action, false);
+            assert_eq!(r.removed, 0);
+            assert!(r.errors[0].ends_with(&Why::Different.to_string()));
+            assert!(std::fs::read(&dup).unwrap() == other, "{action:?}");
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn a_copy_with_more_names_frees_nothing() {
+        let d = tmpdir("morenames");
+        let (keep, dup) = (d.join("k.bin"), d.join("d.bin"));
+        write(&keep, &[5u8; 3000]);
+        write(&dup, &[5u8; 3000]);
+        std::fs::hard_link(&dup, d.join("other.bin")).unwrap();
+        let r = reclaim(
+            &d,
+            &found(&keep),
+            &[found(&dup)],
+            3000,
+            ReclaimAction::Delete,
+            false,
+        );
+        assert_eq!((r.removed, r.reclaimed, r.errors.len()), (1, 0, 0));
+        assert!(!dup.exists() && d.join("other.bin").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The times a search gives are those the files have, also where the hashes
+    /// come from a cache.
+    #[test]
+    fn a_search_tells_the_times_reclaim_asks_for() {
+        let d = tmpdir("times");
+        write(&d.join("a.bin"), &[1u8; 50_000]);
+        write(&d.join("b.bin"), &[1u8; 50_000]);
+        let cache = HashCache::new();
+        for _ in 0..2 {
+            let g =
+                &find_duplicates_cached(&d, 1, &Options::default(), &Progress::default(), &cache)
+                    [0];
+            assert_eq!(
+                [g.seen(0), g.seen(1)],
+                [found(&g.files[0]), found(&g.files[1])]
+            );
+            let r = reclaim(
+                &d,
+                &g.seen(0),
+                &[g.seen(1)],
+                g.size,
+                ReclaimAction::Trash,
+                true,
+            );
+            assert_eq!(r.removed, 1, "{:?}", r.errors);
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn reclaim_skips_keep_listed_in_remove() {
         let d = tmpdir("reclaimkeep");
@@ -1058,9 +1276,10 @@ mod tests {
         write(&keep, b"content long enough to matter for this test case");
         write(&dup, b"content long enough to matter for this test case");
         let rep = reclaim(
-            &keep,
-            &[keep.clone(), dup.clone()],
-            40,
+            &d,
+            &found(&keep),
+            &[found(&keep), found(&dup)],
+            48,
             ReclaimAction::Delete,
             false,
         );
