@@ -405,6 +405,22 @@ fn a_name_that_is_no_text_is_shown() {
         let said = c.done(tool, more).to_string();
         assert!(said.contains("a\u{FFFD}b"), "{tool}: {said}");
     }
+    // Such a folder is found by its name as it was shown, until a second looks the same.
+    let shown = d.join("root").join("a\u{FFFD}b");
+    let shown = shown.to_str().unwrap();
+    let job = c.done("scan_folder", json!({"path": root}))["job"].clone();
+    let looked = c.done("look_into_folder", json!({"job": job, "path": shown}));
+    assert_eq!(looked["files"], 2);
+    write(&Path::new(shown).join("three"), &[3; 3000]);
+    let job = c.done("scan_folder", json!({"path": root}))["job"].clone();
+    for (tool, more) in [
+        ("look_into_folder", json!({"job": job, "path": shown})),
+        ("scan_folder", json!({"path": shown})),
+        ("propose_cleanup", json!({"paths": [shown]})),
+    ] {
+        let refused = c.call(tool, more).unwrap_err();
+        assert!(refused.contains("looks the same"), "{tool}: {refused}");
+    }
     drop(c);
     std::fs::remove_dir_all(&d).ok();
 }

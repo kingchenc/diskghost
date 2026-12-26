@@ -797,6 +797,26 @@ impl ScanTree {
         Some(self.report_of(self.find(path)?, top_n))
     }
 
+    /// The folders of the tree that are shown as `path` says: one, or none, or more where
+    /// names that are no text look the same.
+    pub fn folders_shown_as(&self, path: &Path) -> Vec<PathBuf> {
+        if !path.to_string_lossy().contains(char::REPLACEMENT_CHARACTER) {
+            return self.find(path).map(|_| path.into()).into_iter().collect();
+        }
+        let root = self.root.to_string_lossy();
+        let Ok(below) = path.strip_prefix(&*root) else {
+            return Vec::new();
+        };
+        let mut at = vec![0usize];
+        for part in below {
+            let shown = part.to_string_lossy();
+            let kids = at.iter().flat_map(|&id| &self.nodes[id].children);
+            let same = kids.filter(|&&kid| self.nodes[kid].name.to_string_lossy() == shown);
+            at = same.copied().collect();
+        }
+        at.into_iter().map(|id| self.path_of(id)).collect()
+    }
+
     /// The `top_n` biggest immediate sub-folders of `path`, largest first —
     /// the `children` of its report without the rest. `None` if `path` is not
     /// in the tree.

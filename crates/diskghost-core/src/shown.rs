@@ -89,6 +89,45 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_string(&plain).unwrap(), by_serde);
     }
 
+    /// The page and an assistant know a folder of a scan by what they were shown.
+    #[test]
+    fn a_folder_of_a_scan_is_found_as_it_was_shown() {
+        use crate::{Options, Progress, ScanTree, Snapshot};
+        let d = std::env::temp_dir().join(format!("diskghost-shown-as-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let odd = d.join(no_text());
+        if std::fs::create_dir_all(odd.join("in")).is_err() {
+            eprintln!("not run: this file system takes no such name");
+            return;
+        }
+        let literal = d.join("a\u{FFFD}b");
+        let scan = |d: &Path| ScanTree::build(d, &Options::default(), &Progress::default());
+        let tree = scan(&d);
+        assert_eq!(tree.folders_shown_as(&d), [&*d]);
+        assert_eq!(tree.folders_shown_as(&literal), [&*odd]);
+        assert_eq!(tree.folders_shown_as(&literal.join("in")), [odd.join("in")]);
+        assert!(tree.folders_shown_as(&literal.join("no")).is_empty());
+        assert!(tree.folders_shown_as(&d.join("no")).is_empty());
+        // Below a root that is no text itself.
+        let own = scan(&odd);
+        assert_eq!(own.folders_shown_as(&literal.join("in")), [odd.join("in")]);
+        assert_eq!(own.folders_shown_as(&literal), [&*odd]);
+
+        std::fs::create_dir_all(literal.join("in")).unwrap();
+        let tree = scan(&d);
+        let mut both = tree.folders_shown_as(&literal);
+        both.sort();
+        let mut want = [odd.clone(), literal.clone()];
+        want.sort();
+        assert_eq!(both, want);
+        assert_eq!(tree.folders_shown_as(&literal.join("in")).len(), 2);
+        // Each has a history of its own.
+        assert_ne!(Snapshot::root_key(&odd), Snapshot::root_key(&literal));
+        let text = blake3::hash("Ä/b".as_bytes()).to_hex();
+        assert_eq!(Snapshot::root_key(Path::new("Ä/b")), text[..16]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_shown_name_that_two_have_is_ambiguous() {
         let d = std::env::temp_dir().join(format!("diskghost-shown-{}", std::process::id()));

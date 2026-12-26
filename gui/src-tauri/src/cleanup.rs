@@ -132,6 +132,9 @@ pub async fn find_dupes(
         if !root.is_dir() {
             return Err(format!("not a directory: {path}"));
         }
+        if diskghost_core::shown_is_ambiguous(&root) {
+            return Err(crate::looks_the_same(&path));
+        }
         let memory = data_dir(&app)?.join("hashes.bin");
         let cache = hashes(&app, &memory)?;
         let plan = PlanOptions {
