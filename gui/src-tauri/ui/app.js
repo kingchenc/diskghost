@@ -4,7 +4,8 @@
 // baseName, fmtDate, crumbs, squarify,
 // deltaTint, changesByPath, pct, EXCLUDE_PRESETS, mergeSettings,
 // activeExcludes, categorize, bucketLabel, jobsToStart, mapItems, parentPath,
-// isUnder) come from lib.js as globals.
+// isUnder) come from lib.js as globals; duplicates, the preview of a clean-up, what
+// is held and the ignore list are cleanup.js's.
 
 const { invoke } = window.__TAURI__.core;
 const $ = (id) => document.getElementById(id);
@@ -41,7 +42,7 @@ const I18N = {
     stCancelled: "Cancelled — partial", stError: "Error", stLoading: "Loading",
     queuedPos: "Waiting in queue — position", queuedWhy: "Scans running at the same time:",
     removeFromQueue: "Remove from queue", cancel: "Cancel", close: "Close", retry: "Try again",
-    files: "files", bytes: "found", elapsed: "elapsed", rate: "files / s",
+    files: "files", file1: "file", bytes: "found", elapsed: "elapsed", rate: "files / s",
     estimated: "of the drive's used space", noEstimate: "Size unknown until the walk ends",
     queueInfo: (r, q, p) => `${r} running · ${q} queued · up to ${p} at once`,
     welcomeTitle: "Where did my disk space go?",
@@ -82,23 +83,64 @@ const I18N = {
     snapshots: "Saved snapshots", onDisk: "on disk", thisScan: "this scan", filesAndFolders: "files & folders",
     foldersOnly: "folders only", compare: "Compare", deleteSnapshot: "Delete this snapshot?",
     snapshotsHint: (n) => `Every complete scan is saved automatically (all folders and files, compressed); the newest ${n} per folder are kept — see Settings.`,
-    noDupes: "No duplicates found 🎉", noOwnDupes: "No duplicates among your own files 🎉 — program and game files are hidden.",
-    ownReclaim: "Your files — reclaimable", protHidden: "Program & game files (hidden)", protHiddenSub: "click to show",
-    dupHint: "Every group is byte-for-byte identical content (BLAKE3 over the whole file), whatever the names. Installed programs and games keep such copies on purpose — deleting one breaks them, so they are hidden and never removed while hidden.",
-    showProt: "Show program & game files", identical: "identical", protBadge: "program / game",
-    protWhy: "Part of an installed program or game (by folder or file type) — deleting it can break that program.",
-    protWarn: "This includes files of installed programs or games. They may stop working.",
+    noDupes: "No duplicates found 🎉", noneShown: "Nothing is left to show with these filters.",
+    dupHint: "Every group is the same content byte for byte (BLAKE3 over the whole file), whatever the names. Programs and games can have such copies on purpose: look before you clean up. Settings, filters and the ignore list work on this result at once, without a new search.",
+    identical: "identical",
     tabGroups: "Groups", tabFolderSets: "Folder pairs", colFolders: "Folders sharing identical files",
-    folderFilter: "Only", sameFolder: "copies within this folder", nothingToReclaim: "Nothing to reclaim in the shown groups.", groups: "groups", reclaimable: "reclaimable",
-    filter: "Filter", sort: "Sort", dryRun: "Dry-run", reclaimShown: "Reclaim shown",
-    sortWasted: "wasted", sortSize: "size", sortCount: "count",
-    actTrash: "→ Recycle Bin", actDelete: "Delete", actHardlink: "Hard-link",
-    showing: "showing", keep: "keep", dupesIn: "Duplicates in",
+    folderFilter: "Only", sameFolder: "copies within this folder", groups: "groups", group1: "group", reclaimable: "reclaimable",
+    filter: "Filter", sort: "Sort", from: "from",
+    sortWasted: "saving", sortSize: "size", sortCount: "count",
+    showing: "showing", dupesIn: "Duplicates in",
     del: "Delete", deleting: "Removing…", removedMsg: "removed", errors: "error(s)",
     confirmTrash: "Move to the Recycle Bin?", confirmDelete: "Delete permanently?",
     confirmDeleteWarn: "This cannot be undone.", ok: "OK",
-    reclaimConfirm: (a, n) => `${a}: ${n} file(s)?`, irreversible: "This cannot be undone.",
-    toTrashNote: "(moved to the Recycle Bin — the space is freed when it is emptied)",
+    // duplicates, the preview of a clean-up, what is held, the ignore list
+    cleanUp: "Clean up…", cleanUpIn: "Clean up:", planOf: "Plan of", openPlan: "Open a plan…", savePlan: "Save as a plan…",
+    planSaved: (file, f) => `Saved: ${file} (to go: ${f})`,
+    planThere: "There is a file of that name already. A plan is only written into a new one: choose another name.",
+    allOn: "Switch all on", allOff: "Switch all off", reclaimableAll: "Reclaimable", shownOf: "Shown", ofGroups: (n) => `of ${n} groups found`,
+    switchedOn: "Switched on", nothingOn: "Nothing is switched on.",
+    isOn: (f, g, size) => `On: ${f} in ${g}, ${size}`,
+    previewHint: "Nothing goes that is not switched on. In every group one file stays; click the circle of another one to let that stay instead. ⋯ or a right-click: whole folders, and the ignore list.",
+    groupSwitch: "Switch the copies of this group on or off", fileSwitch: "On: this file goes", keepThis: "Let this file stay",
+    stays: "stays", goes: "goes", goesFrees: (n, size) => `to go: ${n}, ${size}`, moreActions: "More: folders, ignore",
+    stays_same_file: "the same file under another name (hard link)", stays_keep_in: "in a folder whose files stay",
+    stays_other_drive: "on another drive: may be a backup", stays_off: "was left out", freesNothing: "frees nothing: it has another name elsewhere",
+    brokenOff: "The search was stopped. What it had found is here, the largest savings first.",
+    ignoredSay: (f, like) => `Left out by your ignore list: ${f}, like ${like}.`, ignoreShow: "Show the list",
+    excludedSay: (f) => `Left out by your exclusions: ${f}.`, excludedShow: "Show them", firstOnes: (n) => `The first ${n} are shown.`,
+    menuFolder: "The folder, with everything below it", menuFile: "This file", folderOn: "Switch on", folderOff: "Switch off",
+    folderStays: "Let its files stay", ignoreFolder: "Ignore this folder", ignoreFile: "Ignore this file",
+    ignorePattern: "Ignore a pattern", ignorePatternD: "For names wherever they are (*.iso, node_modules), or for whole paths.", ignoreIt: "Ignore",
+    ignoredNow: (what) => `Ignored from now on: ${what}`,
+    how_hold: "Set aside (can be undone)", how_trash: "Recycle Bin", how_delete: "Delete for good", how_hardlink: "Replace by hard links",
+    go_hold: "Set aside…", go_trash: "To the Recycle Bin…", go_delete: "Delete…", go_hardlink: "Hard-link…",
+    ask_hold: (f, size) => `Set ${f} aside (${size})?`,
+    ask_holdD: "They move into a holding folder on their own drive. Nothing is deleted, and no space is free yet: that comes when you empty it. Until then you can bring back every file, or all of them.",
+    ask_trash: (f, size) => `Move ${f} to the Recycle Bin (${size})?`, ask_trashD: "The space is freed when the Recycle Bin is emptied.",
+    ask_delete: (f, size) => `Delete ${f} for good (${size})?`, ask_deleteD: "This cannot be undone. Each file is read whole and compared with the one that stays before it goes.",
+    ask_hardlink: (f, size) => `Replace ${f} by hard links (${size})?`,
+    ask_hardlinkD: "This cannot be undone. Every name stays, but all of them are one file then: change it at one place, and it is changed at all of them.",
+    run_hold: "Setting files aside", run_trash: "Moving files to the Recycle Bin", run_delete: "Deleting files", run_hardlink: "Making hard links",
+    done_hold: (f, size) => `Set aside: ${f}, ${size}.`, done_trash: (f, size) => `In the Recycle Bin: ${f}, ${size}.`,
+    done_delete: (f, size) => `Deleted: ${f}, ${size} freed.`, done_hardlink: (f, size) => `Replaced by hard links: ${f}, ${size} freed.`,
+    stop: "Stop", stopped: "Stopped: the rest is as it was.", busy: "Something is still under way.",
+    leftSay: (f) => `Left as before: ${f}`, wasAt: "it was at",
+    damaged: (dir) => `The journal in ${dir} is damaged or lost. Files in there that it does not know are named, and stay.`,
+    held: "Set aside", heldNone: "Nothing is set aside.", heldAway: "not there now", heldOpen: "Show what is set aside",
+    heldHint: "Files of your clean-ups wait here, each on its own drive. Bring them back, or delete them for good to free their space.",
+    heldSince: "since", heldFiles: "Files", backAll: "Bring all back", backOne: "Bring back", emptyIt: "Delete for good…",
+    held_drive_away: "its drive is not there", held_gone: "its folder is gone", held_unreadable: "cannot be read, or is somebody else's",
+    unknownSay: (f) => `In there and not known to the journal: ${f}. No command moves or deletes them.`,
+    run_back: "Bringing files back", done_back: (f) => `Back in the old place: ${f}.`,
+    ask_empty: (f, size) => `Delete ${f} for good (${size})?`,
+    ask_emptyD: "This cannot be undone. Each file is read whole and deleted only where it is equal to the one that stayed.",
+    run_empty: "Deleting for good", done_empty: (f, size) => `Deleted: ${f}, ${size} freed.`,
+    outdatedBack: "Files were brought back since this scan: rescan to see them.", heldLeftOut: (size) => `Left out: files of your clean-ups that are set aside, ${size}.`,
+    ignoreList: "Ignore list", ignoreListD: "Files, folders and patterns that duplicates and clean-ups leave out. It is your own list, empty at first, and the command line has the same one. Taken off it, a folder is there again at once.",
+    ignorePlaceholder: "A folder or file with its path, or a pattern: *.iso, node_modules", ignoreEmpty: "Nothing is ignored.",
+    ignoreNotThere: "nothing is there now", ignoreOff: "Take off the list", ignoreIsPattern: "Pattern", ignoreIsPath: "File or folder",
+    why: {},
     enterPath: "Enter a folder path first.",
     // categories
     cat_video: "Video", cat_image: "Images", cat_audio: "Audio", cat_archive: "Archives",
@@ -107,13 +149,14 @@ const I18N = {
     noExt: "(no extension)",
     // settings
     setTitle: "Settings", setDone: "Done", setReset: "Reset to defaults",
-    setExcl: "Exclusions", setExclDesc: "Templates for well-known build output, caches and system files. Excluded folders are skipped entirely — no time spent walking them. Click a pattern to switch just that one off. Changes apply to new scans; use Rescan for an open one.",
+    setExcl: "Exclusions", setExclDesc: "Templates for well-known build output, caches and system files. Excluded folders are skipped entirely — no time spent walking them. Click a pattern to switch just that one off. Changes apply to new scans, use Rescan for an open one; found duplicates follow at once.",
     setCustom: "Your own patterns", setCustomDesc: "A folder or file name (node_modules), a wildcard (*.iso) or a whole path pattern.",
     setAdd: "Add", setBadGlob: "Not a valid pattern:", setDup: "Already in the list.",
     setScan: "Scanning", setTop: "Items per list", setTopD: "Folders and files listed per view.",
-    setDepth: "Max depth", setDepthD: "Empty = unlimited.", setFollow: "Follow symlinks / junctions", setFollowD: "Off avoids loops and double counting.",
+    setDepth: "Max depth", setDepthD: "Empty = unlimited.", setFollow: "Follow symlinks / junctions", setFollowD: "Off avoids loops and double counting. For scans; a duplicate search never follows them.",
     setParallel: "Parallel scans", setParallelD: "Scans running at the same time; more wait in the queue. 1 is best for a single HDD.",
-    setDupes: "Duplicates", setMinMb: "Ignore files smaller than (MB)",
+    setDupes: "Duplicates", setMinMb: "Show files from (MB)", setMinMbD: "Works at once on what was found.",
+    setHeld: "Leave out what is set aside", setHeldD: "Scans do not count the files of your clean-ups that wait in a holding folder, and say so.",
     setDelete: "Deleting", setTrash: "Send deleted items to the Recycle Bin", setTrashD: "Off deletes permanently.",
     engineMft: "Ultra — NTFS MFT (administrator)",
     engineMftD: "Reads the drive's file table (MFT) in one go instead of opening every folder, also for the duplicate search. Pays off most on the system drive C:, where Windows slows folder listing down (measured: 5× faster). On a SATA SSD with millions of files the table is larger than the folders and Fast can be quicker. Needs administrator rights and a local NTFS drive, otherwise Fast is used automatically. OneDrive folders are always read through Windows; links are not followed.",
@@ -124,9 +167,7 @@ const I18N = {
     welcomeTextAdmin: "Paste a folder path above, pick a drive below or use Browse. (Started as administrator: Windows blocks dragging folders in — not needed for Ultra, which asks for the rights itself.) Every scan gets its own entry on the left.",
     adminBadge: "Admin", mftFallback: "MFT not used",
     phaseWalk: "Listing files", phaseWalkD: "Finding files of the same size…",
-    phaseSample: "Comparing start and end", phaseSampleD: "each file is opened once",
-    phaseHash: "Checking whole contents (BLAKE3)",
-    protSkipped: "Program & game files", protSkippedSub: "not searched — click to include them (searches again)",
+    phaseCompare: "Comparing contents (BLAKE3)", phaseCompareD: "The first search reads everything and takes longer. Later ones read only what is new or changed, and every setting then works on the result at once. Stopped, it keeps what it has found, the largest savings first.",
     setEngine: "Scan engine", engineFast: "Fast — SSD / NVMe (default)", engineGentle: "Gentle — HDD / in the background",
     engineFastD: "Lists many folders at once (2 threads per CPU core), and only a few on a hard disk, whose head would jump around. The right one nearly always.",
     engineGentleD: "3 threads on every drive. Good for network drives, and keeps the PC responsive while it scans — slower on SSDs.",
@@ -158,7 +199,7 @@ const I18N = {
     stCancelled: "Abgebrochen — unvollständig", stError: "Fehler", stLoading: "Lädt",
     queuedPos: "Wartet in der Warteschlange — Position", queuedWhy: "Gleichzeitig laufende Scans:",
     removeFromQueue: "Aus Warteschlange entfernen", cancel: "Abbrechen", close: "Schließen", retry: "Erneut versuchen",
-    files: "Dateien", bytes: "gefunden", elapsed: "vergangen", rate: "Dateien / s",
+    files: "Dateien", file1: "Datei", bytes: "gefunden", elapsed: "vergangen", rate: "Dateien / s",
     estimated: "des belegten Platzes auf dem Laufwerk", noEstimate: "Größe erst nach dem Scan bekannt",
     queueInfo: (r, q, p) => `${r} laufen · ${q} warten · bis zu ${p} gleichzeitig`,
     welcomeTitle: "Wo ist mein Speicherplatz hin?",
@@ -199,36 +240,93 @@ const I18N = {
     snapshots: "Gespeicherte Snapshots", onDisk: "auf der Platte", thisScan: "dieser Scan", filesAndFolders: "Dateien & Ordner",
     foldersOnly: "nur Ordner", compare: "Vergleichen", deleteSnapshot: "Diesen Snapshot löschen?",
     snapshotsHint: (n) => `Jeder vollständige Scan wird automatisch gespeichert (alle Ordner und Dateien, komprimiert); die neuesten ${n} pro Ordner bleiben — siehe Einstellungen.`,
-    noDupes: "Keine Duplikate gefunden 🎉", noOwnDupes: "Keine Duplikate unter deinen eigenen Dateien 🎉 — Programm- und Spieldateien sind ausgeblendet.",
-    ownReclaim: "Deine Dateien — freigebbar", protHidden: "Programm- & Spieldateien (ausgeblendet)", protHiddenSub: "klicken zum Anzeigen",
-    dupHint: "Jede Gruppe ist Byte für Byte identischer Inhalt (BLAKE3 über die ganze Datei), egal wie die Dateien heißen. Installierte Programme und Spiele haben solche Kopien absichtlich — Löschen macht sie kaputt, deshalb sind sie ausgeblendet und werden dann nie entfernt.",
-    showProt: "Programm- & Spieldateien zeigen", identical: "identisch", protBadge: "Programm / Spiel",
-    protWhy: "Gehört zu einem installierten Programm oder Spiel (nach Ordner oder Dateityp) — Löschen kann es beschädigen.",
-    protWarn: "Darunter sind Dateien installierter Programme oder Spiele. Sie könnten danach nicht mehr funktionieren.",
+    noDupes: "Keine Duplikate gefunden 🎉", noneShown: "Mit diesen Filtern bleibt nichts übrig.",
+    dupHint: "Jede Gruppe ist Byte für Byte derselbe Inhalt (BLAKE3 über die ganze Datei), egal wie die Dateien heißen. Programme und Spiele haben solche Kopien manchmal absichtlich: erst ansehen, dann aufräumen. Einstellungen, Filter und die Ignorierliste wirken sofort auf dieses Ergebnis, ohne neue Suche.",
+    identical: "identisch",
     tabGroups: "Gruppen", tabFolderSets: "Ordner-Paare", colFolders: "Ordner mit identischen Dateien",
-    folderFilter: "Nur", sameFolder: "Kopien in diesem Ordner", nothingToReclaim: "In den angezeigten Gruppen gibt es nichts freizugeben.", groups: "Gruppen", reclaimable: "freigebbar",
-    filter: "Filter", sort: "Sortierung", dryRun: "Testlauf", reclaimShown: "Angezeigte freigeben",
-    sortWasted: "verschwendet", sortSize: "Größe", sortCount: "Anzahl",
-    actTrash: "→ Papierkorb", actDelete: "Löschen", actHardlink: "Hardlink",
-    showing: "zeige", keep: "behalten", dupesIn: "Duplikate in",
+    folderFilter: "Nur", sameFolder: "Kopien in diesem Ordner", groups: "Gruppen", group1: "Gruppe", reclaimable: "freigebbar",
+    filter: "Filter", sort: "Sortierung", from: "ab",
+    sortWasted: "Ersparnis", sortSize: "Größe", sortCount: "Anzahl",
+    showing: "zeige", dupesIn: "Duplikate in",
     del: "Löschen", deleting: "Entferne…", removedMsg: "entfernt", errors: "Fehler",
     confirmTrash: "In den Papierkorb verschieben?", confirmDelete: "Endgültig löschen?",
     confirmDeleteWarn: "Das lässt sich nicht rückgängig machen.", ok: "OK",
-    reclaimConfirm: (a, n) => `${a}: ${n} Datei(en)?`, irreversible: "Das lässt sich nicht rückgängig machen.",
-    toTrashNote: "(in den Papierkorb verschoben — der Platz wird frei, sobald er geleert wird)",
+    cleanUp: "Aufräumen…", cleanUpIn: "Aufräumen:", planOf: "Plan vom", openPlan: "Plan öffnen…", savePlan: "Als Plan speichern…",
+    planSaved: (file, f) => `Gespeichert: ${file} (weg sollen: ${f})`,
+    planThere: "Eine Datei mit diesem Namen gibt es schon. Ein Plan wird nur in eine neue geschrieben: wähle einen anderen Namen.",
+    allOn: "Alle einschalten", allOff: "Alle ausschalten", reclaimableAll: "Freigebbar", shownOf: "Angezeigt", ofGroups: (n) => `von ${n} gefundenen Gruppen`,
+    switchedOn: "Eingeschaltet", nothingOn: "Nichts ist eingeschaltet.",
+    isOn: (f, g, size) => `Eingeschaltet: ${f} in ${g}, ${size}`,
+    previewHint: "Es geht nur, was eingeschaltet ist. In jeder Gruppe bleibt eine Datei; ein Klick auf den Kreis einer anderen lässt stattdessen diese bleiben. ⋯ oder Rechtsklick: ganze Ordner und die Ignorierliste.",
+    groupSwitch: "Kopien dieser Gruppe ein- oder ausschalten", fileSwitch: "Ein: diese Datei geht weg", keepThis: "Diese Datei behalten",
+    stays: "bleibt", goes: "geht weg", goesFrees: (n, size) => `weg: ${n}, ${size}`, moreActions: "Mehr: Ordner, Ignorieren",
+    stays_same_file: "dieselbe Datei unter anderem Namen (Hardlink)", stays_keep_in: "in einem Ordner, dessen Dateien bleiben",
+    stays_other_drive: "auf einem anderen Laufwerk: vielleicht ein Backup", stays_off: "wurde ausgelassen", freesNothing: "macht nichts frei: hat anderswo noch einen Namen",
+    brokenOff: "Die Suche wurde angehalten. Was sie bis dahin gefunden hat, steht hier, die größte Ersparnis zuerst.",
+    ignoredSay: (f, like) => `Von deiner Ignorierliste ausgelassen: ${f}, etwa ${like}.`, ignoreShow: "Liste zeigen",
+    excludedSay: (f) => `Von deinen Ausschlüssen ausgelassen: ${f}.`, excludedShow: "Zeigen", firstOnes: (n) => `Die ersten ${n} werden gezeigt.`,
+    menuFolder: "Der Ordner mit allem darunter", menuFile: "Diese Datei", folderOn: "Einschalten", folderOff: "Ausschalten",
+    folderStays: "Seine Dateien behalten", ignoreFolder: "Diesen Ordner ignorieren", ignoreFile: "Diese Datei ignorieren",
+    ignorePattern: "Ein Muster ignorieren", ignorePatternD: "Für Namen, wo auch immer sie sind (*.iso, node_modules), oder für ganze Pfade.", ignoreIt: "Ignorieren",
+    ignoredNow: (what) => `Wird ab jetzt ignoriert: ${what}`,
+    how_hold: "Beiseitelegen (umkehrbar)", how_trash: "Papierkorb", how_delete: "Endgültig löschen", how_hardlink: "Durch Hardlinks ersetzen",
+    go_hold: "Beiseitelegen…", go_trash: "In den Papierkorb…", go_delete: "Löschen…", go_hardlink: "Hardlinks setzen…",
+    ask_hold: (f, size) => `${f} beiseitelegen (${size})?`,
+    ask_holdD: "Sie kommen in einen Ordner auf ihrem eigenen Laufwerk. Nichts wird gelöscht, und noch wird kein Platz frei: das kommt erst beim Leeren. Bis dahin kannst du jede Datei einzeln oder alle zurückholen.",
+    ask_trash: (f, size) => `${f} in den Papierkorb verschieben (${size})?`, ask_trashD: "Der Platz wird frei, sobald der Papierkorb geleert wird.",
+    ask_delete: (f, size) => `${f} endgültig löschen (${size})?`, ask_deleteD: "Das lässt sich nicht rückgängig machen. Jede Datei wird vorher ganz gelesen und mit der verglichen, die bleibt.",
+    ask_hardlink: (f, size) => `${f} durch Hardlinks ersetzen (${size})?`,
+    ask_hardlinkD: "Das lässt sich nicht rückgängig machen. Jeder Name bleibt, aber alle sind dann eine Datei: an einer Stelle geändert, ist sie überall geändert.",
+    run_hold: "Lege Dateien beiseite", run_trash: "Verschiebe Dateien in den Papierkorb", run_delete: "Lösche Dateien", run_hardlink: "Setze Hardlinks",
+    done_hold: (f, size) => `Beiseitegelegt: ${f}, ${size}.`, done_trash: (f, size) => `Im Papierkorb: ${f}, ${size}.`,
+    done_delete: (f, size) => `Gelöscht: ${f}, ${size} frei geworden.`, done_hardlink: (f, size) => `Durch Hardlinks ersetzt: ${f}, ${size} frei geworden.`,
+    stop: "Anhalten", stopped: "Angehalten: der Rest ist, wie er war.", busy: "Es läuft noch etwas.",
+    leftSay: (f) => `Gelassen wie zuvor: ${f}`, wasAt: "sie war unter",
+    damaged: (dir) => `Das Protokoll in ${dir} ist beschädigt oder verloren. Dateien darin, die es nicht kennt, werden genannt und bleiben.`,
+    held: "Beiseitegelegt", heldNone: "Nichts ist beiseitegelegt.", heldAway: "gerade nicht da", heldOpen: "Beiseitegelegtes zeigen",
+    heldHint: "Hier warten die Dateien, die du aufgeräumt hast, jede auf ihrem eigenen Laufwerk. Hol sie zurück, oder lösche sie endgültig, dann wird ihr Platz frei.",
+    heldSince: "seit", heldFiles: "Dateien", backAll: "Alle zurückholen", backOne: "Zurückholen", emptyIt: "Endgültig löschen…",
+    held_drive_away: "sein Laufwerk ist nicht da", held_gone: "sein Ordner ist weg", held_unreadable: "nicht lesbar, oder gehört jemand anderem",
+    unknownSay: (f) => `Dem Protokoll unbekannt: ${f}. Kein Befehl rührt daran.`,
+    run_back: "Hole Dateien zurück", done_back: (f) => `Wieder am alten Platz: ${f}.`,
+    ask_empty: (f, size) => `${f} endgültig löschen (${size})?`,
+    ask_emptyD: "Das lässt sich nicht rückgängig machen. Jede Datei wird ganz gelesen und nur gelöscht, wenn sie der gleicht, die geblieben ist.",
+    run_empty: "Lösche endgültig", done_empty: (f, size) => `Gelöscht: ${f}, ${size} frei geworden.`,
+    outdatedBack: "Seit diesem Scan wurden Dateien zurückgeholt: neu scannen, um sie zu sehen.", heldLeftOut: (size) => `Ausgelassen: Dateien, die du beim Aufräumen beiseitegelegt hast, ${size}.`,
+    ignoreList: "Ignorierliste", ignoreListD: "Dateien, Ordner und Muster, die bei Duplikaten und beim Aufräumen ausgelassen werden. Es ist deine eigene Liste, am Anfang leer, und dieselbe wie auf der Kommandozeile. Nimmst du einen Ordner herunter, ist er sofort wieder da.",
+    ignorePlaceholder: "Ein Ordner oder eine Datei mit Pfad, oder ein Muster: *.iso, node_modules", ignoreEmpty: "Nichts wird ignoriert.",
+    ignoreNotThere: "dort ist gerade nichts", ignoreOff: "Von der Liste nehmen", ignoreIsPattern: "Muster", ignoreIsPath: "Datei oder Ordner",
+    why: {
+      gone: "ist nicht mehr da", changed: "wurde geändert, seit sie gefunden wurde", not_a_file: "ist keine gewöhnliche Datei",
+      behind_a_link: "liegt hinter einem Link", in_the_cloud: "liegt nur in der Cloud",
+      kept_gone: "die Datei, die bleiben soll, ist nicht mehr da", kept_changed: "die Datei, die bleiben soll, wurde geändert",
+      kept_behind_a_link: "die Datei, die bleiben soll, liegt hinter einem Link", kept_in_the_cloud: "die Datei, die bleiben soll, liegt nur in der Cloud",
+      kept_in_use: "die Datei, die bleiben soll, ist in einem anderen Programm offen", kept_system: "die Datei, die bleiben soll",
+      same_file: "ist dieselbe Datei unter anderem Namen", one_file_two_paths: "ist dieselbe Datei an einem anderen Pfad; wieder an ihren Platz gelegt",
+      perhaps_one_file: "ist vielleicht dieselbe Datei, über ein anderes Laufwerk gesehen", different: "gleicht der Datei nicht, die bleiben soll",
+      place_taken: "an ihrem Platz liegt etwas anderes", no_safe_move: "dieses Dateisystem kann keine Datei verschieben, ohne etwas zu ersetzen",
+      other_drive: "liegt auf einem anderen Laufwerk als die Datei, die bleibt", in_use: "ist in einem anderen Programm offen",
+      thrown_away: "sie oder die Datei, die bleibt, liegt in einem Papierkorb oder ist beiseitegelegt", ignored: "steht auf der Ignorierliste",
+      no_such_volume: "ihr Laufwerk ist nicht da", two_volumes: "zwei Laufwerke haben dieselbe Nummer: nimm eins davon ab",
+      no_holding_folder: "auf ihrem Laufwerk lässt sich kein Ordner zum Beiseitelegen anlegen",
+      not_our_holding_folder: "der Ordner zum Beiseitelegen auf ihrem Laufwerk ist ein Link oder gehört jemand anderem",
+      no_path: "ist kein Pfad einer Datei", not_in_the_journal: "steht nicht im Protokoll", no_kept_known: "das Protokoll ist beschädigt: es sagt nicht, welche Datei für sie geblieben ist",
+      system: "vom System",
+    },
     enterPath: "Bitte zuerst einen Ordnerpfad eingeben.",
     cat_video: "Video", cat_image: "Bilder", cat_audio: "Audio", cat_archive: "Archive",
     cat_diskimage: "Disk-Images & VMs", cat_document: "Dokumente", cat_code: "Code & Textdaten",
     cat_program: "Programme & Bibliotheken", cat_gamedata: "Spieldaten", cat_database: "Datenbanken", cat_other: "Sonstiges",
     noExt: "(keine Endung)",
     setTitle: "Einstellungen", setDone: "Fertig", setReset: "Auf Standard zurücksetzen",
-    setExcl: "Ausschlüsse", setExclDesc: "Vorlagen für bekannte Build-Ausgaben, Caches und Systemdateien. Ausgeschlossene Ordner werden komplett übersprungen — kein Zeitaufwand. Klick auf ein Muster schaltet nur dieses ab. Gilt für neue Scans; für einen offenen Scan „Neu scannen“.",
+    setExcl: "Ausschlüsse", setExclDesc: "Vorlagen für bekannte Build-Ausgaben, Caches und Systemdateien. Ausgeschlossene Ordner werden komplett übersprungen — kein Zeitaufwand. Klick auf ein Muster schaltet nur dieses ab. Gilt für neue Scans, für einen offenen „Neu scannen“; gefundene Duplikate folgen sofort.",
     setCustom: "Eigene Muster", setCustomDesc: "Ein Ordner- oder Dateiname (node_modules), ein Platzhalter (*.iso) oder ein Pfadmuster.",
     setAdd: "Hinzufügen", setBadGlob: "Kein gültiges Muster:", setDup: "Steht schon in der Liste.",
     setScan: "Scannen", setTop: "Einträge pro Liste", setTopD: "Ordner und Dateien pro Ansicht.",
-    setDepth: "Max. Tiefe", setDepthD: "Leer = unbegrenzt.", setFollow: "Symlinks / Junctions folgen", setFollowD: "Aus vermeidet Schleifen und Doppelzählung.",
+    setDepth: "Max. Tiefe", setDepthD: "Leer = unbegrenzt.", setFollow: "Symlinks / Junctions folgen", setFollowD: "Aus vermeidet Schleifen und Doppelzählung. Für Scans; eine Duplikatsuche folgt ihnen nie.",
     setParallel: "Parallele Scans", setParallelD: "Gleichzeitig laufende Scans; weitere warten. 1 ist am besten für eine einzelne HDD.",
-    setDupes: "Duplikate", setMinMb: "Dateien kleiner als (MB) ignorieren",
+    setDupes: "Duplikate", setMinMb: "Dateien zeigen ab (MB)", setMinMbD: "Wirkt sofort auf das, was gefunden ist.",
+    setHeld: "Beiseitegelegtes auslassen", setHeldD: "Scans zählen die Dateien nicht mit, die du beim Aufräumen beiseitegelegt hast, und sagen es.",
     setDelete: "Löschen", setTrash: "Gelöschtes in den Papierkorb", setTrashD: "Aus löscht endgültig.",
     engineMft: "Ultra — NTFS MFT (Administrator)",
     engineMftD: "Liest die Dateitabelle (MFT) des Laufwerks am Stück, statt jeden Ordner zu öffnen, auch für die Duplikatsuche. Bringt am meisten auf dem Systemlaufwerk C:, wo Windows das Auflisten bremst (gemessen: 5× schneller). Auf einer SATA-SSD mit Millionen Dateien ist die Tabelle größer als die Ordner, dort kann „Schnell“ schneller sein. Braucht Administratorrechte und ein lokales NTFS-Laufwerk, sonst wird automatisch „Schnell“ benutzt. OneDrive-Ordner werden immer über Windows gelesen; Links werden nicht verfolgt.",
@@ -239,9 +337,7 @@ const I18N = {
     welcomeTextAdmin: "Ordnerpfad oben einfügen, unten ein Laufwerk wählen oder Durchsuchen nutzen. (Als Administrator gestartet: Windows blockiert das Reinziehen von Ordnern — für Ultra unnötig, das fragt selbst nach den Rechten.) Jeder Scan bekommt links einen eigenen Eintrag.",
     adminBadge: "Admin", mftFallback: "MFT nicht benutzt",
     phaseWalk: "Dateien auflisten", phaseWalkD: "Suche Dateien gleicher Größe…",
-    phaseSample: "Anfang und Ende vergleichen", phaseSampleD: "jede Datei wird einmal geöffnet",
-    phaseHash: "Ganze Inhalte prüfen (BLAKE3)",
-    protSkipped: "Programm- & Spieldateien", protSkippedSub: "nicht durchsucht — klicken zum Einbeziehen (sucht neu)",
+    phaseCompare: "Inhalte vergleichen (BLAKE3)", phaseCompareD: "Die erste Suche liest alles und dauert länger. Spätere lesen nur, was neu oder geändert ist, und jede Einstellung wirkt dann sofort auf das Ergebnis. Angehalten behält sie, was sie gefunden hat, die größte Ersparnis zuerst.",
     setEngine: "Scan-Engine", engineFast: "Schnell — SSD / NVMe (Standard)", engineGentle: "Schonend — HDD / im Hintergrund",
     engineFastD: "Listet viele Ordner gleichzeitig (2 Threads pro CPU-Kern), auf einer Festplatte nur wenige, weil deren Kopf sonst hin und her springt. Fast immer die richtige Wahl.",
     engineGentleD: "3 Threads auf jedem Laufwerk. Gut für Netzlaufwerke, und der PC bleibt beim Scannen flüssig — auf SSDs langsamer.",
@@ -261,6 +357,8 @@ const lang = () => {
 };
 const t = (k) => I18N[lang()][k] ?? I18N.en[k] ?? k;
 const num = (n) => Number(n || 0).toLocaleString(lang() === "de" ? "de-DE" : "en-US");
+const filesOf = (n) => `${num(n)} ${t(n === 1 ? "file1" : "files")}`;
+const groupsOf = (n) => `${num(n)} ${t(n === 1 ? "group1" : "groups")}`;
 
 // Started as administrator: Explorer cannot drop into this window, so the
 // UI stops inviting it and points at what works instead.
@@ -353,6 +451,7 @@ function saveSettings() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => invoke("save_settings", { settings }).catch((e) => status(errText(e), true)), 250);
   updateExcludeChip();
+  dupesFollow();
 }
 
 function walkOpts() {
@@ -364,6 +463,7 @@ function walkOpts() {
     // the machine responsive; "fast" lets the walker pick (2 x CPU threads).
     threads: settings.engine === "gentle" ? 3 : null,
     mft: settings.engine === "mft",
+    hide_held: settings.hide_held,
   };
 }
 
@@ -402,11 +502,12 @@ function selectInput(value, options, onchange) {
   return s;
 }
 
-function openSettings(focusExcludes = false) {
+// `at`: the section that is asked for, "excludes" or "ignore".
+function openSettings(at = "") {
   const dlg = $("settings-dlg");
   renderSettings();
   dlg.showModal();
-  if (focusExcludes) dlg.querySelector(".set-sec")?.scrollIntoView();
+  if (at) dlg.querySelector(at === "ignore" ? "#set-ignore" : ".set-sec")?.scrollIntoView();
 }
 
 function renderSettings() {
@@ -471,13 +572,15 @@ function renderSettings() {
       customChips,
       el("div", { class: "addrow" }, addInput, el("button", { type: "button", onclick: add }, t("setAdd"))),
       addMsg),
+    ignoreSection(),
     el("section", { class: "set-sec" },
       el("h2", { text: t("setScan") }),
       el("div", { class: "set-grid" },
         field(t("setTop"), t("setTopD"), numberInput(settings.top, 1, 1000, (v) => set({ top: v ?? 50 }))),
         field(t("setDepth"), t("setDepthD"), numberInput(settings.max_depth, 1, 100, (v) => set({ max_depth: v }), "∞")),
         field(t("setParallel"), t("setParallelD"), numberInput(settings.parallel, 1, 8, (v) => { set({ parallel: v ?? 2 }); pump(); })),
-        checkField(t("setFollow"), t("setFollowD"), settings.follow_symlinks, (v) => set({ follow_symlinks: v }))),
+        checkField(t("setFollow"), t("setFollowD"), settings.follow_symlinks, (v) => set({ follow_symlinks: v })),
+        checkField(t("setHeld"), t("setHeldD"), settings.hide_held, (v) => set({ hide_held: v }))),
       el("div", { class: "set-grid" },
         field(t("setEngine"), t({ fast: "engineFastD", gentle: "engineGentleD", mft: "engineMftD" }[settings.engine]),
           selectInput(settings.engine, [["fast", t("engineFast")], ["gentle", t("engineGentle")], ["mft", t("engineMft")]],
@@ -491,7 +594,7 @@ function renderSettings() {
     el("section", { class: "set-sec" },
       el("h2", { text: `${t("setDupes")} & ${t("setDelete")}` }),
       el("div", { class: "set-grid" },
-        field(t("setMinMb"), null, numberInput(settings.min_mb, 0, 1_000_000, (v) => set({ min_mb: v ?? 0 }))),
+        field(t("setMinMb"), t("setMinMbD"), numberInput(settings.min_mb, 0, 1_000_000, (v) => set({ min_mb: v ?? 0 }))),
         checkField(t("setTrash"), t("setTrashD"), settings.trash, (v) => set({ trash: v })))),
     el("section", { class: "set-sec" },
       el("h2", { text: t("setLook") }),
@@ -553,18 +656,17 @@ function renderDrives() {
 const active = () => jobs.find((j) => j.id === activeId) || null;
 const byId = (id) => jobs.find((j) => j.id === id);
 
-// Walk options of a duplicate search: unless program and game files are
-// included on purpose, they are not even read.
-function dupeOpts(includeProt) {
-  const o = walkOpts();
-  if (!includeProt) o.exclude = [...new Set([...o.exclude, ...protectedExcludes()])];
-  return o;
+// How a duplicate search reads. What is left out and how small is no part of it:
+// that works on the result.
+function dupeOpts() {
+  const { threads, mft } = walkOpts();
+  return { threads, mft };
 }
 
-function enqueue(kind, path, { select = true, includeProt = false } = {}) {
+function enqueue(kind, path, { select = true } = {}) {
   path = String(path || "").trim();
   if (!path) return status(t("enterPath"), true);
-  const opts = kind === "dupes" ? dupeOpts(includeProt) : walkOpts();
+  const opts = kind === "scan" ? walkOpts() : dupeOpts();
   // The same scan again: just show it (Rescan walks it afresh).
   const same = jobs.find((j) => j.kind === kind && j.root === path && j.state !== "error" &&
     JSON.stringify(j.opts) === JSON.stringify(opts));
@@ -573,10 +675,9 @@ function enqueue(kind, path, { select = true, includeProt = false } = {}) {
     return same;
   }
   const j = {
-    id: nextId++, kind, root: path, path, opts, top: settings.top, mb: settings.min_mb,
+    id: nextId++, kind, root: path, path, opts, top: settings.top,
     state: "queued", files: 0, bytes: 0, startedAt: 0, elapsedMs: null,
-    view: null, groups: null, error: null, tab: "folders",
-    includeProt,
+    view: null, found: null, shown: null, choose: { sort: "saves" }, error: null, tab: "folders",
     cache: new Map(), // folder -> view, so going back is instant
     back: [], // folders visited before, for Back
   };
@@ -631,16 +732,13 @@ async function runJob(j) {
       if (!j.partial) autoCompare(j);
       if (view.mft_fallback) status(`${t("mftFallback")}: ${view.mft_fallback}`, true);
     } else {
-      const found = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
-      j.groups = found.groups;
-      // The time each copy had, for the look at it before it goes.
-      j.times = new Map(found.groups.flatMap((g) => g.files.map((f, i) => [f, g.modified[i]])));
-      j.notEntered = found.not_entered;
+      const found = j.kind === "plan"
+        ? await invoke("open_plan", { job: j.id, path: j.root })
+        : await invoke("find_dupes", { job: j.id, path: j.root, opts: j.opts });
       j.elapsedMs = performance.now() - j.startedAt;
-      j.keep = new Map();
-      j.tagged = false;
-      j.dupSet = null;
-      j.state = j.cancelRequested ? "cancelled" : "done";
+      foundIt(j, found);
+      await siftDupes(j);
+      j.state = found.broken_off ? "cancelled" : "done";
     }
   } catch (e) {
     j.state = "error";
@@ -666,7 +764,7 @@ function closeJob(j) {
   if (i < 0) return;
   jobs.splice(i, 1);
   // Free the tree's memory.
-  if (j.kind === "scan") invoke("forget_tree", { job: j.id }).catch(() => {});
+  invoke(j.kind === "scan" ? "forget_tree" : "forget_dupes", { job: j.id }).catch(() => {});
   if (activeId === j.id) activeId = (jobs[i] || jobs[i - 1])?.id ?? null;
   pump();
   renderAll();
@@ -684,9 +782,11 @@ function selectJob(id) {
 }
 
 function rescan(j) {
-  j.opts = j.kind === "dupes" ? dupeOpts(j.includeProt) : walkOpts();
+  j.opts = j.kind === "scan" ? walkOpts() : dupeOpts();
   j.top = settings.top;
-  j.mb = settings.min_mb;
+  j.shown = null;
+  j.preview = false;
+  j.outdated = false;
   j.returnTo = j.kind === "scan" ? j.path : null;
   j.auto = null;
   j.state = "queued";
@@ -737,6 +837,7 @@ function goUp(j) {
 // ------------------------------ rendering ------------------------------
 function renderAll() {
   hideTip();
+  renderHeldButton();
   renderJobs();
   renderMain();
   renderQueueInfo();
@@ -752,6 +853,7 @@ function jobIcon(j) {
   if (j.state === "error") return "⚠";
   if (j.state === "queued") return "⏳";
   if (j.kind === "dupes") return "👯";
+  if (j.kind === "plan") return "📋";
   if (j.state === "cancelled") return "⏹";
   return j.state === "running" ? "🔍" : "📁";
 }
@@ -767,12 +869,7 @@ function jobSub(j) {
     return `${what} · ${num(j.files)} ${t("files")} · ${human(j.bytes)}`;
   }
   if (j.state === "error") return `${t("stError")}: ${j.error}`;
-  if (j.kind === "dupes" && j.groups) {
-    // Counted like the view: only the user's own files are reclaimable.
-    tagGroups(j);
-    const own = j.groups.filter((g) => !g.allProt);
-    return `${own.length} ${t("groups")} · ${human(own.reduce((a, g) => a + g.wasted, 0))} ${t("reclaimable")}`;
-  }
+  if (j.kind !== "scan") return dupesSub(j);
   if (j.view) {
     const tag = j.state === "cancelled" ? `${t("stCancelled")} · ` : "";
     return `${tag}${human(j.view.total_size)} · ${num(j.view.total_files)} ${t("files")} · ${fmtMs(j.elapsedMs || 0)}`;
@@ -852,6 +949,12 @@ function renderMain() {
   const main = $("main");
   hideTip();
   if (mapObserver) { mapObserver.disconnect(); mapObserver = null; }
+  dupUi = null;
+  if (work && work.owner === activeId) {
+    main.replaceChildren(workView());
+    return updateWorkView();
+  }
+  if (activeId === HELD) return main.replaceChildren(heldView());
   const j = active();
   main.classList.toggle("busy", Boolean(j?.loading));
   if (j?.loading && j.view) return; // keep the current view until the next one is ready
@@ -859,7 +962,7 @@ function renderMain() {
   if (j.state === "queued") return main.replaceChildren(queuedView(j));
   if (j.state === "running") return main.replaceChildren(progressView(j));
   if (j.state === "error") return main.replaceChildren(errorView(j));
-  if (j.kind === "dupes") return main.replaceChildren(dupesView(j));
+  if (j.kind !== "scan") return main.replaceChildren(dupesView(j));
   main.replaceChildren(scanView(j));
   // The map needs its laid-out size, so it is drawn once in the DOM.
   const map = main.querySelector(".treemap");
@@ -895,10 +998,10 @@ function queuedView(j) {
 }
 
 // Title, 0..1 fraction (or null) and detail line of a running job: a scan
-// estimates against the drive's used space, a duplicate search reports its
-// three phases against their known totals.
+// estimates against the drive's used space, a duplicate search reports how much it
+// has compared of what it has to.
 function progressInfo(j) {
-  if (j.kind !== "dupes") {
+  if (j.kind === "scan") {
     const est = estimate(j);
     return {
       title: `${t("stRunning")}${j.opts?.mft ? " · NTFS MFT" : ""}`,
@@ -906,14 +1009,9 @@ function progressInfo(j) {
       detail: est == null ? t("noEstimate") : `≈ ${pct(est, 1)} ${t("estimated")}`,
     };
   }
-  const ph = j.phase || 0;
-  const title = `${ph + 1}/3 · ${t(["phaseWalk", "phaseSample", "phaseHash"][ph])}`;
-  if (ph === 0 || !j.totalFiles) return { title, frac: null, detail: t("phaseWalkD") };
-  if (ph === 1) {
-    return { title, frac: j.files / j.totalFiles, detail: `${num(j.files)} / ${num(j.totalFiles)} ${t("files")} · ${t("phaseSampleD")}` };
-  }
+  if (!j.phase || !j.totalFiles) return { title: `1/2 · ${t("phaseWalk")}`, frac: null, detail: t("phaseWalkD") };
   return {
-    title,
+    title: `2/2 · ${t("phaseCompare")}`,
     frac: j.totalBytes ? j.bytes / j.totalBytes : j.files / j.totalFiles,
     detail: `${human(j.bytes)} / ${human(j.totalBytes)} · ${num(j.files)} / ${num(j.totalFiles)} ${t("files")}`,
   };
@@ -929,6 +1027,7 @@ function progressView(j) {
     el("div", { class: "meter big" + (p.frac == null ? " indeterminate" : ""), id: "pv-meter" },
       el("span", { class: "used", style: p.frac == null ? {} : { width: `${p.frac * 100}%` } })),
     el("div", { class: "muted", id: "pv-est", text: p.detail }),
+    j.kind === "dupes" ? el("div", { class: "notice calm", text: `ⓘ ${t("phaseCompareD")}` }) : null,
     el("div", { class: "progress-grid" },
       kpi(t("kFiles"), num(j.files), null, { id: "pv-files" }),
       kpi(t("elapsed"), fmtMs(secs * 1000), null, { id: "pv-time" }),
@@ -1004,7 +1103,9 @@ function scanView(j) {
   view.append(el("div", { class: "full", style: { display: "flex", flexDirection: "column", gap: "12px" } },
     head, v.cancelled ? el("div", { class: "notice", text: `⚠ ${t("cancelledNotice")}` })
       : cutByDepth(v) ? el("div", { class: "notice", text: `⚠ ${t("depthNotice")}` }) : null,
-    notEnteredNote(v.not_entered)));
+    j.outdated ? el("div", { class: "notice calm", text: `↩ ${t("outdatedBack")}` }) : null,
+    v.held ? el("div", { class: "notice calm", text: `🧺 ${t("heldLeftOut")(human(v.held.size))}` }) : null,
+    notEnteredNote((v.not_entered || []).filter((n) => n.reason !== "held"))));
 
   view.append(kpiRow(j, v));
 
@@ -1579,201 +1680,6 @@ async function deletePath(path) {
   loadDrives();
 }
 
-// -------------------------------- duplicates --------------------------------
-// A group is files with byte-identical content (BLAKE3 over the whole file,
-// hard links collapsed) — whatever they are called. Copies inside installed
-// programs and games are on purpose (every game ships its own DLLs, some ship
-// sound banks twice) and deleting one breaks the program, so groups made only
-// of such files are hidden unless asked for, and they are never removed while
-// hidden.
-function tagGroups(j) {
-  if (j.tagged) return;
-  for (const g of j.groups) {
-    g.prot = g.files.map(isProtectedPath);
-    g.allProt = g.prot.every(Boolean);
-    g.anyProt = g.prot.some(Boolean);
-    g.cat = categoryOf((String(g.files[0]).match(/\.([^.\\/]+)$/) || [])[1] || "");
-  }
-  j.tagged = true;
-}
-
-// Groups that pass the program/game switch, the category and the folder filter.
-function baseGroups(j) {
-  tagGroups(j);
-  return j.groups.filter((g) => (j.dupShowProt || !g.allProt) && (!j.dupCat || g.cat === j.dupCat) &&
-    (!j.dupSet || folderSets([g])[0].key === j.dupSet));
-}
-
-function dupesView(j) {
-  const groups = j.groups || [];
-  const wrap = el("div", { class: "dupview" });
-  wrap.append(el("div", { class: "viewhead" },
-    el("div", { class: "crumbs" }, el("span", { class: "crumb cur", text: `👯 ${t("dupesIn")} ${j.root}` })),
-    el("span", { class: "grow" }),
-    el("button", { type: "button", class: "small", onclick: () => rescan(j) }, `↻ ${t("rescan")}`)));
-  if (j.state === "cancelled") wrap.append(el("div", { class: "notice", text: `⚠ ${t("stCancelled")}` }));
-  const leftOut = notEnteredNote(j.notEntered);
-  if (leftOut) wrap.append(leftOut);
-  if (!groups.length) {
-    wrap.append(el("div", { class: "card" }, el("div", { class: "ok", style: { fontSize: "18px" }, text: t("noDupes") })));
-    return wrap;
-  }
-  tagGroups(j);
-  const own = groups.filter((g) => !g.allProt);
-  const prot = groups.filter((g) => g.allProt);
-  const sum = (list) => list.reduce((a, g) => a + g.wasted, 0);
-  wrap.append(el("div", { class: "kpis" },
-    kpi(t("ownReclaim"), human(sum(own)), `${num(own.length)} ${t("groups")} · ${num(own.reduce((a, g) => a + g.files.length, 0))} ${t("files")}`),
-    j.includeProt
-      ? kpi(t("protHidden"), human(sum(prot)), `${num(prot.length)} ${t("groups")} — ${t("protHiddenSub")}`,
-        { role: "button", tabindex: "0", style: { cursor: "pointer" }, onclick: () => { j.dupShowProt = !j.dupShowProt; renderMain(); } })
-      : kpi(t("protSkipped"), "—", t("protSkippedSub"),
-        { role: "button", tabindex: "0", style: { cursor: "pointer" }, onclick: () => { j.includeProt = true; j.dupShowProt = true; rescan(j); } }),
-    kpi(t("kScan"), fmtMs(j.elapsedMs || 0), null)));
-  wrap.append(el("div", { class: "muted", text: t("dupHint") }));
-
-  const filter = el("input", { type: "text", value: j.dupFilter || "", placeholder: t("filterFiles"), oninput: (e) => { j.dupFilter = e.target.value; fill(); } });
-  const showProt = el("input", { type: "checkbox", onchange: (e) => { j.dupShowProt = e.target.checked; renderMain(); } });
-  showProt.checked = Boolean(j.dupShowProt);
-  const cats = [...new Set(groups.map((g) => g.cat))];
-  const sort = selectInput(j.dupSort || "wasted", [["wasted", t("sortWasted")], ["size", t("sortSize")], ["count", t("sortCount")]],
-    (val) => { j.dupSort = val; fill(); });
-  const action = selectInput(j.dupAction || "trash", [["trash", t("actTrash")], ["delete", t("actDelete")], ["hardlink", t("actHardlink")]],
-    (val) => { j.dupAction = val; });
-  wrap.append(el("div", { class: "dupbar" },
-    el("label", { class: "inlabel" }, showProt, ` ${t("showProt")}`),
-    selectInput(j.dupCat || "", [["", t("allCategories")], ...cats.map((c) => [c, `${catIcon[c]} ${t(`cat_${c}`)}`])],
-      (val) => { j.dupCat = val; renderMain(); }),
-    filter,
-    el("label", { class: "inlabel" }, `${t("sort")} `, sort),
-    el("span", { class: "grow", style: { flex: "1" } }),
-    action,
-    el("button", { type: "button", onclick: () => reclaimShown(j, true) }, t("dryRun")),
-    el("button", { type: "button", class: "danger", onclick: () => reclaimShown(j, false) }, t("reclaimShown"))));
-
-  if (j.dupSet) {
-    wrap.append(el("div", { class: "chips" },
-      el("span", { class: "chip" }, `📁 ${t("folderFilter")}: ${j.dupSetDirs.map((d) => baseName(d)).join(" ⇄ ")}`,
-        el("button", { type: "button", class: "x", title: t("close"), onclick: () => { j.dupSet = null; renderMain(); } }, "✕"))));
-  }
-
-  const tab = j.dupTab || "groups";
-  wrap.append(el("div", { class: "tabs" },
-    [["groups", t("tabGroups")], ["sets", t("tabFolderSets")]].map(([id, label]) =>
-      el("button", { type: "button", class: `tab${tab === id ? " on" : ""}`, onclick: () => { j.dupTab = id; renderMain(); } }, label))));
-  const list = el("div", { class: "dupes" });
-  wrap.append(list);
-
-  function fill() {
-    const shown = computeShown(j);
-    const frag = document.createDocumentFragment();
-    if (tab === "sets") {
-      const sets = folderSets(shown);
-      const table = el("table", { class: "table" },
-        el("thead", {}, el("tr", {}, el("th", { text: t("colFolders") }), el("th", { class: "num", text: t("groups") }),
-          el("th", { class: "num", text: t("colFiles") }), el("th", { class: "num", text: t("reclaimable") }))),
-        el("tbody", {}, sets.slice(0, 500).map((s) => el("tr", {
-          class: "click",
-          onclick: () => { j.dupSet = s.key; j.dupSetDirs = s.dirs; j.dupTab = "groups"; renderMain(); },
-        },
-        el("td", { class: "namecell" }, s.dirs.length === 1
-          ? [el("div", { class: "nm", text: `${baseName(s.dirs[0])} — ${t("sameFolder")}` }), el("div", { class: "pth", text: s.dirs[0] })]
-          : s.dirs.map((d) => el("div", { class: "pth", text: `📁 ${d}` }))),
-        el("td", { class: "num", text: num(s.groups) }),
-        el("td", { class: "num", text: num(s.files) }),
-        el("td", { class: "num", text: human(s.wasted) })))));
-      frag.append(table);
-    } else {
-      for (const g of shown.slice(0, 1000)) {
-        const box = el("div", { class: "dup" });
-        box.append(el("div", { class: "dhead" },
-          el("span", { class: "badge", text: `${g.files.length}×` }),
-          ` ${human(g.size)} `,
-          el("span", { class: "chip", title: `BLAKE3 ${g.hash}`, text: `✓ ${t("identical")}` }),
-          el("span", { class: "muted", text: `${catIcon[g.cat]} ${t(`cat_${g.cat}`)}` }),
-          g.anyProt ? el("span", { class: "chip bad", title: t("protWhy"), text: `🔒 ${t("protBadge")}` }) : null,
-          el("span", { class: "waste", text: `${human(g.wasted)} ${t("reclaimable")}` })));
-        const kept = keptPath(j, g);
-        g.files.forEach((f, i) => {
-          const radio = el("input", { type: "radio", name: `keep-${g.hash}`, title: t("keep"), onchange: () => { j.keep.set(g.hash, f); fill(); } });
-          if (f === kept) radio.checked = true;
-          box.append(el("label", { class: `dupfile${f === kept ? " kept" : ""}` }, radio,
-            g.prot[i] ? el("span", { title: t("protWhy"), text: "🔒" }) : null,
-            el("span", { class: "path", text: f })));
-        });
-        frag.append(box);
-      }
-      if (shown.length > 1000) frag.append(el("div", { class: "muted", text: `… ${t("showing")} 1000 / ${num(shown.length)} ${t("groups")}` }));
-      if (!shown.length) frag.append(el("div", { class: "ok", text: j.dupShowProt ? t("noDupes") : t("noOwnDupes") }));
-    }
-    list.replaceChildren(frag);
-  }
-  fill();
-  return wrap;
-}
-
-function computeShown(j) {
-  const filter = (j.dupFilter || "").toLowerCase();
-  const sort = j.dupSort || "wasted";
-  const groups = baseGroups(j).filter((g) => !filter || g.files.some((f) => f.toLowerCase().includes(filter)));
-  groups.sort((a, b) => (sort === "size" ? b.size - a.size : sort === "count" ? b.files.length - a.files.length : b.wasted - a.wasted));
-  return groups;
-}
-
-// The copy kept by default: a program's own file if the group has one (so
-// the user's stray copy is what goes), else the first.
-function keptPath(j, g) {
-  const chosen = j.keep.get(g.hash);
-  if (chosen) return chosen;
-  const i = g.prot ? g.prot.indexOf(true) : -1;
-  return g.files[i >= 0 ? i : 0];
-}
-
-async function reclaimShown(j, dryRun) {
-  const action = j.dupAction || "trash";
-  // While program and game files are hidden, none of them is ever removed.
-  const reclaimJobs = computeShown(j)
-    .map((g) => {
-      const keep = keptPath(j, g);
-      const remove = g.files.filter((f, i) => f !== keep && (j.dupShowProt || !g.prot[i]));
-      return { keep, remove, size: g.size, prot: remove.some(isProtectedPath) };
-    })
-    .filter((x) => x.remove.length > 0);
-  if (!reclaimJobs.length) return status(t("nothingToReclaim"));
-  const count = reclaimJobs.reduce((a, x) => a + x.remove.length, 0);
-  const touchesProt = reclaimJobs.some((x) => x.prot);
-  const label = { trash: t("actTrash"), delete: t("actDelete"), hardlink: t("actHardlink") }[action];
-  const warn = [
-    action === "trash" ? null : { text: t("irreversible"), cls: "error" },
-    touchesProt ? { text: t("protWarn"), cls: "error" } : null,
-  ].filter(Boolean);
-  if (!dryRun && !(await ask(t("reclaimConfirm")(label, count), warn, t("ok"), action !== "trash" || touchesProt))) return;
-  status(dryRun ? `${t("dryRun")}…` : t("deleting"));
-  const asFound = (path) => ({ path, modified: j.times.get(path) });
-  const asked = reclaimJobs.map(({ keep, remove, size }) => ({ root: j.root, keep: asFound(keep), remove: remove.map(asFound), size }));
-  try {
-    const rep = await invoke("reclaim_dupes", { jobs: asked, action, dryRun });
-    const where = action === "trash" ? ` ${t("toTrashNote")}` : "";
-    status(`${rep.dry_run ? "DRY-RUN" : "OK"}: ${num(rep.removed)} ${t("files")}, ${human(rep.reclaimed)} ${t("reclaimable")}${rep.dry_run ? "" : where}` +
-      (rep.errors.length ? `, ${rep.errors.length} ${t("errors")}: ${rep.errors[0]}` : ""), rep.errors.length > 0);
-    if (!rep.dry_run) {
-      // Drop exactly the copies that were dealt with; stay in this view.
-      j.groups = dropReclaimed(j.groups, rep.done);
-      for (const [hash, kept] of j.keep) if (!j.groups.some((g) => g.hash === hash && g.files.includes(kept))) j.keep.delete(hash);
-      j.tagged = false;
-      for (const o of jobs) {
-        if (o.kind !== "scan" || !(isUnder(j.root, o.root) || isUnder(o.root, j.root))) continue;
-        o.cache.clear(); // the backend took the files out of its tree
-        o.stale = true;
-      }
-      renderFor(j);
-      loadDrives();
-    }
-  } catch (e) {
-    status(errText(e), true);
-  }
-}
-
 // -------------------------------- wiring --------------------------------
 async function browse() {
   try {
@@ -1787,8 +1693,10 @@ async function browse() {
 $("pathform").addEventListener("submit", (e) => { e.preventDefault(); enqueue("scan", $("path").value); });
 $("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.trim() || active()?.path || ""));
 $("btn-browse").addEventListener("click", browse);
+$("btn-open-plan").addEventListener("click", openPlan);
+$("btn-held").addEventListener("click", showHeld);
 $("btn-settings").addEventListener("click", () => openSettings());
-$("btn-excludes").addEventListener("click", () => openSettings(true));
+$("btn-excludes").addEventListener("click", () => openSettings("excludes"));
 $("btn-scan-all").addEventListener("click", () => drives.filter((d) => d.total).forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
 $("btn-drives-refresh").addEventListener("click", loadDrives);
 $("btn-clear-done").addEventListener("click", () => {
@@ -1800,6 +1708,12 @@ $("settings-dlg").addEventListener("close", () => renderAll());
 let paintQueued = false;
 try {
   window.__TAURI__?.event?.listen?.("progress", (e) => {
+    if (work && e.payload?.job === work.id) {
+      work.files = e.payload.files;
+      work.total = e.payload.total_files;
+      updateWorkView();
+      return;
+    }
     const j = e.payload && byId(e.payload.job);
     if (!j || j.state !== "running") return;
     j.files = e.payload.files;
@@ -1868,4 +1782,5 @@ try {
   updateExcludeChip();
   renderAll();
   loadDrives();
+  loadHeld();
 })();

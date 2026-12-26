@@ -206,12 +206,13 @@
   const DEFAULT_SETTINGS = {
     version: SETTINGS_VERSION,
     top: 50, // folders / files listed per view
-    min_mb: 1, // duplicate search ignores smaller files
+    min_mb: 1, // smaller duplicates are not shown
     max_depth: null,
     follow_symlinks: false,
     trash: true, // delete -> Recycle Bin
     parallel: 4, // scans running at once; the rest wait in the queue
     engine: "fast", // "fast" (SSD/NVMe, many threads) | "gentle" (HDD / background)
+    hide_held: false, // leave holding folders out of scans
     keep_snapshots: 10, // snapshots kept per scanned folder
     presets: [], // enabled exclude template ids
     preset_off: [], // "id:pattern" switched off inside an enabled template
@@ -235,6 +236,7 @@
     if (["fast", "gentle", "mft"].includes(saved.engine)) s.engine = saved.engine;
     if (typeof saved.follow_symlinks === "boolean") s.follow_symlinks = saved.follow_symlinks;
     if (typeof saved.trash === "boolean") s.trash = saved.trash;
+    if (typeof saved.hide_held === "boolean") s.hide_held = saved.hide_held;
     const ids = new Set(EXCLUDE_PRESETS.map((p) => p.id));
     if (Array.isArray(saved.presets)) s.presets = saved.presets.filter((id) => ids.has(id));
     if (Array.isArray(saved.preset_off)) s.preset_off = saved.preset_off.filter((k) => typeof k === "string");
@@ -308,64 +310,49 @@
     return `${short(lo)} – ${short(hi)}`;
   }
 
-  // Folders whose files belong to installed programs and games: duplicates in
-  // there are on purpose (each game ships its own copy of a DLL, a game keeps
-  // two copies of a sound bank) and deleting one breaks the program.
-  const PROTECTED_DIRS = new Set([
-    "steamapps", "program files", "program files (x86)", "programdata", "windows", "windowsapps",
-    "xboxgames", "wpsystem", "epic games", "riot games", "battle.net", "ubisoft", "ubisoft game launcher",
-    "ea games", "electronic arts", "origin games", "gog galaxy", "gog games", "rockstar games",
-    "roberts space industries", "bluestacks", "appdata", "node_modules", "site-packages", ".venv", "venv", ".git",
-  ]);
-  const PROTECTED_EXTS = new Set(["pck", "cab", "sld", "bk2", "bik", "vtf", "mdl", "pdb", "ttf", "otf"]);
-
-  // Whether `path` is part of an installed program or game (by folder or by
-  // file type) rather than one of the user's own files.
-  function isProtectedPath(path) {
-    const parts = String(path).split(/[\\/]+/);
-    const name = parts[parts.length - 1] || "";
-    const ext = (name.match(/\.([^.]+)$/) || [])[1] || "";
-    const cat = categoryOf(ext);
-    if (cat === "program" || cat === "gamedata" || PROTECTED_EXTS.has(ext.toLowerCase())) return true;
-    return parts.slice(0, -1).some((p) => PROTECTED_DIRS.has(p.toLowerCase()));
+  // What a category stands for, as the backend sifts by it.
+  function endingsOf(cat) {
+    if (!cat) return null;
+    if (cat === "other") return { of: [...EXT_CATEGORY.keys()], others: true };
+    return { of: CATEGORY_EXTS[cat].split(" "), others: false };
   }
 
-  // The same protection as exclude patterns, so a duplicate search does not
-  // even read program and game files: their folders as path components,
-  // their file types as `*.ext`.
-  function protectedExcludes() {
-    const exts = new Set(PROTECTED_EXTS);
-    for (const [ext, cat] of EXT_CATEGORY) if (cat === "program" || cat === "gamedata") exts.add(ext);
-    return [...PROTECTED_DIRS, ...[...exts].sort().map((e) => `*.${e}`)];
+  // What of a duplicate search is shown: the settings and what was chosen in its
+  // view. All of it works on what was found, none of it needs a new search.
+  function siftOf(s, choose = {}) {
+    return {
+      min_size: s.min_mb * 1024 * 1024,
+      exclude: activeExcludes(s),
+      max_depth: s.max_depth,
+      text: choose.text || "",
+      endings: endingsOf(choose.cat),
+      folders_of: choose.folders?.group ?? null,
+      sort: choose.sort || "saves",
+    };
   }
 
-  // Duplicate groups by the set of folders their copies sit in, so "these
-  // two folders share 300 identical files" is one line instead of 300.
-  function folderSets(groups) {
-    const sets = new Map();
-    for (const g of groups) {
-      const dirs = [...new Set(g.files.map((f) => parentPath(f) || f))].sort();
-      const key = dirs.join("\n");
-      const s = sets.get(key) || { key, dirs, groups: 0, files: 0, wasted: 0 };
-      s.groups += 1;
-      s.files += g.files.length;
-      s.wasted += g.wasted;
-      sets.set(key, s);
-    }
-    return [...sets.values()].sort((a, b) => b.wasted - a.wasted || a.key.localeCompare(b.key));
+  // The folders above a file, the nearest first; `up` is what the backend counts.
+  function foldersAbove(path) {
+    return crumbs(path).slice(0, -1).reverse().map((c, up) => ({ path: c.target, up }));
   }
 
-  // Duplicate groups after a reclaim: the copies in `done` are gone (or are
-  // hard links now), groups left with one file are no duplicates any more,
-  // and what each group wastes is counted again.
-  function dropReclaimed(groups, done) {
-    const gone = new Set(done || []);
-    return (groups || [])
-      .map((g) => {
-        const files = g.files.filter((f) => !gone.has(f));
-        return { ...g, files, wasted: g.size * Math.max(0, files.length - 1) };
-      })
-      .filter((g) => g.files.length > 1);
+  // Lists of any length: browsers draw nothing below some 33 million pixels, so a
+  // longer one is squeezed, and only its scroll bar moves in larger steps.
+  const MOST_PIXELS = 30_000_000;
+  function listHeight(rows, rowH) {
+    return Math.min(rows * rowH, MOST_PIXELS);
+  }
+  // The row at the upper edge, with its fraction, and where that is scrolled to.
+  function rowAt(scrollTop, rows, rowH, viewH) {
+    const height = listHeight(rows, rowH);
+    if (height === rows * rowH) return scrollTop / rowH;
+    const last = rows - viewH / rowH;
+    return Math.max(0, Math.min(1, scrollTop / (height - viewH))) * last;
+  }
+  function scrollFor(row, rows, rowH, viewH) {
+    const height = listHeight(rows, rowH);
+    if (height === rows * rowH) return row * rowH;
+    return (row / (rows - viewH / rowH)) * (height - viewH);
   }
 
   // The drive a path lives on ("c:", "\\server\share", "/"), for scheduling.
@@ -434,6 +421,6 @@
     human, humanDelta, unmeasured, cutByDepth, notEnteredText, sizeText, countText, fmtMs, baseName, fmtDate, crumbs, squarify, deltaTint, changesByPath,
     pct, EXCLUDE_PRESETS, DEFAULT_SETTINGS, mergeSettings, activeExcludes, categoryOf,
     categorize, bucketLabel, jobsToStart, driveKey, mapItems, parentPath, isUnder, SETTINGS_VERSION,
-    isProtectedPath, folderSets, protectedExcludes, dropReclaimed,
+    endingsOf, siftOf, foldersAbove, listHeight, rowAt, scrollFor,
   };
 });
