@@ -1,0 +1,21 @@
+name: Try
+
+# Thrown away: what it costs to ask for the size of each file whose listing can be old.
+on:
+  push:
+    branches: ["try-*"]
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  sizes:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --no-self-update
+      - run: cargo build --release -p diskghost
+      - run: python -u old3.py target/release/diskghost.exe
+        env:
+          PYTHONIOENCODING: utf8

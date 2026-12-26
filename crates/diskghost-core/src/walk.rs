@@ -647,6 +647,8 @@ mod system {
         /// The listing does not say whether a file has other names: every one is
         /// known where that can be.
         pub(super) fn measure(&self, volume: Volume, follow: bool) -> Option<Measured> {
+            static ASK: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("ASK_ALL").is_some());
             match self {
                 Found::Listed(e) => {
                     let length = u64::try_from(e.length).unwrap_or(0);
@@ -658,7 +660,7 @@ mod system {
                     // Windows hides that it keeps a file compressed (CompactOS,
                     // `compact /exe`). All the listing tells is that nothing is
                     // set aside for its length.
-                    let hidden = volume.hard_links && length > 0 && e.allocation == 0;
+                    let hidden = volume.hard_links && length > 0 && (e.allocation == 0 || *ASK);
                     let size = if hidden {
                         compressed_size(&e.path).unwrap_or(length)
                     } else {
