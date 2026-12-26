@@ -265,6 +265,19 @@ class Said(unittest.TestCase):
         self.assertEqual(seen[0], seen[1])
         self.assertEqual(seen[0]["groups"], 10)
 
+    def test_a_disk_is_known_by_the_kernel(self):
+        with tempfile.TemporaryDirectory() as d:
+            disk = Path(d) / "nvme0n1"
+            for file, text in (("device/model", "Some NVMe  \n"), ("queue/rotational", "0\n"), ("nvme0n1p1/partition", "1\n")):
+                (disk / file).parent.mkdir(parents=True, exist_ok=True)
+                (disk / file).write_text(text)
+            self.assertEqual(measure.linux_drive(disk / "nvme0n1p1"), "Some NVMe, SSD")
+            (disk / "queue/rotational").write_text("1\n")
+            (disk / "device/model").unlink()
+            self.assertEqual(measure.linux_drive(disk), "virtual disk, hard disk (as the system says)")
+            with self.assertRaises(OSError):
+                measure.linux_drive(disk / "none")
+
     def test_folders_counted_in_are_no_wrong_answer(self):
         known = {"bytes": 1000, "folder_bytes": 300, "root_bytes": 40}
         said = [measure.says_bytes(v, known) for v in (1000, 1300, 1260, 999, 1040)]

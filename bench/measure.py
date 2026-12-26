@@ -474,6 +474,17 @@ def said_by(*command):
         return ""
 
 
+def linux_drive(device):
+    """The disk a device of the kernel's list is, or is a part of. Not by its name in
+    /dev: some images call it /dev/root there, which nothing has."""
+    device = device.resolve(strict=True)
+    disk = device.parent if (device / "partition").exists() else device
+    name = disk / "device" / "model"
+    name = name.read_text().strip() if name.exists() else ""
+    spins = (disk / "queue" / "rotational").read_text().strip() == "1"
+    return f"{name or 'virtual disk'}, {'hard disk (as the system says)' if spins else 'SSD'}"
+
+
 def machine(folder):
     """What the machine is; what cannot be read is "unknown" and stops nothing."""
     m = {
@@ -504,13 +515,9 @@ def machine(folder):
         look("file_system", lambda: said_by("findmnt", "-no", "FSTYPE", "--target", str(folder)))
 
         def drive():
-            at = said_by("findmnt", "-no", "SOURCE", "--target", str(folder))
-            rows = said_by("lsblk", "-sdno", "NAME,TYPE,ROTA,MODEL", at) or said_by(
-                "lsblk", "-sno", "NAME,TYPE,ROTA,MODEL", at
-            )
-            disk = next(r.split(None, 3) for r in rows.splitlines() if " disk " in f"{r} ")
-            kind = "hard disk (as the system says)" if disk[2] == "1" else "SSD"
-            return f"{disk[3].strip() if len(disk) > 3 else 'virtual disk'}, {kind}"
+            return linux_drive(Path("/sys/dev/block") / said_by(
+                "findmnt", "-no", "MAJ:MIN", "--target", str(folder)
+            ))
 
         look("drive", drive)
     elif SYSTEM == "macos":

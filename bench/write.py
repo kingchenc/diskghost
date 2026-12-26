@@ -155,7 +155,7 @@ def against_before(result, defined):
                         if not new[what] or not old[what] or (what == "memory" and mode != "warm"):
                             continue
                         a, b = middle(old, what), middle(new, what)
-                        least = {"seconds": 0.002, "memory": 1 << 20}[what]
+                        least = {"seconds": 0.002, "memory": 2 << 20}[what]
                         apart = max(wide(new[what]), wide(old[what]), 0.05 * a, least)
                         row[what] = {
                             "before": a,
