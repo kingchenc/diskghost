@@ -406,6 +406,34 @@ fn a_damaged_drive_does_not_vanish() {
     c.done();
 }
 
+/// Stopped after the files were written, and before what is said of them: the number
+/// of files is right again after the next scan, also where that finds nothing new.
+#[test]
+fn the_number_of_files_is_counted() {
+    let c = Case::new("counted");
+    for i in 0..400 {
+        c.put(&format!("{i}"), &[1; 100]);
+    }
+    c.scan(&c.root, &Options::default());
+    let about = c.drive().dir.join(ABOUT);
+    let before = std::fs::read(&about).unwrap();
+    for i in 400..800 {
+        c.put(&format!("{i}"), &[1; 100]);
+    }
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.drive().files, 800);
+    std::fs::write(&about, before).unwrap();
+    assert_eq!((c.drive().files, c.drive().unreadable), (400, None));
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.known().len(), 800);
+    // One of them gone and one new, once more with an older word.
+    std::fs::remove_file(c.root.join("3")).unwrap();
+    c.about(|a| a.files = 5);
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.known().len(), 799);
+    c.done();
+}
+
 /// What cannot be read now, and is not damaged, is said with its own reason, and a
 /// scan does not throw it away. A folder in the place of a file cannot be read by
 /// anybody, on any system.

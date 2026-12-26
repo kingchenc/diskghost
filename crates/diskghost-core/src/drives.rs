@@ -885,30 +885,28 @@ impl<'a> Part<'a> {
         if about.is_none() {
             memory::drop_all(dir)?;
         }
-        let mut known = about.as_ref().map_or(0, |a| a.files);
         let news = match self.news(dir, rules, hide_held) {
             Err(e) if is_damage(&e) => {
                 memory::drop_all(dir)?;
-                (about, known) = (None, 0);
+                about = None;
                 self.news(dir, rules, hide_held)?
             }
             news => news?,
         };
-        let mut files = (known + news.new).saturating_sub(news.gone);
         if news.any {
-            if let Some(counted) = add(dir, &news.piece)? {
-                files = counted;
-            }
+            add(dir, &news.piece)?;
         }
         let mut about = about.unwrap_or(About {
             diskghost_drive: FORM,
             volume: self.volume.clone(),
             label: String::new(),
             last_seen: 0,
-            files,
+            files: 0,
             folders: Vec::new(),
         });
-        about.files = files;
+        // Counted, and not reckoned from what was written here before: stopped after the
+        // files and before this, that was another number.
+        about.files = news.old + news.new - news.gone;
         about.volume = self.volume.clone();
         about.label = crate::volume::label(&self.root);
         about.last_seen = now();
@@ -946,6 +944,7 @@ impl<'a> Part<'a> {
         let mut next = new.next();
         let mut last: Option<(Vec<u8>, Silent)> = None;
         while let Some((folder, name, was)) = old.next()? {
+            news.old += 1;
             while let Some((f, n, p)) = next.filter(|(f, n, _)| (*f, *n) < (folder, name)) {
                 news.put(f, n, &p)?;
                 next = new.next();
@@ -1013,6 +1012,8 @@ struct News {
     out: Writer<Vec<u8>>,
     piece: Vec<u8>,
     any: bool,
+    /// How many files were known before; how many of them are gone, and how many new.
+    old: u64,
     new: u64,
     gone: u64,
 }
@@ -1023,6 +1024,7 @@ impl News {
             out: Writer::new(Vec::new())?,
             piece: Vec::new(),
             any: false,
+            old: 0,
             new: 0,
             gone: 0,
         })
