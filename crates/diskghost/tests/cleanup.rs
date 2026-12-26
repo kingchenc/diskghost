@@ -487,6 +487,43 @@ fn json_whatever_a_name_is() {
     says(&of(&["scan", "root", "--since", "a.dgs", "--save", "b.dgs"])["diff"]);
     says(&of(&["diff", "a.dgs", "b.dgs"]));
 
+    // The folder that is asked for has such a name itself.
+    let own = |args: &[&str]| {
+        let all = args.iter().map(|a| match *a {
+            "ODD" => odd.as_os_str(),
+            a => a.as_ref(),
+        });
+        raw(&all.collect::<Vec<_>>())
+    };
+    own(&["scan", "ODD", "--save", "c.dgs"]);
+    std::fs::write(odd.join("four"), [4; 44_000]).unwrap();
+    let since = own(&["scan", "ODD", "--since", "c.dgs", "--save", "d.dgs"]);
+    says(&since["diff"]["root"]);
+    assert_eq!(since["diff"]["files_delta"], 1);
+    assert_eq!(of(&["diff", "c.dgs", "d.dgs"])["files_delta"], 1);
+    says(&of(&["find", "four", "--in", "d.dgs"])["hits"]);
+    says(&own(&["find", "four", "ODD"])["hits"]);
+    own(&["scan", "ODD", "--remember"]);
+    let groups = own(&["dupes", "ODD", "--min-mb", "0"]);
+    assert_eq!(groups["groups"].as_array().unwrap().len(), 2);
+    own(&["plan", "ODD", "-o", "own.jsonl", "--min-mb", "0"]);
+    assert_eq!(of(&["apply", "own.jsonl", "--apply"])["moved"], 2);
+    assert_eq!(of(&["undo"])["returned"], 2);
+    std::fs::remove_file(odd.join("four")).unwrap();
+    // One that looks the same is another folder.
+    let double = d.join("root").join(shown);
+    std::fs::create_dir(&double).unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_diskghost"));
+    run.current_dir(&d).env("DISKGHOST_DATA", d.join("data"));
+    let other = run
+        .arg("scan")
+        .arg(&double)
+        .args(["--since", "c.dgs", "--json"])
+        .output()
+        .unwrap();
+    assert!(text(&other).contains("different directories"), "{other:?}");
+    std::fs::remove_dir(&double).unwrap();
+
     let groups = &["dupes", "root", "--min-mb", "0"];
     says(&of(groups)["groups"]);
     of(&["scan", "root", "--remember"]);
