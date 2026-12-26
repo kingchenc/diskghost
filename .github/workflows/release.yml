@@ -131,7 +131,8 @@ jobs:
           mkdir -p dist
           # Match both host builds (target/release/bundle) and cross builds
           # (target/<triple>/release/bundle) so the Intel .dmg is picked up too.
-          find gui/src-tauri/target -type f -path '*/release/bundle/*' \
+          # Only our own files: the AppImage tools lie in the same folder.
+          find gui/src-tauri/target -type f -path '*/release/bundle/*' -name 'Diskghost*' \
             \( -name "*.dmg" -o -name "*.app.tar.gz" \
                -o -name "*.msi" -o -name "*-setup.exe" \
                -o -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) \
