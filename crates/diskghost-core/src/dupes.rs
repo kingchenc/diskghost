@@ -4,8 +4,9 @@
 //!    that occur more than once can hold duplicates.
 //! 2. Every same-size candidate is opened once — in parallel, file by file
 //!    — to learn its identity (so hard links to one physical file are never
-//!    called duplicates) and to hash its first and last 16 KB. Files up to
-//!    32 KB are thereby hashed completely.
+//!    called duplicates) and to hash its first and last 16 KB. A file up to
+//!    128 KB is read and hashed completely while it is open: opening it once more
+//!    costs more than the rest of it.
 //! 3. Only files whose size and both ends match another one are hashed in
 //!    full with BLAKE3, again in parallel per file (big files additionally
 //!    use several threads each, through a memory map).
@@ -79,6 +80,36 @@ pub(crate) fn without_thrown_away(opts: &Options) -> Options {
 
 /// Bytes read from each end of a candidate for the quick comparison.
 const SAMPLE: u64 = 16 * 1024;
+
+/// Files up to this long are read whole when they are opened to look at their ends.
+const WHOLE: u64 = 128 * 1024;
+
+/// How much of a file is read when it is opened first.
+fn first_read(size: u64) -> u64 {
+    if size <= WHOLE {
+        size
+    } else {
+        2 * SAMPLE
+    }
+}
+
+/// Memory to read into, for as many files as are read at once: used again and again, and
+/// gone with the search.
+#[derive(Default)]
+struct Buffers(Mutex<Vec<Vec<u8>>>);
+
+impl Buffers {
+    fn with<T>(&self, job: impl FnOnce(&mut [u8]) -> T) -> T {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let free = all.pop();
+        drop(all);
+        let mut buffer = free.unwrap_or_else(|| vec![0u8; WHOLE as usize]);
+        let done = job(&mut buffer);
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.push(buffer);
+        done
+    }
+}
 
 /// Files at least this big are hashed with several threads each.
 const PARALLEL_HASH_MIN: u64 = 64 << 20;
@@ -616,42 +647,56 @@ fn steady<T>(
 
 /// Open the file once: identity plus the hash of both ends (the whole file
 /// when it is small enough), and the time it has.
-fn sample(c: &Cand) -> Option<(Known, u64)> {
+fn sample(c: &Cand, buffers: &Buffers) -> Option<(Known, u64)> {
     let mut f = std::fs::File::open(&c.path).ok()?;
-    let whole = c.size <= 2 * SAMPLE;
-    let (sample, now) = steady(&mut f, c.size, |f| {
-        let mut h = blake3::Hasher::new();
-        if whole {
-            std::io::copy(f, &mut h).ok()?;
-        } else {
-            let mut buf = vec![0u8; SAMPLE as usize];
-            f.read_exact(&mut buf).ok()?;
-            h.update(&buf);
-            f.seek(SeekFrom::Start(c.size - SAMPLE)).ok()?;
-            f.read_exact(&mut buf).ok()?;
-            h.update(&buf);
-        }
-        Some(*h.finalize().as_bytes())
+    let ((sample, full), now) = steady(&mut f, c.size, |f| {
+        buffers.with(|buf| {
+            const END: usize = SAMPLE as usize;
+            let buf = &mut buf[..first_read(c.size) as usize];
+            if c.size <= WHOLE {
+                f.read_exact(buf).ok()?;
+            } else {
+                f.read_exact(&mut buf[..END]).ok()?;
+                f.seek(SeekFrom::Start(c.size - SAMPLE)).ok()?;
+                f.read_exact(&mut buf[END..]).ok()?;
+            }
+            let full = (c.size <= WHOLE).then(|| *blake3::hash(buf).as_bytes());
+            let ends = match full {
+                Some(all) if buf.len() <= 2 * END => all,
+                _ => {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&buf[..END]);
+                    h.update(&buf[buf.len() - END..]);
+                    *h.finalize().as_bytes()
+                }
+            };
+            Some((ends, full))
+        })
     })?;
     let known = Known {
         size: c.size,
         modified: c.modified,
         id: now.id,
         sample,
-        full: whole.then_some(sample),
+        full,
     };
     Some((known, now.modified))
 }
 
 /// All that is known of a file once the whole of it was read, and the time it has.
-fn read_whole(c: &Cand, gentle: bool, progress: &Progress) -> Option<(Known, u64)> {
+fn read_whole(
+    c: &Cand,
+    gentle: bool,
+    progress: &Progress,
+    buffers: &Buffers,
+) -> Option<(Known, u64)> {
     let mut f = std::fs::File::open(&c.path).ok()?;
     let (full, now) = steady(&mut f, c.size, |f| full_hash(f, c.size, gentle, progress))?;
     drop(f);
     let (known, seen) = match c.known {
         Some(k) if now.modified == c.seen && is_file(k.id, now.id) => (k, c.seen),
         // It is another one than the one whose ends were read.
-        _ => sample(c)?,
+        _ => sample(c, buffers)?,
     };
     let full = Some(full);
     (seen == now.modified).then_some((Known { full, ..known }, seen))
@@ -857,7 +902,8 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
     };
 
     // 2. Identity and both ends, file by file in parallel (cache first).
-    let sample_bytes = cands.iter().map(|c| c.size.min(2 * SAMPLE)).sum();
+    let buffers = Buffers::default();
+    let sample_bytes = cands.iter().map(|c| first_read(c.size)).sum();
     enter(phase::SAMPLE, cands.len() as u64, sample_bytes);
     let look = |c: &mut Cand| {
         if progress.cancelled() || c.away {
@@ -871,7 +917,7 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
             }
         }
         if c.known.is_none() {
-            if let Some((known, seen)) = sample(c) {
+            if let Some((known, seen)) = sample(c, &buffers) {
                 learn(&c.path, known);
                 read(&c.path);
                 (c.known, c.seen) = (Some(known), seen);
@@ -882,7 +928,7 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
         } else if c.id.is_none() {
             c.id = id_now(&c.path);
         }
-        count(c.size.min(2 * SAMPLE));
+        count(first_read(c.size));
     };
     with_threads(threads, || cands.par_iter_mut().for_each(look));
     if progress.cancelled() {
@@ -922,7 +968,7 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
             return (i, None);
         }
         let c = &cands[i];
-        let got = read_whole(c, threads.is_some(), progress);
+        let got = read_whole(c, threads.is_some(), progress, &buffers);
         if let Some((known, _)) = got {
             learn(&c.path, known);
             read(&c.path);
@@ -1068,8 +1114,8 @@ mod tests {
     /// `n` pairs of big files, alike within each pair.
     fn pairs(d: &Path, n: u8) {
         for i in 0..n {
-            write(&d.join(format!("a/{i}.bin")), &vec![i; 50_000]);
-            write(&d.join(format!("b/{i}.bin")), &vec![i; 50_000]);
+            write(&d.join(format!("a/{i}.bin")), &vec![i; 150_000]);
+            write(&d.join(format!("b/{i}.bin")), &vec![i; 150_000]);
         }
     }
 
@@ -1116,8 +1162,8 @@ mod tests {
         let whole = find(&d, 1, &Options::default(), &Progress::default(), &cache);
         assert_eq!((whole.len(), cache.len()), (6, 12));
         // One more pair, and a search that stops at the first file it reads.
-        write(&d.join("a/new.bin"), &[99; 50_000]);
-        write(&d.join("b/new.bin"), &[99; 50_000]);
+        write(&d.join("a/new.bin"), &[99; 150_000]);
+        write(&d.join("b/new.bin"), &[99; 150_000]);
         let stop = Progress::default();
         find_watched(&d, 1, &Options::default(), &stop, &cache, &|_| {
             stop.cancel();
@@ -1380,6 +1426,51 @@ mod tests {
         }
     }
 
+    /// Read whole at once or in two steps, a file is known by the same two hashes, and one
+    /// that differs in its middle alone is another.
+    #[test]
+    fn a_file_is_known_by_the_same_hashes_whatever_its_length() {
+        let d = tmpdir("lengths");
+        let ends = 2 * SAMPLE;
+        for size in [
+            1,
+            SAMPLE,
+            ends - 1,
+            ends,
+            ends + 1,
+            WHOLE - 1,
+            WHOLE,
+            WHOLE + 1,
+            1 << 20,
+        ] {
+            let mut all: Vec<u8> = (0..size as u32).map(|i| (i / 7) as u8).collect();
+            write(&d.join("1.bin"), &all);
+            write(&d.join("2.bin"), &all);
+            let half = all.len() / 2;
+            all[half] ^= 1;
+            write(&d.join("3.bin"), &all);
+            all[half] ^= 1;
+            let cache = HashCache::new();
+            let read = AtomicUsize::new(0);
+            let (opts, p) = (Options::default(), Progress::default());
+            let g = find_watched(&d, 1, &opts, &p, &cache, &|_| {
+                read.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(g.len(), 1, "{size}");
+            assert_eq!(g[0].files, [d.join("1.bin"), d.join("2.bin")], "{size}");
+            assert_eq!(g[0].hash, blake3::hash(&all).to_hex().as_str(), "{size}");
+            let known = cache.entries.lock().unwrap().files[&d.join("1.bin")];
+            let (first, last) = all.split_at(all.len().saturating_sub(SAMPLE as usize));
+            let both = [&all[..first.len().min(SAMPLE as usize)], last].concat();
+            let want = if size <= ends { &all } else { &both };
+            assert_eq!(known.sample, *blake3::hash(want).as_bytes(), "{size}");
+            assert_eq!(known.full, Some(*blake3::hash(&all).as_bytes()), "{size}");
+            let times = if size <= WHOLE { 1 } else { 2 };
+            assert_eq!(read.into_inner(), 3 * times, "{size}");
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// The listing can still say the time a hash was learned with when the file itself
     /// says another one.
     #[test]
@@ -1390,7 +1481,7 @@ mod tests {
         let time = Now::at(&path).unwrap().modified;
         let c = Cand::new(path.clone(), 5_000, time, false, None);
         let cache = HashCache::new();
-        cache.learn(&path, sample(&c).unwrap().0);
+        cache.learn(&path, sample(&c, &Buffers::default()).unwrap().0);
         assert!(cache.get(&path, 5_000, time).is_some());
         put_time(&path, 1_000_000_000);
         assert!(cache.get(&path, 5_000, time).is_none());

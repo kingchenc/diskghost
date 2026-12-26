@@ -200,9 +200,9 @@ fn a_holding_folder_that_is_left_out_stays_known() {
 #[test]
 fn a_hash_is_kept_as_long_as_the_file_is_the_same() {
     let c = Case::new("hashes");
-    c.put("large/one", &[1; 90_000]);
-    c.put("large/two", &[1; 90_000]);
-    c.put("other", &[2; 90_000]);
+    c.put("large/one", &[1; 190_000]);
+    c.put("large/two", &[1; 190_000]);
+    c.put("other", &[2; 190_000]);
     c.put("small", &[3; 5_000]);
     let hashes = HashCache::new();
     let search = |root: &Path| {
@@ -228,12 +228,12 @@ fn a_hash_is_kept_as_long_as_the_file_is_the_same() {
     ];
     assert_eq!(hashed(), want);
     let whole = c.known()[0].1.whole;
-    assert_eq!(whole, Some(*blake3::hash(&[1; 90_000]).as_bytes()));
+    assert_eq!(whole, Some(*blake3::hash(&[1; 190_000]).as_bytes()));
     // A scan reads none, and forgets none.
     c.scan(&c.root, &Options::default());
     assert_eq!(hashed(), want);
     // Written to: another file, although its length is the same.
-    let two = c.put("large/two", &[1; 90_000]);
+    let two = c.put("large/two", &[1; 190_000]);
     let file = File::options().write(true).open(two).unwrap();
     file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(5))
         .unwrap();
@@ -748,14 +748,14 @@ impl Search {
 #[test]
 fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
     let c = Case::new("everywhere");
-    let mut ends = vec![5; 90_000];
-    c.put("shelf/proven", &[1; 90_000]);
-    c.put("shelf/proven too", &[1; 90_000]);
+    let mut ends = vec![5; 190_000];
+    c.put("shelf/proven", &[1; 190_000]);
+    c.put("shelf/proven too", &[1; 190_000]);
     c.put("shelf/small", &[2; 20_000]);
     c.put("shelf/likely", &ends);
-    ends[45_000] = 6;
+    ends[95_000] = 6;
     c.put("shelf/like it", &ends);
-    c.put("shelf/unread", &[9; 70_000]);
+    c.put("shelf/unread", &[9; 170_000]);
     let hashes = HashCache::new();
     let shelf = c.root.join("shelf");
     // Of the ends alone, as where the search was broken off before it read the rest.
@@ -798,11 +798,11 @@ fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
     std::fs::rename(&drive.dir, drive.dir.with_file_name("shelf")).unwrap();
 
     // The other one is there.
-    c.put("here/mine", &[1; 90_000]);
-    c.put("here/mine again", &[1; 90_000]);
+    c.put("here/mine", &[1; 190_000]);
+    c.put("here/mine again", &[1; 190_000]);
     c.put("here/small one", &[2; 20_000]);
     c.put("here/perhaps", &ends);
-    c.put("here/as long", &[8; 70_000]);
+    c.put("here/as long", &[8; 170_000]);
     c.put("here/alone", &[8; 71_234]);
     c.scan(&c.root.join("here"), &Options::default());
     assert_eq!(remembered_drives(&c.data).len(), 2);
@@ -821,7 +821,7 @@ fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
         ]
     );
     assert_eq!(Search::names(&g.remove), [file("mine again", None)]);
-    assert!(g.saves >= 90_000 && s.found.plan.saves == g.saves);
+    assert!(g.saves >= 190_000 && s.found.plan.saves == g.saves);
     // Equal, and nothing of it to win: the other one is not there.
     let g = &s.groups[1];
     assert_eq!(
