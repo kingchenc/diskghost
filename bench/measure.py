@@ -171,7 +171,8 @@ def own_sizes(root):
                 s = os.lstat(os.path.join(at, name))
                 lengths += s.st_size
                 blocks += s.st_blocks * 512
-    return {"folder_bytes": folders, "allocated": blocks or None}
+    own = {"folder_bytes": folders, "root_bytes": os.stat(root).st_size}
+    return {**own, "allocated": blocks or None}
 
 
 # ------------------------------ where they lie ------------------------------
@@ -372,8 +373,9 @@ def run(command, env, out):
 
 
 def lengths_fit(value, known):
-    """The lengths of all files; some count the folders themselves in."""
-    return value in (known["bytes"], known["bytes"] + known["folder_bytes"])
+    """The lengths of all files; some count the folders themselves in, or those below."""
+    files, folders = known["bytes"], known["folder_bytes"]
+    return value in (files, files + folders, files + folders - known["root_bytes"])
 
 
 def says_bytes(value, known):

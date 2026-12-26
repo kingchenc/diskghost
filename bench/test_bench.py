@@ -258,6 +258,12 @@ class Said(unittest.TestCase):
         self.assertEqual(seen[0], seen[1])
         self.assertEqual(seen[0]["groups"], 10)
 
+    def test_folders_counted_in_are_no_wrong_answer(self):
+        known = {"bytes": 1000, "folder_bytes": 300, "root_bytes": 40}
+        said = [measure.says_bytes(v, known) for v in (1000, 1300, 1260, 999, 1040)]
+        self.assertEqual([s is None for s in said], [True, True, True, False, False])
+        self.assertIsNone(measure.dua("\x1b[32m 40 b\x1b[39m a\n 1260 b total\n", known))
+
     def test_labels_keep_apart_and_scales_are_round(self):
         at = charts.spread([10, 11, 12, 80], 14)
         self.assertTrue(all(b - a > 13.9 for a, b in zip(at, at[1:])))
