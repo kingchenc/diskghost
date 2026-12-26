@@ -445,6 +445,7 @@ fn nothing_here_can_change_a_file() {
         "mounted_drives",
         "phase",
         "remembered_drives",
+        "shown_is_ambiguous",
         "validate_globs",
         "write_plan",
         "Alikes",

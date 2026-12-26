@@ -98,7 +98,10 @@ impl From<KeepArg> for Keep {
 pub fn print_json(what: &impl Serialize) {
     match serde_json::to_string_pretty(what) {
         Ok(text) => println!("{text}"),
-        Err(e) => eprintln!("error: {e}"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

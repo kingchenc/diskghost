@@ -57,6 +57,7 @@ pub enum Kind {
 /// One file or folder that was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     pub kind: Kind,
     /// A file's size, or everything below a folder as the scan counts it: a file
@@ -71,6 +72,7 @@ pub struct Hit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindReport {
     /// The folder searched.
+    #[serde(serialize_with = "crate::shown::path")]
     pub root: PathBuf,
     /// When the searched snapshot was taken (Unix seconds); not set where the
     /// disk itself was read.
@@ -95,6 +97,7 @@ pub struct FindReport {
     /// not know them; a search for files or folders alone, or for a size, leaves
     /// them out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(serialize_with = "crate::shown::paths")]
     pub links: Vec<PathBuf>,
     /// `false` where only folders are known (a snapshot of format 1): files
     /// were not searched.

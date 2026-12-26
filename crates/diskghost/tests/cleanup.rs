@@ -440,3 +440,107 @@ fn a_plan_is_carried_out_undone_and_emptied() {
     assert_eq!(std::fs::read(d.join("root/two")).unwrap(), [2; 60_000]);
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// A name that is no text.
+fn no_text() -> std::ffi::OsString {
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]);
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::from_vec(vec![0x61, 0xFF, 0x62]);
+}
+
+#[test]
+fn json_whatever_a_name_is() {
+    let d = scratch("no-text");
+    let odd = d.join("root").join(no_text());
+    if std::fs::create_dir(&odd).is_err() {
+        eprintln!("not run: this file system takes no such name");
+        return;
+    }
+    let shown = "a\u{FFFD}b";
+    for name in ["one", "two"] {
+        std::fs::write(odd.join(name), vec![7; 90_000]).unwrap();
+        std::fs::write(odd.join(name).with_extension(no_text()), vec![8; 80_000]).unwrap();
+    }
+    let raw = |args: &[&std::ffi::OsStr]| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_diskghost"));
+        run.current_dir(&d).env("DISKGHOST_DATA", d.join("data"));
+        json(&run.args(args).arg("--json").output().unwrap())
+    };
+    let of = |args: &[&str]| {
+        let all: Vec<_> = args.iter().map(|a| a.as_ref()).collect();
+        raw(&all)
+    };
+    // In each answer such a name stands, and is shown.
+    let says = |what: &serde_json::Value| assert!(what.to_string().contains(shown), "{what}");
+
+    let scan = of(&["scan", "root", "--save", "a.dgs"]);
+    says(&scan["children"]);
+    says(&scan["top_files"]);
+    says(&of(&["find", "b", "root"])["hits"]);
+    says(&of(&["du", "root", "--each"]));
+    says(&raw(&["du".as_ref(), odd.as_ref()])["paths"]);
+    says(&raw(&["scan".as_ref(), odd.as_ref()])["root"]);
+    says(&raw(&["rm".as_ref(), odd.as_ref()])["root"]);
+    of(&["ignore", "add", "*.no such"]);
+    std::fs::write(odd.join("three"), [9; 9]).unwrap();
+    says(&of(&["scan", "root", "--since", "a.dgs", "--save", "b.dgs"])["diff"]);
+    says(&of(&["diff", "a.dgs", "b.dgs"]));
+
+    // The folder that is asked for has such a name itself.
+    let own = |args: &[&str]| {
+        let all = args.iter().map(|a| match *a {
+            "ODD" => odd.as_os_str(),
+            a => a.as_ref(),
+        });
+        raw(&all.collect::<Vec<_>>())
+    };
+    own(&["scan", "ODD", "--save", "c.dgs"]);
+    std::fs::write(odd.join("four"), [4; 44_000]).unwrap();
+    let since = own(&["scan", "ODD", "--since", "c.dgs", "--save", "d.dgs"]);
+    says(&since["diff"]["root"]);
+    assert_eq!(since["diff"]["files_delta"], 1);
+    assert_eq!(of(&["diff", "c.dgs", "d.dgs"])["files_delta"], 1);
+    says(&of(&["find", "four", "--in", "d.dgs"])["hits"]);
+    says(&own(&["find", "four", "ODD"])["hits"]);
+    own(&["scan", "ODD", "--remember"]);
+    let groups = own(&["dupes", "ODD", "--min-mb", "0"]);
+    assert_eq!(groups["groups"].as_array().unwrap().len(), 2);
+    own(&["plan", "ODD", "-o", "own.jsonl", "--min-mb", "0"]);
+    assert_eq!(of(&["apply", "own.jsonl", "--apply"])["moved"], 2);
+    assert_eq!(of(&["undo"])["returned"], 2);
+    std::fs::remove_file(odd.join("four")).unwrap();
+    // One that looks the same is another folder.
+    let double = d.join("root").join(shown);
+    std::fs::create_dir(&double).unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_diskghost"));
+    run.current_dir(&d).env("DISKGHOST_DATA", d.join("data"));
+    let other = run
+        .arg("scan")
+        .arg(&double)
+        .args(["--since", "c.dgs", "--json"])
+        .output()
+        .unwrap();
+    assert!(text(&other).contains("different directories"), "{other:?}");
+    std::fs::remove_dir(&double).unwrap();
+
+    let groups = &["dupes", "root", "--min-mb", "0"];
+    says(&of(groups)["groups"]);
+    of(&["scan", "root", "--remember"]);
+    of(&["drives"]);
+    of(&["find", "b", "--everywhere"]);
+    of(&["dupes", "--everywhere", "--min-mb", "0"]);
+    of(&["plan", "root", "-o", "p.jsonl", "--min-mb", "0"]);
+    assert_eq!(of(&["apply", "p.jsonl"])["moved"], 4);
+    assert_eq!(of(&["apply", "p.jsonl", "--apply"])["moved"], 4);
+    of(&["held"]);
+    assert_eq!(of(&["undo"])["returned"], 4);
+
+    // The report comes after the copies are gone.
+    let gone = of(&[&groups[..], &["--reclaim", "delete", "--apply"]].concat());
+    says(&gone["groups"][0]["stays"]);
+    says(&gone["groups"][1]["stays"]);
+    assert_eq!(gone["reclaim"]["errors"], serde_json::json!([]));
+    assert_eq!(std::fs::read_dir(&odd).unwrap().count(), 3);
+    std::fs::remove_dir_all(&d).ok();
+}

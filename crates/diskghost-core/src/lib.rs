@@ -49,6 +49,7 @@ mod owner;
 mod pages;
 mod plan;
 mod preview;
+mod shown;
 mod snapshot;
 mod tree;
 mod volume;
@@ -83,6 +84,7 @@ pub use preview::{
     Written,
 };
 
+pub use shown::{shown_is_ambiguous, Shown};
 pub use snapshot::{
     diff, format_timestamp, DiffReport, DirDelta, FileDelta, Snapshot, SnapshotError,
     DIFF_FILE_LIMIT, SNAPSHOT_FORMAT,
@@ -296,6 +298,7 @@ impl Progress {
 /// A single file with its size in bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     /// Allocated size on disk — what the file actually occupies. This is what
     /// disk-usage scanning reports, so OneDrive/dehydrated placeholders and
@@ -316,6 +319,7 @@ pub struct FileEntry {
 /// Aggregated size of a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirSize {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     pub size: u64,
     pub file_count: u64,
@@ -385,6 +389,7 @@ pub const SIZE_BUCKET_BOUNDS: [u64; 7] = [
 /// Summary of a scan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
+    #[serde(serialize_with = "crate::shown::path")]
     pub root: PathBuf,
     /// The space of every file, each once however many names it has. The first
     /// name by path is the one that counts, and its folder has the file.
@@ -432,6 +437,7 @@ pub struct ScanReport {
 pub struct DupGroup {
     pub hash: String,
     pub size: u64,
+    #[serde(serialize_with = "crate::shown::paths")]
     pub files: Vec<PathBuf>,
     /// The time of each of `files` when it was read, in nanoseconds since 1970 (0:
     /// not known), for [`reclaim`] to know a file that changed since. Written as
@@ -483,8 +489,10 @@ pub struct ReclaimReport {
 /// A copy that [`reclaim`] left as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LeftCopy {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     /// The file that was to stay.
+    #[serde(serialize_with = "crate::shown::path")]
     pub kept: PathBuf,
     pub reason: Why,
     /// The reason in words.
@@ -511,6 +519,7 @@ pub enum RemoveMode {
 /// Outcome of a [`remove_path`] call.
 #[derive(Debug, Serialize)]
 pub struct RemoveReport {
+    #[serde(serialize_with = "crate::shown::path")]
     pub root: PathBuf,
     /// Files removed (or, in a dry run, that would be removed).
     pub files: u64,

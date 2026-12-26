@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use diskghost_core::{
     data_dir, find_duplicates_with_progress, find_everywhere, format_timestamp, human_size,
-    mounted_drives, remembered_drives, validate_globs, write_plan, Alikes, DriveState, DupGroup,
-    FindReport, HashCache, IgnoreList, Keep, Kind, LeftOut, NotEntered, Options, Plan, PlanGroup,
-    PlanOptions, PlanSummary, Progress, Query, ScanTree,
+    mounted_drives, remembered_drives, shown_is_ambiguous, validate_globs, write_plan, Alikes,
+    DriveState, DupGroup, FindReport, HashCache, IgnoreList, Keep, Kind, LeftOut, NotEntered,
+    Options, Plan, PlanGroup, PlanOptions, PlanSummary, Progress, Query, ScanTree,
 };
 use serde_json::{json, Map, Value};
 
@@ -380,7 +380,18 @@ fn folder(path: &str) -> Result<PathBuf, String> {
     if !at.is_dir() {
         return Err(format!("there is no folder {path:?}, or it cannot be read"));
     }
+    if shown_is_ambiguous(&at) {
+        return Err(looks_the_same(path));
+    }
     Ok(at)
+}
+
+/// A name that is no text is shown with U+FFFD, and two can look the same.
+fn looks_the_same(path: &str) -> String {
+    format!(
+        "{path:?} cannot be shown exactly, and another name beside it looks the same: take the \
+         folder that holds both"
+    )
 }
 
 fn elsewhere(path: &Path) -> bool {
@@ -835,8 +846,14 @@ impl Tools {
         let Outcome::Scan(tree) = &*done else {
             return Err(format!("{id} is no scan"));
         };
-        let path = args.text("path")?.map(PathBuf::from);
-        report(id, tree, path.as_deref().unwrap_or(tree.root()), limit)
+        let Some(path) = args.text("path")? else {
+            return report(id, tree, tree.root(), limit);
+        };
+        match &tree.folders_shown_as(Path::new(path))[..] {
+            [] => report(id, tree, Path::new(path), limit),
+            [one] => report(id, tree, one, limit),
+            _ => Err(looks_the_same(path)),
+        }
     }
 
     fn find_files(&self, args: &Args, call: &Call) -> Answer {

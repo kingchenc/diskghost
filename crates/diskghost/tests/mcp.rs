@@ -375,3 +375,52 @@ fn it_ends_when_its_input_does() {
     assert!(status.success());
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Such a name is shown as well as text can, and no answer is lost by it.
+#[test]
+fn a_name_that_is_no_text_is_shown() {
+    #[cfg(windows)]
+    let odd: std::ffi::OsString =
+        std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]);
+    #[cfg(unix)]
+    let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0x61, 0xFF, 0x62]);
+    let d = scratch("no-text");
+    let root = d.join("root");
+    if std::fs::create_dir(root.join(&odd)).is_err() {
+        eprintln!("not run: this file system takes no such name");
+        return;
+    }
+    for name in ["one", "two"] {
+        write(&root.join(&odd).join(name), &[7; 60_000]);
+    }
+    let mut c = Client::start(&d);
+    c.begin();
+    let root = root.to_str().unwrap();
+    for (tool, more) in [
+        ("scan_folder", json!({"path": root})),
+        ("find_files", json!({"path": root, "pattern": "b"})),
+        ("find_duplicates", json!({"path": root, "min_bytes": 1})),
+        ("propose_cleanup", json!({"paths": [root], "min_bytes": 1})),
+    ] {
+        let said = c.done(tool, more).to_string();
+        assert!(said.contains("a\u{FFFD}b"), "{tool}: {said}");
+    }
+    // Such a folder is found by its name as it was shown, until a second looks the same.
+    let shown = d.join("root").join("a\u{FFFD}b");
+    let shown = shown.to_str().unwrap();
+    let job = c.done("scan_folder", json!({"path": root}))["job"].clone();
+    let looked = c.done("look_into_folder", json!({"job": job, "path": shown}));
+    assert_eq!(looked["files"], 2);
+    write(&Path::new(shown).join("three"), &[3; 3000]);
+    let job = c.done("scan_folder", json!({"path": root}))["job"].clone();
+    for (tool, more) in [
+        ("look_into_folder", json!({"job": job, "path": shown})),
+        ("scan_folder", json!({"path": shown})),
+        ("propose_cleanup", json!({"paths": [shown]})),
+    ] {
+        let refused = c.call(tool, more).unwrap_err();
+        assert!(refused.contains("looks the same"), "{tool}: {refused}");
+    }
+    drop(c);
+    std::fs::remove_dir_all(&d).ok();
+}

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use diskghost_core::{data_dir, IgnoreList, Ignored, IgnoredKind, LeftOut};
+use diskghost_core::{data_dir, IgnoreList, Ignored, IgnoredKind, LeftOut, Shown};
 use serde::Serialize;
 
 use crate::cleanup::{data, print_json};
@@ -65,8 +65,8 @@ pub fn print_left_out(all: Option<&LeftOut>) {
 
 /// `ignore --json`: the list, and what was done to it.
 #[derive(Serialize)]
-struct Shown<'a> {
-    file: &'a Path,
+struct Listed<'a> {
+    file: Shown<'a>,
     entries: &'a [Ignored],
     #[serde(skip_serializing_if = "Option::is_none")]
     added: Option<usize>,
@@ -133,8 +133,8 @@ fn change(data: &Path, args: IgnoreArgs, json: bool) -> std::io::Result<()> {
     }
     let list = IgnoreList::load(data)?;
     if json {
-        print_json(&Shown {
-            file: &IgnoreList::file(data),
+        print_json(&Listed {
+            file: Shown(&IgnoreList::file(data)),
             entries: list.entries(),
             added,
             removed,

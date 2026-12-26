@@ -226,7 +226,7 @@ pub(crate) fn path_of_key(root: &Path, key: &[u8]) -> PathBuf {
     let mut p = root.to_path_buf();
     if !key.is_empty() {
         for part in key.split(|&b| b == b'/') {
-            p.push(&*String::from_utf8_lossy(part));
+            p.push(crate::memory::name_of(part));
         }
     }
     p
@@ -483,7 +483,7 @@ impl Snapshot {
     /// Bytes the snapshot takes when saved: its compressed entries plus a
     /// small header.
     pub fn stored_size(&self) -> u64 {
-        let root = self.root.to_string_lossy().len();
+        let root = self.root_saved().len();
         (MAGIC.len() + 64 + root + self.data.len() + self.names_saved().len()) as u64
     }
 
@@ -526,10 +526,7 @@ impl Snapshot {
         if b.len() != root_len.saturating_add(data_len) {
             return Err(SnapshotError::Corrupt("truncated file".into()));
         }
-        let root = PathBuf::from(
-            String::from_utf8(b[..root_len].to_vec())
-                .map_err(|_| SnapshotError::Corrupt("bad root".into()))?,
-        );
+        let root = crate::memory::name_of(&b[..root_len]).into();
         let mut data = b[root_len..].to_vec();
         let names = if flags & FLAG_NAMES != 0 {
             Some(split_names(&mut data)?)
@@ -591,7 +588,7 @@ impl Snapshot {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let root = self.root.to_string_lossy();
+        let root = self.root_saved();
         let mut flags = 0;
         if self.has_files {
             flags |= FLAG_HAS_FILES;
@@ -620,7 +617,7 @@ impl Snapshot {
         ] {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        out.extend_from_slice(root.as_bytes());
+        out.extend_from_slice(&root);
         out.extend_from_slice(&self.data);
         out.extend_from_slice(&names);
         let tmp = path.with_extension("tmp");
@@ -632,8 +629,16 @@ impl Snapshot {
     /// A short, filesystem-safe key that identifies a scanned root, so a store
     /// can keep one history per directory (BLAKE3 of the path, 16 hex chars).
     pub fn root_key(root: &Path) -> String {
-        let hex = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
-        hex[..16].to_string()
+        let mut name = Vec::new();
+        crate::memory::bytes_of(root.as_os_str(), &mut name);
+        blake3::hash(&name).to_hex()[..16].to_string()
+    }
+
+    /// The root as it stands in the file: its text, or its own name where that is none.
+    fn root_saved(&self) -> Vec<u8> {
+        let mut name = Vec::new();
+        crate::memory::bytes_of(self.root.as_os_str(), &mut name);
+        name
     }
 
     /// Rebuild the scanned tree from a snapshot that records files (format
@@ -756,6 +761,7 @@ fn capture_node(tree: &ScanTree, id: usize, key: &mut Vec<u8>, enc: &mut Encoder
 /// One sub-folder whose size changed between two snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirDelta {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     pub old_size: u64,
     pub new_size: u64,
@@ -768,6 +774,7 @@ pub struct DirDelta {
 /// One file that appeared, disappeared or changed size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDelta {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     /// 0 for a new file.
     pub old_size: u64,
@@ -810,6 +817,7 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffReport {
     /// The directory the comparison is about (the root or a sub-folder).
+    #[serde(serialize_with = "crate::shown::path")]
     pub root: PathBuf,
     pub old_taken_at: u64,
     pub new_taken_at: u64,

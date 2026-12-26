@@ -15,7 +15,7 @@ use diskghost_core::{
     phase, reclaim, remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport,
     HashCache, HeldLeftOut, Hit, Kept, Kind, LeftOut, NotEntered, Options, Originals, Progress,
     Query, Reason, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree,
-    Seen, Snapshot, HASH_SAVE_INTERVAL,
+    Seen, Shown, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
@@ -442,10 +442,10 @@ fn main() -> ExitCode {
                     diff: changes.as_ref(),
                     engine: tree.engine(),
                     mft_fallback: tree.mft_fallback(),
-                    snapshot_saved: saved,
+                    snapshot_saved: saved.map(Shown),
                     remembered: &remembered,
                 };
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                cleanup::print_json(&out);
             } else {
                 print_scan(&report, held.as_ref(), walk.max_depth);
                 drives::print_kept(&remembered);
@@ -485,7 +485,7 @@ fn main() -> ExitCode {
             };
             report.truncate(top);
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                cleanup::print_json(&report);
             } else {
                 print_diff(&report);
             }
@@ -563,7 +563,7 @@ fn main() -> ExitCode {
                     engine: tree.as_ref().map(|t| t.engine()),
                     mft_fallback,
                 };
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                cleanup::print_json(&out);
             } else {
                 print_find(&found, skipped.unwrap_or(0));
                 println!("\nSearched in {}", fmt_duration(started.elapsed()));
@@ -656,7 +656,7 @@ fn main() -> ExitCode {
             if cli.json {
                 let group = |nth: usize| GroupOutput {
                     group: &groups[nth],
-                    stays: (stays.as_ref()).map(|s| groups[nth].files[s[nth]].as_path()),
+                    stays: (stays.as_ref()).map(|s| Shown(&groups[nth].files[s[nth]])),
                 };
                 let out = DupesOutput {
                     groups: (0..groups.len()).map(group).collect(),
@@ -666,7 +666,7 @@ fn main() -> ExitCode {
                     remembered: &remembered,
                     warnings,
                 };
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                cleanup::print_json(&out);
             } else if let Some(r) = &reclaimed {
                 print_reclaim(r);
             }
@@ -691,7 +691,7 @@ fn main() -> ExitCode {
                 }
             };
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                cleanup::print_json(&report);
             } else {
                 print_du(&report);
             }
@@ -726,7 +726,7 @@ fn main() -> ExitCode {
             let report = with_progress(|p| remove_path(&path, mode, !apply, p));
             let elapsed = started.elapsed();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                cleanup::print_json(&report);
             } else {
                 print_remove(&report, trash);
                 if !report.dry_run {
@@ -760,7 +760,7 @@ struct ScanOutput<'a> {
     mft_fallback: Option<&'a str>,
     /// Where `--save` wrote the snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot_saved: Option<&'a Path>,
+    snapshot_saved: Option<Shown<'a>>,
     /// The drives whose files are remembered now, or why not (`--remember`).
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     remembered: &'a [Kept],
@@ -810,7 +810,7 @@ struct GroupOutput<'a> {
     group: &'a DupGroup,
     /// Which of its files stays when the others are reclaimed (`--reclaim`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    stays: Option<&'a Path>,
+    stays: Option<Shown<'a>>,
 }
 
 fn print_diff(d: &DiffReport) {

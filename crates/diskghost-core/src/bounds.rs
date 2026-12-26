@@ -50,6 +50,7 @@ impl std::fmt::Display for Reason {
 /// A folder that is there and was not read, by intent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotEntered {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     pub reason: Reason,
 }

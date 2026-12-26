@@ -126,18 +126,22 @@ pub(crate) fn name_of(bytes: &[u8]) -> OsString {
     {
         let (mut wide, mut rest) = (Vec::<u16>::new(), bytes);
         while !rest.is_empty() {
-            let good = match std::str::from_utf8(rest) {
-                Ok(text) => text,
-                Err(e) => std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or_default(),
+            let (good, bad) = match std::str::from_utf8(rest) {
+                Ok(text) => (text, 0),
+                Err(e) => (
+                    std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or_default(),
+                    e.error_len().unwrap_or(rest.len() - e.valid_up_to()),
+                ),
             };
             wide.extend(good.encode_utf16());
             rest = &rest[good.len()..];
-            if let [a, b, c, ..] = *rest {
-                let n = u16::from(a & 0xF) << 12 | u16::from(b & 0x3F) << 6 | u16::from(c & 0x3F);
-                wide.push(n);
+            if let [0xED, b @ 0xA0..=0xBF, c @ 0x80..=0xBF, ..] = *rest {
+                wide.push(0xD000 | u16::from(b & 0x3F) << 6 | u16::from(c & 0x3F));
                 rest = &rest[3..];
-            } else {
-                rest = &[];
+            } else if bad > 0 {
+                // From another system, where a name is bytes: no name here has them.
+                wide.push(char::REPLACEMENT_CHARACTER as u16);
+                rest = &rest[bad..];
             }
         }
         std::os::windows::ffi::OsStringExt::from_wide(&wide)
@@ -864,6 +868,29 @@ mod tests {
             assert_eq!(read(&d).len(), 503);
         }
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// What was kept on a system where a name is any bytes, read on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn bytes_that_are_no_name_here_are_shown_as_such() {
+        let all: [&[u8]; 9] = [
+            b"caf\xE9",
+            b"caf\xE9 menu",
+            b"\xE9",
+            b"\xFF\xFEx\xC3",
+            b"\xE2\x82 euro",
+            b"a\xED\xA0",
+            b"\xF0\x9F\xA6",
+            b"\xF5\x80\x80\x80b",
+            "Ä\u{FFFD}漢🦀".as_bytes(),
+        ];
+        for bytes in all {
+            let want = String::from_utf8_lossy(bytes);
+            assert_eq!(name_of(bytes), *want, "{bytes:?}");
+        }
+        let half: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xFFFD, 0xDFFF, 0x62]);
+        assert_eq!(name_of(b"\xE9\xED\xBF\xBFb"), half);
     }
 
     #[test]

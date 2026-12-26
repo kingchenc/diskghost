@@ -555,7 +555,7 @@ impl ScanTree {
         for (key, kind, size, shared) in entries {
             let depth = key.iter().filter(|&&c| c == b'/').count() + 1;
             let name_bytes = key.rsplit(|&c| c == b'/').next().unwrap_or(&[]);
-            let name = std::ffi::OsString::from(String::from_utf8_lossy(name_bytes).into_owned());
+            let name = crate::memory::name_of(name_bytes);
             stack.truncate(depth);
             let Some(&parent) = stack.last() else {
                 continue;
@@ -795,6 +795,26 @@ impl ScanTree {
     /// in the tree.
     pub fn report(&self, path: &Path, top_n: usize) -> Option<ScanReport> {
         Some(self.report_of(self.find(path)?, top_n))
+    }
+
+    /// The folders of the tree that are shown as `path` says: one, or none, or more where
+    /// names that are no text look the same.
+    pub fn folders_shown_as(&self, path: &Path) -> Vec<PathBuf> {
+        if !path.to_string_lossy().contains(char::REPLACEMENT_CHARACTER) {
+            return self.find(path).map(|_| path.into()).into_iter().collect();
+        }
+        let root = self.root.to_string_lossy();
+        let Ok(below) = path.strip_prefix(&*root) else {
+            return Vec::new();
+        };
+        let mut at = vec![0usize];
+        for part in below {
+            let shown = part.to_string_lossy();
+            let kids = at.iter().flat_map(|&id| &self.nodes[id].children);
+            let same = kids.filter(|&&kid| self.nodes[kid].name.to_string_lossy() == shown);
+            at = same.copied().collect();
+        }
+        at.into_iter().map(|id| self.path_of(id)).collect()
     }
 
     /// The `top_n` biggest immediate sub-folders of `path`, largest first —

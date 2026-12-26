@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, held_left_out, mounted_drives, remove_path, validate_globs, DiffReport, DirSize,
-    FileStats, HashCache, HeldLeftOut, MountedDrive, Options, Preview, Progress, RemoveMode,
-    RemoveReport, ScanReport, ScanTree, Snapshot,
+    diff, held_left_out, mounted_drives, remove_path, shown_is_ambiguous, validate_globs,
+    DiffReport, DirSize, FileStats, HashCache, HeldLeftOut, MountedDrive, Options, Preview,
+    Progress, RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -320,6 +320,9 @@ async fn scan_dir(
         if !requested.is_dir() {
             return Err(format!("not a directory: {path}"));
         }
+        if shown_is_ambiguous(&requested) {
+            return Err(looks_the_same(&path));
+        }
         if opts.remember {
             running.progress.record();
         }
@@ -408,6 +411,26 @@ fn mft_helper(app: &tauri::AppHandle) -> Result<Arc<helper::Helper>, String> {
     Ok(h)
 }
 
+/// The page knows a folder by its path as that is shown, and names that are no text can
+/// look the same: then nobody can say which of them is meant.
+pub(crate) fn looks_the_same(path: &str) -> String {
+    format!(
+        "{path}: this name cannot be shown exactly, and another one beside it looks the same, \
+         so it cannot be told which is meant"
+    )
+}
+
+/// The folder of the tree that is shown as `path`.
+fn exact(shared: &Shared, path: &str) -> Result<PathBuf, String> {
+    let c = shared.read().map_err(|e| e.to_string())?;
+    let mut all = c.tree.folders_shown_as(Path::new(path));
+    match all.len() {
+        0 => Err(format!("not in this scan: {path}")),
+        1 => Ok(all.remove(0)),
+        _ => Err(looks_the_same(path)),
+    }
+}
+
 /// The view of `path` inside job `job`'s tree — never walks the disk.
 #[tauri::command]
 async fn view(
@@ -418,7 +441,7 @@ async fn view(
 ) -> Result<Arc<View>, String> {
     blocking(move || {
         let shared = tree_of(&app, job)?;
-        let key = (PathBuf::from(&path), top);
+        let key = (exact(&shared, &path)?, top);
         if let Some(v) = shared.read().map_err(|e| e.to_string())?.views.get(&key) {
             return Ok(v.clone());
         }
@@ -541,7 +564,8 @@ async fn diff_since(
             .ok_or("that snapshot no longer exists")?;
         let old = Snapshot::load(&file).map_err(|e| e.to_string())?;
         let now = current_snapshot(&shared)?;
-        let mut report = diff(&old, &now, Path::new(&path)).map_err(|e| e.to_string())?;
+        let at = exact(&shared, &path)?;
+        let mut report = diff(&old, &now, &at).map_err(|e| e.to_string())?;
         report.truncate(top);
         Ok(report)
     })
@@ -590,6 +614,12 @@ async fn remove_path_cmd(
     let running = Running::start(&app, job);
     blocking(move || {
         let p = PathBuf::from(&path);
+        if shown_is_ambiguous(&p) {
+            return Err(format!(
+                "{path}: this name cannot be shown exactly, and it may mean another file too; \
+                 nothing was removed"
+            ));
+        }
         if !p.exists() {
             return Err(format!("no such path: {path}"));
         }

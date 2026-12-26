@@ -464,7 +464,7 @@ function tip(node, content) {
     box.style.transform = `translate(${Math.max(8, x)}px, ${Math.max(8, y)}px)`;
   };
   node.addEventListener("mouseenter", (ev) => {
-    box.replaceChildren(...[content()].flat());
+    box.replaceChildren(...[content()].flat().filter(Boolean));
     box.classList.add("show");
     ({ width: w, height: h } = box.getBoundingClientRect());
     move(ev);
