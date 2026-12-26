@@ -27,6 +27,7 @@ mod as_root;
 mod bounds;
 mod careful;
 mod disk;
+mod drives;
 mod du;
 mod dupes;
 mod find;
@@ -35,10 +36,12 @@ mod ignore;
 mod journal;
 #[cfg(windows)]
 mod listing;
+mod memory;
 #[cfg(windows)]
 mod mft;
 mod mounts;
 mod names;
+mod original;
 mod owner;
 mod plan;
 mod preview;
@@ -50,9 +53,13 @@ mod walk;
 pub use bounds::{NotEntered, Reason};
 pub use careful::{Seen, Why};
 pub use disk::is_hard_disk;
+pub use drives::{
+    forget_drive, remember, remembered_drives, Drive, DriveState, Kept, NotKept, ReadFolder,
+    Recorder,
+};
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};
-pub use find::{FindError, FindReport, Hit, Kind, Query};
+pub use find::{find_everywhere, FindError, FindReport, FoundEverywhere, Hit, HitOn, Kind, Query};
 pub use held::{
     apply_plan, data_dir, empty_held, held_files, held_left_out, held_plans, undo, undo_one,
     ApplyReport, EmptyReport, HeldFile, HeldLeftOut, HeldPlan, HeldState, HoldOptions, Left,
@@ -60,12 +67,15 @@ pub use held::{
 };
 pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
 pub use mounts::{mounts, Mount};
+pub use original::Originals;
 pub use plan::{
-    write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
-    PlanSummary, Stays,
+    find_duplicates_everywhere, write_plan, Alike, AlikeFile, Alikes, DuplicatesEverywhere, Keep,
+    Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions, PlanSummary,
+    Stays,
 };
 pub use preview::{
-    Asked, Endings, FolderSet, On, Preview, Reclaimed, Row, Sift, Sifted, Sort, Which, Written,
+    Asked, Endings, FolderSet, On, OnVolume, Preview, Reclaimed, Row, Sift, Sifted, Sort, Which,
+    Written,
 };
 
 pub use snapshot::{
@@ -137,6 +147,8 @@ pub struct Progress {
     total_bytes: Arc<AtomicU64>,
     not_entered: Arc<Mutex<Vec<NotEntered>>>,
     ignored: Arc<Mutex<Option<LeftOut>>>,
+    recording: Arc<AtomicBool>,
+    recorded: Arc<Mutex<Vec<Recorder>>>,
 }
 
 /// What a duplicate search is doing (see [`Progress::phase`]).
@@ -185,6 +197,34 @@ impl Progress {
     /// ([`Options::ignore`]).
     pub fn ignored(&self) -> Option<LeftOut> {
         self.ignored.lock().ok()?.clone()
+    }
+    /// Write down what the walks of this operation list, for [`remember`].
+    pub fn record(&self) {
+        self.recording.store(true, Ordering::Relaxed);
+    }
+    /// What was written down since [`Progress::record`], each folder that was walked
+    /// by itself.
+    pub fn recorded(&self) -> Vec<Recorder> {
+        let recorded = self.recorded.lock();
+        recorded.map_or_else(|_| Vec::new(), |mut all| std::mem::take(&mut *all))
+    }
+    /// A recorder for a walk of `root`, where one is asked for. The walks within it
+    /// have none of their own until it is given back.
+    pub(crate) fn recorder(&self, root: &Path, opts: &Options) -> Option<Recorder> {
+        let on = self.recording.swap(false, Ordering::Relaxed);
+        on.then(|| Recorder::new(root, opts))
+    }
+    /// The walk it is for is done.
+    pub(crate) fn give_back(&self, recorder: Option<Recorder>) {
+        let Some(recorder) = recorder else { return };
+        self.recording.store(true, Ordering::Relaxed);
+        self.hand_in(recorder.ended(!self.cancelled()));
+    }
+    /// What another program wrote down for this operation ([`Recorder::load`]).
+    pub fn hand_in(&self, recorder: Recorder) {
+        if let Ok(mut all) = self.recorded.lock() {
+            all.push(recorder);
+        }
     }
     /// Set the counters from outside — for an operation that runs in another
     /// process and reports its progress back (the elevated MFT helper).
@@ -662,6 +702,19 @@ pub fn reclaim(
     action: ReclaimAction,
     dry_run: bool,
 ) -> ReclaimReport {
+    reclaim_across(root, root, keep, remove, size, action, dry_run)
+}
+
+/// [`reclaim`] where the file that stays lies below another folder than the copies.
+pub(crate) fn reclaim_across(
+    kept_root: &Path,
+    root: &Path,
+    keep: &Seen,
+    remove: &[Seen],
+    size: u64,
+    action: ReclaimAction,
+    dry_run: bool,
+) -> ReclaimReport {
     let mut report = ReclaimReport {
         removed: 0,
         reclaimed: 0,
@@ -670,7 +723,7 @@ pub fn reclaim(
         dry_run,
     };
     for copy in remove.iter().filter(|c| c.path != keep.path) {
-        match reclaim_one(root, keep, copy, size, action, dry_run) {
+        match reclaim_one((kept_root, root), keep, copy, size, action, dry_run) {
             Ok(freed) => {
                 report.removed += 1;
                 report.reclaimed = report.reclaimed.saturating_add(freed);
@@ -692,14 +745,14 @@ pub fn reclaim(
 
 /// The bytes that came free.
 fn reclaim_one(
-    root: &Path,
+    (kept_root, root): (&Path, &Path),
     keep: &Seen,
     copy: &Seen,
     size: u64,
     action: ReclaimAction,
     dry_run: bool,
 ) -> Result<u64, Why> {
-    let (kept, facts) = careful::look_at_both(root, keep, copy, size)?;
+    let (kept, facts) = careful::look_at_both(kept_root, root, keep, copy, size)?;
     let freed = if facts.names > 1 { 0 } else { size };
     let both = ((&*keep.path, &kept), (&*copy.path, &facts));
     // Where nothing could tell that they are two, not even a dry run counts it.

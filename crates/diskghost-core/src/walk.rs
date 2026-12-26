@@ -33,6 +33,9 @@ pub(crate) struct Batch {
     pub(crate) modified: Vec<u64>,
     /// Of each of `files`, where it may have another name: which file it is.
     pub(crate) known: Vec<Option<Known>>,
+    /// The number each of `files` has on its volume, also where it has one name alone;
+    /// 0 where nobody says it.
+    pub(crate) numbers: Vec<u64>,
     /// Subdirectories (also those not descended into because of `max_depth`).
     pub(crate) subdirs: Vec<PathBuf>,
     /// Links to folders, where links are followed. One that is entered comes as a
@@ -81,6 +84,7 @@ impl Batch {
             files: Vec::new(),
             modified: Vec::new(),
             known: Vec::new(),
+            numbers: Vec::new(),
             subdirs: Vec::new(),
             links: Vec::new(),
             others: Vec::new(),
@@ -165,6 +169,24 @@ pub(crate) fn walk_dyn(
         sink(b);
         return (Engine::Walk, None);
     }
+    let mut recorder = progress.recorder(root, opts);
+    let done = walk_by(root, opts, progress, &mut |b| {
+        if let Some(r) = &mut recorder {
+            r.batch(&b);
+        }
+        sink(b);
+    });
+    progress.give_back(recorder);
+    done
+}
+
+/// [`walk`] by the engine that is asked for, where that is possible.
+fn walk_by(
+    root: &Path,
+    opts: &Options,
+    progress: &Progress,
+    sink: &mut dyn FnMut(Batch),
+) -> (Engine, Option<String>) {
     // Why the MFT was asked for but not used.
     let mut fallback = None;
     if opts.mft {
@@ -421,6 +443,7 @@ fn list(
         bytes += m.size;
         b.modified.push(m.modified);
         b.known.push(m.known);
+        b.numbers.push(m.number);
         b.files.push(FileEntry {
             path,
             size: m.size,
@@ -441,6 +464,8 @@ struct Measured {
     length: u64,
     modified: u64,
     known: Option<Known>,
+    /// Its number on its volume, 0 where nobody says it.
+    number: u64,
 }
 
 #[cfg(windows)]
@@ -535,6 +560,7 @@ mod system {
                         length,
                         modified: unix_ns(e.written),
                         known: known.map(|id| Known { id, by_link: false }),
+                        number: e.number,
                     })
                 }
                 Found::Plain(e) => {
@@ -544,6 +570,7 @@ mod system {
                         length: meta.len(),
                         modified: modified_ns(&meta),
                         known: None,
+                        number: 0,
                     })
                 }
             }
@@ -560,6 +587,7 @@ mod system {
             length: meta.len(),
             modified: modified_ns(&meta),
             known: id.map(|id| Known { id, by_link: true }),
+            number: id.map_or(0, |id| id.1),
         })
     }
 
@@ -635,6 +663,10 @@ mod system {
             length: meta.len(),
             modified: modified_ns(meta),
             known: id(meta, follow).map(|id| Known { id, by_link }),
+            #[cfg(unix)]
+            number: std::os::unix::fs::MetadataExt::ino(meta),
+            #[cfg(not(unix))]
+            number: 0,
         }
     }
 

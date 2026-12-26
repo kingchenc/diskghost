@@ -95,6 +95,7 @@ gh attestation verify <file> --repo kingchenc/diskghost
 | ♻️ **Get the space back** | Set aside, so that you can bring it back, to the recycle bin, for good, or replaced by a hard link. One copy always stays. |
 | 📈 **See what grew** | Every scan can be kept. Compare two of them, down to the single file. |
 | 🔎 **Find by name** | Search a whole drive, or a scan from last week without touching the disk. |
+| 🔌 **Unplugged drives too** | Diskghost remembers the files of your drives. Find files and duplicates on the one in the drawer. |
 | 📏 **Exact sizes** | Every file counts once, even one with several names. `du` says what folders take, block by block. |
 | 🤖 **Made for scripts too** | Every command answers in JSON with `--json`. |
 
@@ -104,7 +105,9 @@ Drop folders onto the window, click a drive or press **Scan all drives**. Severa
 
 - **The map**: click a block to go in, right-click to go up. Below it are the folders, the biggest files, the file types and the sizes.
 - **Duplicates**: the first search reads everything and takes longer. After it every filter and setting works on the result at once. **Folder pairs** shows which folders share the same files.
-- **Clean up**: you see every file first and switch on what is to go. Nothing else goes, and one copy always stays.
+- **Clean up**: you see every file first and switch on what is to go. Nothing else goes, and one copy always stays: by itself the likely original, not the one in your Downloads folder or the one called `beach (1).jpg`. The files are set aside at first and can be brought back.
+- **Ignore list**: files, folders and patterns that no clean-up touches. It is empty until you put something on it.
+- **Remembered drives**: every scanned drive is remembered, unplugged ones stand there in grey with when they were seen last. **Find on all drives** and **Duplicates on all drives** search all of them. A setting turns it off, and every drive can be forgotten.
 - **Since last scan**: after a scan you see what changed since the one before. Colours show what grew and what shrank.
 - **Exclude templates**: leave out build folders, caches and system files with one click.
 - **English and German**.
@@ -141,6 +144,25 @@ diskghost dupes "D:\Media" --reclaim trash            # shows what would happen
 diskghost dupes "D:\Media" --reclaim trash --apply    # does it (or: delete, hardlink)
 
 diskghost rm "D:\old_project" --trash --apply         # a file or a whole folder
+```
+
+**Clean up with a plan**, and take it back if you like:
+
+```bash
+diskghost plan "D:\Media" -o plan.jsonl      # what goes, what stays; changes nothing
+diskghost apply plan.jsonl --apply           # sets the copies aside on their own drive
+diskghost undo                               # brings all of them back
+diskghost held empty --apply                 # or deletes them for good
+diskghost ignore add "D:\Media\Originals"    # no plan touches this folder
+```
+
+**Search all your drives**, unplugged ones too:
+
+```bash
+diskghost dupes E:\ --remember               # remember a drive and what was read of it
+diskghost drives                             # which ones are known, and when seen last
+diskghost find "holiday*" --everywhere
+diskghost dupes --everywhere
 ```
 
 **What grew since last time?**
@@ -192,7 +214,31 @@ diskghost find invoice --in monday.dgs                # search a kept scan, no d
 
 - `--cache hashes.bin` remembers what was read, so the next search only reads files that changed. It is written every minute: a search that was stopped, or crashed, goes on where it was. The app does this by itself.
 - Hard links of one file are never called duplicates: they would free nothing.
+- Files that are only in the cloud (OneDrive and the like) are not opened: that would download them.
+- `--everywhere` tells three kinds apart: **proven** (all of both was read and is equal), **likely** (the same size and the same ends) and **same size, not compared**. A drive that is not there can only be proven where it was read before: search it once with `--remember`.
 - Recycle bins and trash folders are never searched.
+
+</details>
+
+<details>
+<summary><b>More about plan, apply and undo</b></summary>
+
+- **What stays** is the likely original: not a file in your Downloads folder, then not one named as a copy of another (`a (1).jpg` beside `a.jpg`), then the one with the shortest path. `--keep shortest`, `oldest` or `newest` choose otherwise, and copies in a folder given with `--keep-in` always stay. A Downloads folder of another user is not known as one.
+- **Copies on another drive** may be your backup: they are listed and stay. `--across-drives` takes them too, but only while the drive of the file that stays is there.
+- The plan is a text file with one JSON object a line, the largest saving first. You can read it before anything happens.
+- `apply` looks at every file again. What changed since, is gone or cannot be told for sure is left and named.
+- The space is free only after `held empty`. Each copy is read whole once more and deleted only if it is equal to the file that stayed.
+
+</details>
+
+<details>
+<summary><b>More about remembered drives</b></summary>
+
+- A drive is known by itself, not by its letter. It is found again when it comes back as another one.
+- Kept are names, sizes, times and the hashes a search has read, about 20 bytes a file, in the program's own folder on this computer. `diskghost drives forget <drive>` deletes them.
+- What is known is the last scan of each drive. Files that came later are not in it.
+- Network drives and memory disks have nothing to be known by again, so they are not remembered.
+- The app remembers what it scans by itself, the command line only with `--remember`.
 
 </details>
 
@@ -217,6 +263,10 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 | `find` | `files`, `dirs`, `file_bytes`, `hits` (`path`, `kind`, `size`), `not_listed`, `links`; `taken_at` for a kept scan |
 | `du` | `paths` (`allocated`, `apparent`, `length`, `files`, `dirs`, `links`, `file_links`, `odd`, `skipped`, `children`), `shared` |
 | `dupes` | `groups` (`hash`, `size`, `files`, `wasted`), with `--reclaim` also `reclaim` |
+| `dupes --everywhere` | `groups` (`hash`, `size`, `saves`, `files` with `path`, `drive`, `offline`), `likely`, `same_size`, `drives` |
+| `find --everywhere` | as `find`, each hit with `drive` and `offline`; `drives` |
+| `drives` | each drive: `id`, `label`, `state`, `at`, `last_seen`, `files`, `folders` |
+| `plan`, `apply`, `undo`, `held` | how many files and bytes, and `left`: each file that was left, with its reason |
 
 - Notes are fields too: `mft_fallback`, `warnings`.
 - Files with several names count once in every total. `other_names` says how many further names there are, and `"counted": false` marks a name that no total has. In `find`, `file_bytes` has every name and `file_bytes_again` the part that is only further names.
@@ -231,6 +281,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 
 - **Scan**: many folders are read at once, and sizes come from the folder listings; ordinary files are never opened. The whole tree stays in memory, so clicking through it is instant.
 - **Duplicates**: only files of the same length are looked at. First both ends are compared, then whatever still looks alike is read whole and compared by its BLAKE3 hash.
+- **Remembered drives**: one compressed file a drive. What is new is put beside it and worked in now and then, so a small scan writes little.
 - **Kept scans**: every folder and file, compressed to about 8 bytes a file. Two of them are compared in one pass without unpacking them.
 
 ## Build it yourself

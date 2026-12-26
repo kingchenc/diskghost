@@ -286,11 +286,16 @@ test("siftOf takes the settings as they are now and what the view chose", () => 
   const s = lib.mergeSettings({ min_mb: 2, max_depth: 3, presets: ["logs"], custom: [{ pattern: "*.bak", on: true }] });
   assert.deepEqual(lib.siftOf(s), {
     min_size: 2 * 1024 * 1024, exclude: ["*.log", "*.bak"], max_depth: 3,
-    text: "", endings: null, folders_of: null, sort: "saves",
+    text: "", endings: null, folders_of: null, keep: "original", across_drives: false, sort: "saves",
   });
   const chosen = lib.siftOf(s, { text: "abc", cat: "audio", folders: { group: 0, dirs: ["/a"] }, sort: "size" });
   assert.deepEqual([chosen.text, chosen.folders_of, chosen.sort], ["abc", 0, "size"]);
   assert.ok(chosen.endings.of.includes("mp3"));
+  assert.equal(lib.siftOf(lib.mergeSettings({ keep_copy: "newest" })).keep, "newest");
+  assert.equal(lib.siftOf(lib.mergeSettings({ keep_copy: "best" })).keep, "original");
+  assert.equal(lib.siftOf(s, { across: true }).across_drives, true);
+  // A plan that was opened keeps what it says.
+  assert.equal(lib.siftOf(s, { asPlanned: true }).keep, null);
   // Nothing is left out that the user did not leave out.
   assert.deepEqual(lib.siftOf(lib.mergeSettings(null)).exclude, []);
 });
@@ -343,12 +348,13 @@ test("every text is there in both languages, and none is asked for that is not",
   const { en, de } = new Function(`${texts}; return I18N`)();
   assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
   for (const [key, text] of Object.entries(en)) assert.equal(typeof de[key], typeof text, key);
-  const page = app + read("cleanup.js") + read("index.html");
+  const page = app + read("cleanup.js") + read("drives.js") + read("index.html");
   const asked = [...page.matchAll(/\bt\("(\w+)"\)|data-i18n(?:-\w+)?="(\w+)"/g)].map((m) => m[1] || m[2]);
   assert.ok(asked.length > 100);
   for (const key of asked) assert.ok(key in en, key);
   // Those that are put together from a word of the backend.
   const ways = ["hold", "trash", "delete", "hardlink"].flatMap((h) => [`how_${h}`, `go_${h}`, `ask_${h}`, `ask_${h}D`, `run_${h}`, `done_${h}`]);
-  const stays = ["same_file", "keep_in", "other_drive", "off"].map((s) => `stays_${s}`);
-  for (const key of [...ways, ...stays, "held_drive_away", "held_gone", "held_unreadable"]) assert.ok(key in en, key);
+  const stays = ["same_file", "keep_in", "other_drive", "off", "away"].map((s) => `stays_${s}`);
+  const alike = ["likely", "same_size"].flatMap((s) => [`alike_${s}`, `is_${s}`]);
+  for (const key of [...ways, ...stays, ...alike, "held_drive_away", "held_gone", "held_unreadable"]) assert.ok(key in en, key);
 });

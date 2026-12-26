@@ -22,14 +22,16 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::careful::Why;
+use crate::drives::id_of;
 use crate::held::left;
 use crate::ignore::{IgnoreList, Ignoring};
+use crate::original::named_as_copies;
 use crate::plan::{
     failed, new_id, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, Stays,
     Writer,
 };
-use crate::volume::{path_now, readable, Volume};
-use crate::{phase, reclaim, Left, Progress, ReclaimAction};
+use crate::volume::{label, path_now, readable, Volume};
+use crate::{phase, reclaim_across, Left, Progress, ReclaimAction};
 
 /// So many groups are read at once, where they lie close together.
 const AT_ONCE: usize = 512;
@@ -56,6 +58,12 @@ pub struct Sift {
     pub endings: Option<Endings>,
     /// Only groups whose files lie in the same folders as those of this one.
     pub folders_of: Option<u32>,
+    /// Which file of a group stays, where that is not to be what the plan says. A
+    /// folder whose files stay in the plan goes before it.
+    pub keep: Option<Keep>,
+    /// Whether copies on another drive than the file that stays can go, where that is
+    /// not to be what the plan says.
+    pub across_drives: Option<bool>,
     pub sort: Sort,
 }
 
@@ -102,6 +110,20 @@ pub struct Sifted {
     /// Another number once a drive has come, gone or got another letter: the paths
     /// that were shown are not those of now.
     pub drives: u64,
+    /// The plan's volumes, as [`Row::File`] numbers them.
+    pub volumes: Vec<OnVolume>,
+}
+
+/// A volume of a plan as it stands now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OnVolume {
+    /// The [`Drive::id`](crate::Drive::id) it has where it is remembered.
+    pub drive: Option<String>,
+    /// Where it is mounted, or was.
+    pub at: String,
+    /// The name its user gave it, where it is there.
+    pub label: String,
+    pub away: bool,
 }
 
 /// What the user was shown and said yes to: [`Sifted::on`] and [`Sifted::drives`].
@@ -147,6 +169,9 @@ pub enum Row {
         stays: Option<Stays>,
         /// It cannot be switched on.
         locked: bool,
+        /// Which of the plan's volumes it is on, and whether that is not there.
+        volume: u32,
+        away: bool,
         /// It has a name elsewhere, or takes no space: nothing comes free by it.
         frees_nothing: bool,
     },
@@ -274,7 +299,10 @@ pub struct Preview {
     roots: Roots,
     /// How often one of them was found at another place.
     drives: u64,
+    volumes: Vec<OnVolume>,
     rules: Rules,
+    /// The user's Downloads folder, by its volume.
+    downloads: Option<(u32, PathBuf)>,
     shown: Vec<Shown>,
     /// Where a group is in `shown`.
     nth: Vec<u32>,
@@ -394,7 +422,9 @@ struct Face {
     /// Files with one number are names of one file.
     copy: u32,
     hidden: Option<Hidden>,
-    /// It is another name of the file that stays, or on another drive.
+    /// Its drive is not there.
+    away: bool,
+    /// It is another name of the file that stays, on another drive, or not there.
     locked: Option<Stays>,
     /// The plan proposes that it goes.
     proposed: bool,
@@ -416,6 +446,8 @@ struct Looked {
     planned: usize,
     /// Which one stays; it means nothing where no file is shown.
     kept: usize,
+    /// Copies on other drives can go too.
+    across: bool,
 }
 
 fn folder_of(path: &str) -> &Path {
@@ -477,12 +509,16 @@ impl Looked {
         self.kept = kept;
         let planned = self.planned;
         let (copy, volume) = (self.files[kept].copy, self.files[kept].file.place.volume);
+        let away = self.files[kept].away;
         for (i, f) in self.files.iter_mut().enumerate() {
             f.locked = if i == kept {
                 None
+            } else if away || f.away {
+                // Nobody can look whether the other one is still there.
+                Some(Stays::Away)
             } else if f.copy == copy {
                 Some(Stays::SameFile)
-            } else if f.file.place.volume != volume {
+            } else if f.file.place.volume != volume && !self.across {
                 Some(Stays::OtherDrive)
             } else {
                 None
@@ -510,7 +546,8 @@ impl Looked {
     /// Let another file stay. Where that one was to go, the one that stayed goes in
     /// its place.
     fn keep(&mut self, kept: usize) -> bool {
-        if kept == self.kept || self.files[kept].hidden.is_some() {
+        let new = &self.files[kept];
+        if kept == self.kept || new.hidden.is_some() || new.away {
             return false;
         }
         let was = self.files[kept].on && self.can(kept);
@@ -666,6 +703,7 @@ impl Preview {
             }
         };
         Ok(Preview {
+            volumes: Vec::new(),
             roots: roots_of(&plan.head),
             drives: 0,
             stay: Bits::new(files),
@@ -680,6 +718,11 @@ impl Preview {
             linked: Bits::new(files),
             kept: HashMap::new(),
             rules: Rules::default(),
+            downloads: plan
+                .head
+                .downloads
+                .as_ref()
+                .and_then(|p| Some((p.volume, p.below()?))),
             shown: Vec::new(),
             last: VecDeque::new(),
         })
@@ -708,7 +751,9 @@ impl Preview {
                 } else {
                     self.rules.hides(&now, folders)
                 };
+                let root = self.roots.get(file.place.volume as usize);
                 Face {
+                    away: root.is_none_or(Option::is_none),
                     copy: file.copy.unwrap_or(u32::MAX - i as u32),
                     hidden,
                     locked: None,
@@ -731,33 +776,62 @@ impl Preview {
             files,
             planned,
             kept: 0,
+            across: self.across(),
         };
-        let chosen = self.kept.get(&group).map_or(0, |k| *k as usize);
-        let kept = if l.files[chosen].hidden.is_none() {
-            chosen
-        } else {
-            let best = l.seen().min_by_key(|(_, f)| self.rank(f));
-            best.map_or(0, |(i, _)| i)
-        };
-        l.keeps(kept);
+        let own = self.kept.get(&group).map(|k| *k as usize);
+        let own = own.or((!self.another_rule()).then_some(0));
+        let own = own.filter(|i| l.files[*i].hidden.is_none() && !l.files[*i].away);
+        let kept = own.or_else(|| self.best(&l, &|_| true));
+        let kept = kept.or_else(|| Some(l.seen().next()?.0));
+        l.keeps(kept.unwrap_or(0));
         Ok(l)
     }
 
-    /// Which file stays where the plan's own choice is not to be seen: as the plan
-    /// chose it.
-    fn rank<'a>(&self, f: &'a Face) -> (u8, u64, usize, &'a str) {
-        let tier = match f.file.why {
-            Some(Stays::KeepIn) => 0,
-            Some(Stays::OtherDrive) => 2,
-            _ => 1,
+    fn across(&self) -> bool {
+        let own = self.head.across_drives;
+        self.rules.sift.across_drives.unwrap_or(own)
+    }
+
+    fn keep_by(&self) -> Keep {
+        self.rules.sift.keep.unwrap_or(self.head.keep)
+    }
+
+    /// Whether another file may stay than the one the plan chose.
+    fn another_rule(&self) -> bool {
+        self.keep_by() != self.head.keep
+    }
+
+    /// Which file stays of those that are shown, there and `inside`, as the plan would
+    /// have chosen it.
+    fn best(&self, l: &Looked, inside: &dyn Fn(&Face) -> bool) -> Option<usize> {
+        let keep = self.keep_by();
+        let name = |f: &Face| {
+            let name = f.now.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
         };
-        let time = match self.head.keep {
-            Keep::Shortest => 0,
-            Keep::Oldest => f.file.modified,
-            Keep::Newest => u64::MAX - f.file.modified,
+        let mut copied = match keep {
+            Keep::Original => named_as_copies(&l.files.iter().map(name).collect::<Vec<_>>()),
+            _ => Vec::new(),
         };
-        let shown = &f.file.place.shown;
-        (tier, time, shown.chars().count(), shown)
+        copied.resize(l.files.len(), false);
+        let rank = |(i, f): &(usize, &Face)| {
+            let tier = match f.file.why {
+                Some(Stays::KeepIn) => 0,
+                Some(Stays::OtherDrive) if !self.another_rule() && !l.across => 2,
+                _ => 1,
+            };
+            let place = &f.file.place;
+            let downloaded = self.downloads.as_ref().is_some_and(|(volume, folder)| {
+                *volume == place.volume && place.below().is_some_and(|b| b.starts_with(folder))
+            });
+            let time = f.file.modified;
+            (
+                tier,
+                keep.rank(downloaded, copied[*i], time, place.shown.clone()),
+            )
+        };
+        let all = l.seen().filter(|(_, f)| inside(f) && !f.away);
+        Some(all.min_by_key(rank)?.0)
     }
 
     fn read(&self, group: u32) -> Result<Vec<u8>, PlanError> {
@@ -852,6 +926,7 @@ impl Preview {
         let mut sum = Sifted {
             all: self.groups.len() as u64,
             drives: self.drives,
+            volumes: self.volumes.clone(),
             ..Sifted::default()
         };
         struct Part {
@@ -944,13 +1019,13 @@ impl Preview {
             }
             let files = l.seen().skip(skip.saturating_sub(1) as usize);
             for (i, f) in files.take(n - out.len()) {
-                let kept = i == l.kept;
+                let kept = i == l.kept && !f.away;
                 let left = if f.stay {
                     Some(Stays::KeepIn)
                 } else {
                     f.file.why.filter(|_| !f.proposed)
                 };
-                let left = left.filter(|_| !kept);
+                let left = left.filter(|_| !kept).or(f.away.then_some(Stays::Away));
                 out.push(Row::File {
                     group: s.group,
                     file: i as u32,
@@ -958,7 +1033,9 @@ impl Preview {
                     kept,
                     on: f.on && l.can(i),
                     stays: f.locked.or(left),
-                    locked: f.locked.is_some(),
+                    locked: f.locked.is_some() || f.away,
+                    volume: f.file.place.volume,
+                    away: f.away,
                     frees_nothing: f.file.frees == Some(0),
                 });
             }
@@ -1073,10 +1150,7 @@ impl Preview {
             Which::Folder { group, file, up } => {
                 let folder = self.path(group, file, Some(up))?;
                 let below = |f: &Face| f.now.starts_with(&folder);
-                let best = |l: &Looked| {
-                    let inside = l.seen().filter(|(_, f)| below(f));
-                    Some(inside.min_by_key(|(_, f)| self.rank(f))?.0)
-                };
+                let best = |l: &Looked| self.best(l, &below);
                 self.pass(self.shown_groups(|_| true), |mut l| {
                     let another = l.keep_all(&below, &best)?;
                     Some(Change::of(&l, another))
@@ -1131,6 +1205,8 @@ impl Preview {
             made: made.as_secs(),
             min_size: self.rules.sift.min_size.max(self.head.min_size),
             exclude: self.rules.sift.exclude.clone(),
+            keep: self.keep_by(),
+            across_drives: self.across(),
             ..self.head_now()
         };
         let mut out = Writer::new(file, 0)?;
@@ -1177,12 +1253,15 @@ impl Preview {
         }
         for group in groups {
             let l = self.looked(group)?;
-            let volume = l.files[l.kept].file.place.volume;
-            let root = match roots.get(volume as usize) {
+            let root = |f: &Face| match roots.get(f.file.place.volume as usize) {
                 Some(Ok(root)) => Ok(root),
                 Some(Err(why)) => Err(why.clone()),
                 None => Err(Why::NoSuchVolume),
             };
+            let kept = &l.files[l.kept];
+            let kept = root(kept)
+                .map_err(|_| Why::KeptDriveAway)
+                .and_then(|root| Ok((root, kept.file.seen(root).ok_or(Why::NoPath)?)));
             for (i, f) in l.on() {
                 if progress.cancelled() {
                     report.cancelled = true;
@@ -1191,14 +1270,15 @@ impl Preview {
                 let mut leave = |why: &Why| {
                     report.left.push(left(f.file.place.shown.clone(), why));
                 };
-                let seen = |f: &Face, root: &Path| f.file.seen(root).ok_or(Why::NoPath);
-                let both = root.clone().and_then(|root| {
-                    let kept = seen(&l.files[l.kept], root)?;
-                    Ok((root, kept, seen(f, root)?))
+                let both = kept.clone().and_then(|kept| {
+                    let root = root(f)?;
+                    Ok((kept, root, f.file.seen(root).ok_or(Why::NoPath)?))
                 });
                 match both {
-                    Ok((root, kept, copy)) => {
-                        let done = reclaim(root, &kept, &[copy], l.size, action, false);
+                    Ok(((kept_root, kept), root, copy)) => {
+                        let copies = [copy];
+                        let done =
+                            reclaim_across(kept_root, root, &kept, &copies, l.size, action, false);
                         done.left.iter().for_each(|l| leave(&l.reason));
                         if done.removed > 0 {
                             report.removed += 1;
@@ -1260,7 +1340,8 @@ impl Preview {
     /// The plan's first line as it would be written today.
     fn head_now(&self) -> PlanHead {
         let mut head = self.head.clone();
-        for place in head.roots.iter_mut().chain(&mut head.keep_in) {
+        let folders = head.roots.iter_mut().chain(&mut head.keep_in);
+        for place in folders.chain(&mut head.downloads) {
             let now = now_at(&self.roots, place);
             place.shown = now.to_string_lossy().into_owned();
         }
@@ -1286,7 +1367,17 @@ impl Preview {
         if now != self.roots {
             self.roots = now;
             self.drives += 1;
+        } else if !self.volumes.is_empty() {
+            return;
         }
+        let volumes = self.head.volumes.iter().zip(&self.roots);
+        let one = |(v, root): (&Volume, &Option<PathBuf>)| OnVolume {
+            drive: id_of(v),
+            at: root.as_deref().map_or_else(|| v.at.clone(), readable),
+            label: root.as_deref().map(label).unwrap_or_default(),
+            away: root.is_none(),
+        };
+        self.volumes = volumes.map(one).collect();
     }
 
     /// Show what `sift` lets through, and say whether that is still what the user

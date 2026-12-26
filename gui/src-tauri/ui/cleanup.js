@@ -130,7 +130,7 @@ function dupesFollow() {
 function foundIt(j, found) {
   j.found = found;
   j.notEntered = found.not_entered;
-  j.choose = { sort: "saves" };
+  j.choose = { sort: "saves", asPlanned: j.kind === "plan", across: found.across_drives };
   j.outcome = null;
   j.sifted = null;
 }
@@ -147,11 +147,12 @@ function dupesView(j) {
   const preview = Boolean(j.preview);
   const wrap = el("div", { class: "dupview" });
   const head = el("div", { class: "viewhead" });
+  const all = j.kind === "everywhere";
   if (preview && j.kind !== "plan") {
     head.append(el("button", { type: "button", class: "small", onclick: () => { j.preview = false; renderMain(); } }, `← ${t("back")}`));
   }
   const title = j.kind === "plan" ? `📋 ${t("planOf")} ${fmtDate(j.found.made)} — ${j.found.roots.join(", ")}`
-    : preview ? `🧹 ${t("cleanUpIn")} ${j.root}` : `👯 ${t("dupesIn")} ${j.root}`;
+    : preview ? `🧹 ${all ? t("cleanUp") : `${t("cleanUpIn")} ${j.root}`}` : `👯 ${all ? t("dupesEverywhere") : `${t("dupesIn")} ${j.root}`}`;
   head.append(el("div", { class: "crumbs" }, el("span", { class: "crumb cur", text: title })), el("span", { class: "grow" }));
   if (preview) head.append(el("button", { type: "button", class: "small", onclick: () => savePlan(j) }, `💾 ${t("savePlan")}`));
   else head.append(el("button", { type: "button", class: "small", onclick: () => rescan(j) }, `↻ ${t("rescan")}`));
@@ -174,20 +175,26 @@ function dupesView(j) {
       numberInput(settings.min_mb, 0, 1_000_000, (v) => { settings.min_mb = v ?? 0; saveSettings(); }), " MB"),
     el("label", { class: "inlabel" }, `${t("sort")} `,
       selectInput(j.choose.sort, [["saves", t("sortWasted")], ["size", t("sortSize")], ["files", t("sortCount")]], (sort) => choose({ sort }))),
+    preview && j.shown?.volumes?.length > 1 ? acrossSwitch(j, choose) : null,
     el("span", { class: "grow" }),
     preview ? null : el("button", { type: "button", class: "primary", id: "btn-clean", onclick: () => { j.preview = true; renderMain(); } }, `🧹 ${t("cleanUp")}`));
   wrap.append(bar);
   const chips = el("div", { class: "chips" });
   wrap.append(chips);
 
-  const sets = !preview && j.dupTab === "sets";
+  const tabs = [["groups", t(all ? "tabProven" : "tabGroups")], ["sets", t("tabFolderSets")]];
+  if (all) {
+    tabs.push(["likely", `${t("tabLikely")} (${num(j.found.likely.groups)})`], ["same_size", `${t("tabSameSize")} (${num(j.found.same_size.groups)})`]);
+  }
+  const tab = preview ? "groups" : tabs.find(([id]) => id === j.dupTab)?.[0] || "groups";
+  const sets = tab === "sets", alike = tab === "likely" || tab === "same_size";
   if (!preview) {
-    wrap.append(el("div", { class: "tabs" }, [["groups", t("tabGroups")], ["sets", t("tabFolderSets")]].map(([id, label]) =>
-      el("button", { type: "button", class: `tab${(id === "sets") === sets ? " on" : ""}`, onclick: () => { j.dupTab = id; renderMain(); } }, label))));
+    wrap.append(el("div", { class: "tabs" }, tabs.map(([id, label]) =>
+      el("button", { type: "button", class: `tab${id === tab ? " on" : ""}`, onclick: () => { j.dupTab = id; renderMain(); } }, label))));
   }
   const body = el("div", { class: "card duplist" });
   wrap.append(body);
-  const list = sets ? null : rowList((from, n) => invoke("dupe_rows", { job: j.id, from, n }), (row) => dupeRow(j, row, preview));
+  const list = sets || alike ? null : rowList((from, n) => invoke("dupe_rows", { job: j.id, from, n }), (row) => dupeRow(j, row, preview));
   const empty = el("div", { class: "ok pad" });
   if (list) body.append(list.node, empty);
 
@@ -225,6 +232,7 @@ function dupesView(j) {
     if (preview) countOn();
     empty.textContent = s.rows ? "" : s.all ? t("noneShown") : t("noDupes");
     if (list) list.reset(s.rows, top);
+    else if (alike) requestAnimationFrame(() => alikeList(j, body, tab));
     else folderSetsTable(j, body, choose);
   }
   dupUi = {
@@ -246,6 +254,14 @@ function dupesView(j) {
   return wrap;
 }
 
+// Copies on another drive than the file that stays may be a backup: they go only
+// where that is switched on here.
+function acrossSwitch(j, choose) {
+  const box = el("input", { type: "checkbox", id: "across", onchange: (e) => choose({ across: e.target.checked }) });
+  box.checked = Boolean(j.choose.across);
+  return el("label", { class: "inlabel", title: t("acrossD") }, box, ` ${t("across")}`);
+}
+
 // What has to be said of the result, a line each.
 function dupeNotes(j, preview) {
   const out = [];
@@ -253,9 +269,11 @@ function dupeNotes(j, preview) {
   if (j.outcome) out.push(outcomeBox(j.outcome, () => { j.outcome = null; dupUi?.refresh(false); }));
   if (j.siftError) say(`⚠ ${j.siftError}`, false);
   if (j.found.broken_off) say(`⚠ ${t("brokenOff")}`, false);
+  for (const why of j.found.unreadable || []) say(`⚠ ${why}. ${t("scanAgain")}`, false);
   const leftOut = notEnteredNote(j.notEntered);
   if (leftOut) out.push(leftOut);
   const s = j.shown;
+  if (preview && j.choose.across && s?.volumes?.length > 1) say(`⚠ ${t("acrossSay")}`, false);
   if (s?.ignored) {
     say(`🙈 ${t("ignoredSay")(filesOf(s.ignored), s.ignored_like)} `, true,
       el("button", { type: "button", class: "link-btn", onclick: () => openSettings("ignore") }, t("ignoreShow")));
@@ -264,7 +282,7 @@ function dupeNotes(j, preview) {
     say(`⛔ ${t("excludedSay")(filesOf(s.excluded))} `, true,
       el("button", { type: "button", class: "link-btn", onclick: () => openSettings("excludes") }, t("excludedShow")));
   }
-  out.push(el("div", { class: "muted", text: t(preview ? "previewHint" : "dupHint") }));
+  out.push(el("div", { class: "muted", text: preview ? t("previewHint") : j.kind === "everywhere" ? `${t("everywhereHint")} ${t("onlyAlike")}` : t("dupHint") }));
   return out;
 }
 
@@ -311,9 +329,12 @@ function dupeRow(j, r, preview) {
       el("span", { class: "waste", text: `${human(r.saves)} ${t("reclaimable")}` }));
   }
   const at = { group: r.group, file: r.file };
-  const why = r.stays ? t(`stays_${r.stays}`) : r.frees_nothing && !r.kept ? t("freesNothing") : "";
+  const why = r.stays && !r.away ? t(`stays_${r.stays}`) : r.frees_nothing && !r.kept ? t("freesNothing") : "";
+  const volumes = j.shown?.volumes || [];
+  const drive = r.away || volumes.length > 1 ? driveTag(volumes[r.volume]) : null;
+  const away = r.away ? " away" : "";
   if (!preview) {
-    return el("div", { class: `drow dfile${r.kept ? " kept" : ""}` }, el("span", { class: "dsw" }), pathCell(r.path),
+    return el("div", { class: `drow dfile${r.kept ? " kept" : ""}${away}` }, el("span", { class: "dsw" }), pathCell(r.path), drive,
       why ? el("span", { class: "muted why", text: why }) : null);
   }
   const box = el("input", {
@@ -322,14 +343,14 @@ function dupeRow(j, r, preview) {
   });
   box.checked = r.on;
   const keep = el("input", {
-    type: "radio", title: t("keepThis"), "aria-label": `${t("keepThis")}: ${r.path}`, "data-key": `k${r.group}-${r.file}`,
+    type: "radio", disabled: r.away, title: t(r.away ? "stays_away" : "keepThis"), "aria-label": `${t("keepThis")}: ${r.path}`, "data-key": `k${r.group}-${r.file}`,
     onchange: () => letStay(j, { file: at }),
   });
   keep.checked = r.kept;
-  return el("div", { class: `drow dfile${r.kept ? " kept" : r.on ? " on" : ""}`, oncontextmenu: (e) => { e.preventDefault(); fileMenu(j, r); } },
+  return el("div", { class: `drow dfile${r.kept ? " kept" : r.on ? " on" : ""}${away}`, oncontextmenu: (e) => { e.preventDefault(); fileMenu(j, r); } },
     el("span", { class: "dsw" }, box),
     el("label", { class: "dkeep" }, keep, el("span", { text: r.kept ? t("stays") : "" })),
-    pathCell(r.path),
+    pathCell(r.path), drive,
     why ? el("span", { class: "muted why", text: why }) : null,
     r.on ? el("span", { class: "going", text: t("goes") }) : null,
     el("button", { type: "button", class: "del more", title: t("moreActions"), "aria-label": t("moreActions"), "data-key": `m${r.group}-${r.file}`, onclick: () => fileMenu(j, r) }, "⋯"));

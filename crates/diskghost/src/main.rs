@@ -13,13 +13,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use diskghost_core::{
     diff, du, find_duplicates_cached, format_timestamp, held_left_out, human_delta, human_size,
     phase, reclaim, remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport,
-    HashCache, HeldLeftOut, Kind, LeftOut, NotEntered, Options, Progress, Query, Reason,
-    ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot,
-    HASH_SAVE_INTERVAL,
+    HashCache, HeldLeftOut, Hit, Kept, Kind, LeftOut, NotEntered, Options, Originals, Progress,
+    Query, Reason, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree,
+    Seen, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
 mod cleanup;
+mod drives;
 mod ignore;
 
 /// Run `job` with a `Progress`, printing a live line to stderr while it works
@@ -120,6 +121,10 @@ enum Command {
         /// a line how much that is.
         #[arg(long)]
         hide_held: bool,
+        /// Remember the files of this drive, for `find --everywhere` and `dupes
+        /// --everywhere`: also when it is not there (see `diskghost drives`).
+        #[arg(long)]
+        remember: bool,
     },
     /// Compare two snapshots saved with `scan --save`.
     Diff {
@@ -134,7 +139,8 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
-    /// Find files and folders by name, on the disk or in a saved snapshot.
+    /// Find files and folders by name, on the disk, in a saved snapshot or on all
+    /// drives that are remembered.
     Find {
         /// A part of the name, or a glob the whole name has to match
         /// (`*.iso`, `setup-?.exe`). With a separator in it (`src/*.rs`) it is
@@ -153,6 +159,16 @@ enum Command {
             ]
         )]
         snapshot: Option<PathBuf>,
+        /// Search all drives that are remembered instead, also those that are not
+        /// there. No drive is read (see `diskghost drives`).
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "path", "snapshot", "max_depth", "follow_symlinks", "threads", "mft",
+                "network", "one_file_system"
+            ]
+        )]
+        everywhere: bool,
         /// With --in: only below this folder of the snapshot.
         #[arg(long, value_name = "DIR", requires = "snapshot")]
         at: Option<PathBuf>,
@@ -191,13 +207,30 @@ enum Command {
     /// Find duplicate (byte-identical) files; optionally reclaim their space.
     Dupes {
         /// Directory to scan.
-        path: PathBuf,
+        #[arg(required_unless_present = "everywhere")]
+        path: Option<PathBuf>,
+        /// Search all drives that are remembered instead, also those that are not
+        /// there (see `diskghost drives`). Of those only what was read before is
+        /// known: copies are proven, likely, or of the same size alone.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "path", "reclaim", "apply", "remember", "max_depth", "follow_symlinks",
+                "mft", "network", "one_file_system"
+            ]
+        )]
+        everywhere: bool,
+        /// Remember the files of this drive and what was read of them, for later
+        /// searches with --everywhere.
+        #[arg(long)]
+        remember: bool,
         /// Ignore files smaller than this many megabytes.
         #[arg(long, default_value_t = 1)]
         min_mb: u64,
         #[command(flatten)]
         walk: WalkArgs,
-        /// Reclaim redundant copies (one file per group is always kept).
+        /// Reclaim redundant copies. One file per group is always kept: the likely
+        /// original, as with `plan --keep original`.
         /// Nothing is changed unless you also pass --apply.
         #[arg(long, value_enum)]
         reclaim: Option<ReclaimArg>,
@@ -225,6 +258,9 @@ enum Command {
     Undo(cleanup::UndoArgs),
     /// List what waits in holding folders, or empty them for good.
     Held(cleanup::HeldArgs),
+    /// The drives that are remembered, or forget one: their files are found also when
+    /// they are not there.
+    Drives(drives::DrivesArgs),
     /// Your ignore list: files, folders and patterns that `dupes` and `plan` leave
     /// out and `apply` leaves alone. Empty until you put something on it.
     Ignore(ignore::IgnoreArgs),
@@ -321,6 +357,7 @@ fn main() -> ExitCode {
             save,
             since,
             hide_held,
+            remember,
         } => {
             if !path.is_dir() {
                 eprintln!("error: not a directory: {}", path.display());
@@ -343,8 +380,22 @@ fn main() -> ExitCode {
                 None => None,
             };
             let started = std::time::Instant::now();
-            let tree = with_progress(|p| ScanTree::build(&path, &opts, p));
+            let mut recorded = None;
+            let tree = with_progress(|p| {
+                if remember {
+                    p.record();
+                    recorded = Some(p.clone());
+                }
+                ScanTree::build(&path, &opts, p)
+            });
             let elapsed = started.elapsed();
+            let remembered = match recorded.map(|p| drives::keep(&p, None)).transpose() {
+                Ok(kept) => kept.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let report = tree.root_report(top);
             let snapshot = (old.is_some() || save.is_some()).then(|| Snapshot::capture(&tree));
             let changes = match (&old, &snapshot) {
@@ -380,10 +431,12 @@ fn main() -> ExitCode {
                     engine: tree.engine(),
                     mft_fallback: tree.mft_fallback(),
                     snapshot_saved: saved,
+                    remembered: &remembered,
                 };
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 print_scan(&report, held.as_ref(), walk.max_depth);
+                drives::print_kept(&remembered);
                 if let Some(d) = &changes {
                     println!();
                     print_diff(d);
@@ -429,6 +482,7 @@ fn main() -> ExitCode {
             pattern,
             path,
             snapshot,
+            everywhere,
             at,
             ending,
             files,
@@ -452,6 +506,9 @@ fn main() -> ExitCode {
                 exclude: walk.exclude.clone(),
                 top,
             };
+            if everywhere {
+                return drives::find(&query, cli.json);
+            }
             let started = std::time::Instant::now();
             let mut tree = None;
             let found = if let Some(file) = &snapshot {
@@ -505,6 +562,8 @@ fn main() -> ExitCode {
         }
         Command::Dupes {
             path,
+            everywhere,
+            remember,
             min_mb,
             walk,
             reclaim: reclaim_arg,
@@ -512,7 +571,8 @@ fn main() -> ExitCode {
             cache,
             no_ignore,
         } => {
-            if !path.is_dir() {
+            let path = path.unwrap_or_default();
+            if !everywhere && !path.is_dir() {
                 eprintln!("error: not a directory: {}", path.display());
                 return ExitCode::FAILURE;
             }
@@ -526,9 +586,22 @@ fn main() -> ExitCode {
                 ignore,
                 ..walk.to_options()
             };
+            if everywhere {
+                let wanted = drives::Wanted {
+                    min_size: min_mb.saturating_mul(1024 * 1024),
+                    walk: opts,
+                    cache,
+                };
+                return drives::dupes(wanted, cli.json);
+            }
             let hashes = cache.as_deref().map(HashCache::load).unwrap_or_default();
             let (mut not_entered, mut ignored) = (Vec::new(), None);
+            let mut recorded = None;
             let groups = with_progress(|p| {
+                if remember {
+                    p.record();
+                    recorded = Some(p.clone());
+                }
                 let min = min_mb * 1024 * 1024;
                 let search = || find_duplicates_cached(&path, min, &opts, p, &hashes);
                 let groups = match &cache {
@@ -538,6 +611,14 @@ fn main() -> ExitCode {
                 (not_entered, ignored) = (p.not_entered(), p.ignored());
                 groups
             });
+            let kept = recorded.map(|p| drives::keep(&p, Some(&hashes)));
+            let remembered = match kept.transpose() {
+                Ok(kept) => kept.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             // With --json, warnings go into the output instead of stderr.
             let mut warnings = Vec::new();
             if let Some(file) = &cache {
@@ -554,6 +635,7 @@ fn main() -> ExitCode {
                 print_dupes(&groups);
                 print_not_entered(&not_entered);
                 ignore::print_left_out(ignored.as_ref());
+                drives::print_kept(&remembered);
             }
             let reclaimed = reclaim_arg.map(|arg| run_reclaim(&path, &groups, arg.into(), !apply));
             if cli.json {
@@ -562,6 +644,7 @@ fn main() -> ExitCode {
                     reclaim: reclaimed.as_ref(),
                     not_entered: &not_entered,
                     ignored: ignored.as_ref(),
+                    remembered: &remembered,
                     warnings,
                 };
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -598,6 +681,7 @@ fn main() -> ExitCode {
         Command::Apply(args) => return cleanup::apply(args, cli.json),
         Command::Undo(args) => return cleanup::undo(args, cli.json),
         Command::Held(args) => return cleanup::held(args, cli.json),
+        Command::Drives(args) => return drives::run(args, cli.json),
         Command::Ignore(args) => return ignore::run(args, cli.json),
         Command::Rm { path, trash, apply } => {
             if !path.exists() {
@@ -657,6 +741,9 @@ struct ScanOutput<'a> {
     /// Where `--save` wrote the snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_saved: Option<&'a Path>,
+    /// The drives whose files are remembered now, or why not (`--remember`).
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    remembered: &'a [Kept],
 }
 
 /// `find --json` output: the report's fields at the top level, plus how the disk
@@ -689,6 +776,9 @@ struct DupesOutput<'a> {
     /// What the ignore list left out: how many folders and files, and one of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     ignored: Option<&'a LeftOut>,
+    /// The drives whose files are remembered now, or why not (`--remember`).
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    remembered: &'a [Kept],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -910,6 +1000,16 @@ fn print_scan(r: &ScanReport, held: Option<&HeldLeftOut>, max_depth: Option<usiz
     }
 }
 
+fn hit_line(h: &Hit) -> String {
+    // A folder is told from a file by the separator after its name.
+    let end = if h.kind == Kind::Dir {
+        std::path::MAIN_SEPARATOR_STR
+    } else {
+        ""
+    };
+    format!("  {:>10}  {}{end}", human_size(h.size), h.path.display())
+}
+
 fn print_find(r: &FindReport, skipped: u64) {
     let when = r.taken_at.map_or(String::new(), |t| {
         format!(" (snapshot of {})", format_timestamp(t))
@@ -941,13 +1041,7 @@ fn print_find(r: &FindReport, skipped: u64) {
         println!();
     }
     for h in &r.hits {
-        // A folder is told from a file by the separator after its name.
-        let end = if h.kind == Kind::Dir {
-            std::path::MAIN_SEPARATOR_STR
-        } else {
-            ""
-        };
-        println!("  {:>10}  {}{end}", human_size(h.size), h.path.display());
+        println!("{}", hit_line(h));
     }
     if r.not_listed > 0 {
         println!("  … and {} more (--top lists more)", r.not_listed);
@@ -998,7 +1092,7 @@ fn print_dupes(groups: &[DupGroup]) {
     }
 }
 
-/// Reclaim space across all groups, keeping the first file of each group.
+/// Reclaim space across all groups, keeping the likely original of each.
 fn run_reclaim(
     root: &Path,
     groups: &[DupGroup],
@@ -1012,12 +1106,15 @@ fn run_reclaim(
         left: Vec::new(),
         dry_run,
     };
+    let originals = Originals::below(root);
     for g in groups {
         if g.files.len() < 2 {
             continue;
         }
-        let copies: Vec<Seen> = (1..g.files.len()).map(|i| g.seen(i)).collect();
-        let report = reclaim(root, &g.seen(0), &copies, g.size, action, dry_run);
+        let kept = originals.of(&g.files);
+        let copies = (0..g.files.len()).filter(|i| *i != kept);
+        let copies: Vec<Seen> = copies.map(|i| g.seen(i)).collect();
+        let report = reclaim(root, &g.seen(kept), &copies, g.size, action, dry_run);
         total.removed += report.removed;
         total.reclaimed += report.reclaimed;
         total.errors.extend(report.errors);

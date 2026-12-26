@@ -49,6 +49,8 @@ pub enum Why {
     KeptInUse,
     /// What the system says of the file that was to stay.
     KeptSystem(String),
+    /// The drive of the file that was to stay is not there.
+    KeptDriveAway,
     /// It is the kept file under another name: nothing to win.
     SameFile,
     /// The kept file went away with it: one file at two paths. It was put back.
@@ -111,6 +113,7 @@ impl std::fmt::Display for Why {
             Why::Different => "is not equal to the file to keep",
             Why::PlaceTaken => "something is in its place",
             Why::NoSafeMove => "this file system cannot move a file without replacing another",
+            Why::KeptDriveAway => "the drive of the file to keep is not there",
             Why::OtherDrive => "is on another drive than the file to keep",
             Why::InUse => "is open in another program",
             Why::ThrownAway => "is in a trash or a holding folder, or the file to keep is",
@@ -175,6 +178,7 @@ impl Why {
                 | Why::KeptInTheCloud
                 | Why::KeptInUse
                 | Why::KeptSystem(_)
+                | Why::KeptDriveAway
         )
     }
 }
@@ -276,7 +280,9 @@ pub struct Seen {
 }
 
 /// The cheap look at both, before anything: what the kept one is, and the copy.
+/// `kept_root` and `root`: the folders each of them is looked for in.
 pub(crate) fn look_at_both(
+    kept_root: &Path,
     root: &Path,
     kept: &Seen,
     copy: &Seen,
@@ -296,7 +302,7 @@ pub(crate) fn look_at_both(
     if behind_a_link(root, &copy.path) {
         return Err(Why::BehindALink);
     }
-    if behind_a_link(root, &kept.path) {
+    if behind_a_link(kept_root, &kept.path) {
         return Err(Why::KeptBehindALink);
     }
     Ok((kept_now, copy_now))

@@ -22,7 +22,7 @@ use crate::{blocking, data_dir, forget_paths, AppState, Running, WalkOpts};
 
 type Shared = Arc<Mutex<Preview>>;
 
-fn text(e: impl std::fmt::Display) -> String {
+pub(crate) fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
@@ -60,12 +60,14 @@ pub struct Found {
     not_entered: Vec<NotEntered>,
     /// Entries that could not be read.
     skipped: u64,
+    /// Copies on other drives than the file that stays are proposed too.
+    across_drives: bool,
     /// The search was broken off: the largest savings it had found are there.
     broken_off: bool,
 }
 
 /// Files of a search and of what is carried out lie here while they are needed.
-fn scratch(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn scratch(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = data_dir(app)?.join("searches");
     std::fs::create_dir_all(&dir).map_err(text)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -87,7 +89,7 @@ pub fn sweep(app: &tauri::AppHandle) {
 }
 
 /// A file that goes when this does. An open one can still be read.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -95,7 +97,11 @@ impl Drop for Scratch {
     }
 }
 
-fn keep_preview(app: &tauri::AppHandle, job: u64, preview: Preview) -> Result<(), String> {
+pub(crate) fn keep_preview(
+    app: &tauri::AppHandle,
+    job: u64,
+    preview: Preview,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     let mut previews = state.previews.lock().map_err(text)?;
     previews.insert(job, Arc::new(Mutex::new(preview)));
@@ -103,7 +109,7 @@ fn keep_preview(app: &tauri::AppHandle, job: u64, preview: Preview) -> Result<()
 }
 
 /// The hashes of earlier searches, read at the first one.
-fn hashes(app: &tauri::AppHandle, file: &Path) -> Result<Arc<HashCache>, String> {
+pub(crate) fn hashes(app: &tauri::AppHandle, file: &Path) -> Result<Arc<HashCache>, String> {
     let state = app.state::<AppState>();
     let mut slot = state.hashes.lock().map_err(text)?;
     let hashes = slot.get_or_insert_with(|| Arc::new(HashCache::load(file)));
@@ -137,13 +143,14 @@ pub async fn find_dupes(
             ..PlanOptions::default()
         };
         let file = Scratch(scratch(&app)?);
+        if opts.remember {
+            running.progress.record();
+        }
         let written = cache.saving_while(&memory, HASH_SAVE_INTERVAL, || {
             write_plan(&[root], &file.0, &plan, &running.progress, Some(&cache))
         });
+        crate::remembered::keep_with(&app, &running.progress, cache, memory);
         drop(running);
-        std::thread::spawn(move || {
-            let _ = cache.save_if_changed(&memory);
-        });
         let written = written.map_err(text)?;
         let preview = Preview::open(&file.0, true).map_err(text)?;
         let found = Found {
@@ -157,12 +164,13 @@ pub async fn find_dupes(
     .await
 }
 
-fn found(preview: &Preview) -> Found {
+pub(crate) fn found(preview: &Preview) -> Found {
     Found {
         roots: preview.searched(),
         made: preview.head.made,
         not_entered: Vec::new(),
         skipped: 0,
+        across_drives: preview.head.across_drives,
         broken_off: !preview.whole,
     }
 }

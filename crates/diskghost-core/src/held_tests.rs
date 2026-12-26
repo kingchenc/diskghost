@@ -1564,3 +1564,191 @@ fn as_root_a_holding_folder_another_user_has_is_refused() {
     assert_eq!(tree(&c.root()), c.before);
     c.done();
 }
+
+/// Two folders that are drives of their own, with copies on both.
+struct TwoDrives {
+    d: PathBuf,
+    one: PathBuf,
+    two: PathBuf,
+    plan: PathBuf,
+    data: PathBuf,
+    before: Tree,
+}
+
+impl TwoDrives {
+    fn new(label: &str) -> TwoDrives {
+        let d = tmpdir(&format!("across-{label}"));
+        let (one, two) = (d.join("one"), d.join("two"));
+        put(&one.join("a"), &[1; 9_000], 1);
+        put(&two.join("backup/of a"), &[1; 9_000], 2);
+        put(&two.join("backup/of a too"), &[1; 9_000], 3);
+        put(&one.join("long name of b"), &[2; 5_000], 4);
+        put(&two.join("b"), &[2; 5_000], 5);
+        crate::volume::DRIVES.set(vec![one.clone(), two.clone()]);
+        TwoDrives {
+            before: tree(&d),
+            plan: d.join("plan.jsonl"),
+            data: d.join("data"),
+            one,
+            two,
+            d,
+        }
+    }
+
+    fn plan(&self, across_drives: bool) -> crate::PlanSummary {
+        let _ = std::fs::remove_file(&self.plan);
+        let opts = PlanOptions {
+            across_drives,
+            ..Default::default()
+        };
+        let roots = [self.one.clone(), self.two.clone()];
+        write_plan(&roots, &self.plan, &opts, &Progress::default(), None).unwrap()
+    }
+
+    fn apply(&self) -> ApplyReport {
+        let opts = HoldOptions {
+            data: self.data.clone(),
+            ..HoldOptions::default()
+        };
+        apply_plan(&self.plan, &opts, &Progress::default()).unwrap()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let all = tree(&self.d).into_keys();
+        let held = |n: &String| n.contains(HELD_DIR);
+        all.filter(|n| !held(n) && (n.starts_with("one/") || n.starts_with("two/")))
+            .collect()
+    }
+
+    /// As the drive is known by the folder it is, without that it is not there.
+    fn without<T>(&self, drive: &Path, f: impl FnOnce() -> T) -> T {
+        let away = drive.with_extension("away");
+        std::fs::rename(drive, &away).unwrap();
+        let done = f();
+        std::fs::rename(&away, drive).unwrap();
+        done
+    }
+
+    fn done(self) {
+        crate::volume::DRIVES.take();
+        std::fs::remove_dir_all(&self.d).ok();
+    }
+}
+
+fn reasons(left: &[Left]) -> Vec<Why> {
+    left.iter().map(|l| l.reason.clone()).collect()
+}
+
+#[test]
+fn a_plan_over_two_drives_is_carried_out_undone_and_emptied() {
+    let c = TwoDrives::new("whole");
+    // Not asked for, the copies on the other drive are named, and stay.
+    let sum = c.plan(false);
+    assert_eq!((sum.remove, sum.other_drive), (0, 3));
+    assert_eq!(c.apply().moved, 0);
+    let sum = c.plan(true);
+    assert_eq!((sum.groups, sum.remove, sum.other_drive), (2, 3, 0));
+    let done = c.apply();
+    assert_eq!((done.moved, done.left.len(), done.held.len()), (3, 0, 2));
+    assert_eq!(c.names(), ["one/a", "two/b"]);
+    let back = undo(Some(&done.plan), None, &c.data, &Progress::default()).unwrap();
+    assert_eq!((back.returned, back.left.len()), (3, 0));
+    let mut now = tree(&c.d);
+    now.retain(|name, _| c.before.contains_key(name));
+    assert_eq!(now, c.before);
+
+    c.plan(true);
+    c.apply();
+    // The file that stays is on a drive that is not there by now: nothing is deleted
+    // on the ground of it.
+    let empty = || empty_held(None, &c.data, false, &Progress::default()).unwrap();
+    let kept_away = c.without(&c.one, empty);
+    assert_eq!(kept_away.deleted, 0);
+    let mut why = reasons(&kept_away.left);
+    why.sort_by_key(|w| format!("{w:?}"));
+    // The holding folder of that drive is not there either.
+    let away = Why::KeptDriveAway;
+    assert_eq!(why, [away.clone(), away, Why::NoSuchVolume]);
+    // It is there and another one: the same.
+    put(&c.one.join("a"), &[7; 9_000], 1);
+    let done = empty();
+    assert_eq!(
+        (done.deleted, reasons(&done.left)),
+        (1, vec![Why::Different; 2])
+    );
+    put(&c.one.join("a"), &[1; 9_000], 1);
+    let done = empty();
+    assert_eq!((done.deleted, done.left.len()), (2, 0));
+    assert_eq!(c.names(), ["one/a", "two/b"]);
+    c.done();
+}
+
+/// Between the plan and the yes a drive went, or the file that stays did.
+#[test]
+fn nothing_goes_for_a_file_on_a_drive_that_is_not_there() {
+    let c = TwoDrives::new("away");
+    c.plan(true);
+    let before = c.names();
+    let done = c.without(&c.one, || c.apply());
+    assert_eq!(done.moved, 0);
+    let mut why = reasons(&done.left);
+    why.sort_by_key(|w| format!("{w:?}"));
+    let away = Why::KeptDriveAway;
+    assert_eq!(why, [away.clone(), away, Why::NoSuchVolume]);
+    assert_eq!(c.names(), before);
+    std::fs::remove_file(c.one.join("a")).unwrap();
+    let done = c.apply();
+    assert_eq!(
+        (done.moved, reasons(&done.left)),
+        (1, vec![Why::KeptGone; 2])
+    );
+
+    // A plan that does not say it goes over drives does not.
+    put(&c.one.join("b here"), &[2; 5_000], 4);
+    c.plan(true);
+    let text = std::fs::read_to_string(&c.plan).unwrap();
+    std::fs::write(&c.plan, text.replace(",\"across_drives\":true", "")).unwrap();
+    let done = c.apply();
+    // The copy beside its own kept file goes, the other one stays.
+    assert_eq!(
+        (done.moved, reasons(&done.left)),
+        (1, vec![Why::OtherDrive])
+    );
+    c.done();
+}
+
+/// The app's way: looked at first, the switch for other drives off, then on.
+#[test]
+fn the_preview_lets_copies_on_other_drives_go_where_that_is_switched_on() {
+    use crate::{On, Preview, ReclaimAction, Sift, Which};
+    let c = TwoDrives::new("preview");
+    c.plan(false);
+    let mut p = Preview::open(&c.plan, false).unwrap();
+    let sift = |across| Sift {
+        across_drives: across,
+        ..Sift::default()
+    };
+    let sum = p.sift(sift(None)).unwrap();
+    assert_eq!((sum.files, sum.saves, sum.volumes.len()), (5, 0, 2));
+    assert_eq!(p.switch(Which::All, true).unwrap(), On::default());
+    let sum = p.sift(sift(Some(true))).unwrap();
+    assert!(sum.saves >= 23_000 && sum.on.files == 0);
+    let on = p.switch(Which::All, true).unwrap();
+    assert_eq!((on.files, on.saves), (3, sum.saves));
+    // Off again nothing of it goes.
+    assert_eq!(p.sift(sift(Some(false))).unwrap().on.files, 0);
+    p.sift(sift(Some(true))).unwrap();
+    let new = c.d.join("chosen.jsonl");
+    p.write(&new).unwrap();
+    assert!(Plan::open(&new).unwrap().head.across_drives);
+    let gone = c.without(&c.one, || {
+        p.reclaim(ReclaimAction::Delete, &Progress::default())
+    });
+    assert!(gone.is_err());
+    let done = p
+        .reclaim(ReclaimAction::Delete, &Progress::default())
+        .unwrap();
+    assert_eq!((done.removed, done.left.len()), (3, 0));
+    assert_eq!(c.names(), ["one/a", "two/b"]);
+    c.done();
+}

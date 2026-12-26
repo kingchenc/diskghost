@@ -214,11 +214,13 @@
     version: SETTINGS_VERSION,
     top: 50, // folders / files listed per view
     min_mb: 1, // smaller duplicates are not shown
+    keep_copy: "original", // which copy stays, where no other one is chosen
     max_depth: null,
     follow_symlinks: false,
     trash: true, // delete -> Recycle Bin
     parallel: 4, // scans running at once; the rest wait in the queue
     engine: "fast", // "fast" (SSD/NVMe, many threads) | "gentle" (HDD / background)
+    remember: true, // keep the files of scanned drives for searches over all of them
     hide_held: false, // leave holding folders out of scans
     keep_snapshots: 10, // snapshots kept per scanned folder
     presets: [], // enabled exclude template ids
@@ -240,9 +242,11 @@
     // Before version 2 at most 2 scans ran at once; that default is gone.
     if (saved.version >= 2) s.parallel = int(saved.parallel, 1, 8, s.parallel);
     s.keep_snapshots = int(saved.keep_snapshots, 1, 100, s.keep_snapshots);
+    if (["original", "shortest", "oldest", "newest"].includes(saved.keep_copy)) s.keep_copy = saved.keep_copy;
     if (["fast", "gentle", "mft"].includes(saved.engine)) s.engine = saved.engine;
     if (typeof saved.follow_symlinks === "boolean") s.follow_symlinks = saved.follow_symlinks;
     if (typeof saved.trash === "boolean") s.trash = saved.trash;
+    if (typeof saved.remember === "boolean") s.remember = saved.remember;
     if (typeof saved.hide_held === "boolean") s.hide_held = saved.hide_held;
     const ids = new Set(EXCLUDE_PRESETS.map((p) => p.id));
     if (Array.isArray(saved.presets)) s.presets = saved.presets.filter((id) => ids.has(id));
@@ -334,6 +338,10 @@
       text: choose.text || "",
       endings: endingsOf(choose.cat),
       folders_of: choose.folders?.group ?? null,
+      // A plan that was opened has its own rule.
+      keep: choose.asPlanned ? null : s.keep_copy,
+      // Copies on another drive may be a backup: off until it is switched on.
+      across_drives: Boolean(choose.across),
       sort: choose.sort || "saves",
     };
   }

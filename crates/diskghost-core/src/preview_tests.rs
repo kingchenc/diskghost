@@ -460,6 +460,60 @@ fn a_file_with_several_names_frees_its_space_with_the_last_of_them() {
     c.done();
 }
 
+#[test]
+fn another_rule_works_on_the_plan_at_once() {
+    let c = Case::empty("rule");
+    for (name, secs) in [
+        ("got/b.jpg", 3),
+        ("far/away/b.jpg", 2),
+        ("far/b (1).jpg", 1),
+    ] {
+        c.put(name, &[1; 9_000]);
+        let time = UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000 + secs);
+        let file = File::options().write(true).open(c.root.join(name)).unwrap();
+        file.set_modified(time).unwrap();
+    }
+    let opts = PlanOptions {
+        downloads: Some(c.root.join("got")),
+        ..PlanOptions::default()
+    };
+    let roots = std::slice::from_ref(&c.root);
+    write_plan(roots, &c.file, &opts, &Progress::default(), None).unwrap();
+    let mut p = c.open();
+    let kept = |p: &mut Preview, keep: Option<Keep>, exclude: &[&str]| {
+        let sift = Sift {
+            keep,
+            exclude: exclude.iter().map(|e| e.to_string()).collect(),
+            ..Sift::default()
+        };
+        p.sift(sift).unwrap();
+        let files = c.files(p);
+        let kept = files.iter().find_map(|f| f.strip_prefix('*'));
+        kept.unwrap().to_string()
+    };
+    assert_eq!(kept(&mut p, None, &[]), "far/away/b.jpg");
+    assert_eq!(kept(&mut p, Some(Keep::Shortest), &[]), "got/b.jpg");
+    assert_eq!(kept(&mut p, Some(Keep::Oldest), &[]), "far/b (1).jpg");
+    assert_eq!(kept(&mut p, Some(Keep::Newest), &[]), "got/b.jpg");
+    // The original left out: of the others the likelier one.
+    assert_eq!(kept(&mut p, None, &["away"]), "far/b (1).jpg");
+    // The plan that is written says by what it was chosen.
+    assert_eq!(kept(&mut p, Some(Keep::Oldest), &[]), "far/b (1).jpg");
+    p.switch(Which::All, true).unwrap();
+    let out = c.d.join("out.jsonl");
+    p.write(&out).unwrap();
+    let mut plan = Plan::open(&out).unwrap();
+    assert_eq!(plan.head.keep, Keep::Oldest);
+    let group = plan.next_group().unwrap().unwrap();
+    assert_eq!(c.below(&group.keep[0].place.shown), "far/b (1).jpg");
+    assert_eq!(group.remove.len(), 2);
+    // What the user chose stays chosen, whatever the rule is then.
+    let (group, file) = c.find(&mut p, "far/away/b.jpg");
+    p.keep(Which::File { group, file }).unwrap();
+    assert_eq!(kept(&mut p, Some(Keep::Newest), &[]), "far/away/b.jpg");
+    c.done();
+}
+
 /// A plan as somebody could have written it: two drives, and folders that stay.
 #[test]
 fn a_copy_on_another_drive_cannot_go() {
@@ -473,10 +527,7 @@ fn a_copy_on_another_drive_cannot_go() {
         why,
     };
     let mut volumes = own.volumes.clone();
-    volumes.push(Volume {
-        id: Some("another".into()),
-        ..volumes[0].clone()
-    });
+    volumes.push(crate::volume::test_drive(&c.d));
     let head = PlanHead { volumes, ..own };
     let two = c.d.join("two.jsonl");
     let mut out = Writer::new(&two, 0).unwrap();
@@ -705,10 +756,12 @@ fn a_drive_that_is_not_there_is_shown_as_it_was_and_nothing_counts_as_gone() {
         Row::Group { .. } => true,
     };
     assert!(rows.iter().all(there), "{rows:?}");
+    // Nothing of it can go: nobody can look at it.
     let on = p.switch(Which::All, true).unwrap();
+    assert_eq!((on, sum.saves), (On::default(), 0));
     let done = p.reclaim(ReclaimAction::Delete, &Progress::default());
     let done = done.unwrap();
-    assert_eq!((done.removed, done.left.len()), (0, 7));
+    assert_eq!((done.removed, done.left.len()), (0, 0));
     let (gone, after) = p.settle().unwrap();
     assert_eq!((gone.len(), after.groups, after.on), (0, sum.groups, on));
     c.done();

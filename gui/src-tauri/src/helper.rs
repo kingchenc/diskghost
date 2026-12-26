@@ -16,6 +16,7 @@
 //! | `progress-<id>.json` | helper | files and bytes so far                |
 //! | `cancel-<id>`        | app    | stop that scan                        |
 //! | `result-<id>.dgs`    | helper | the scan as a snapshot                |
+//! | `files-<id>`         | helper | its files, where they are remembered  |
 //! | `done-<id>.json`     | helper | outcome                               |
 //!
 //! Every request must carry a random token that only the app and the helper
@@ -28,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use diskghost_core::{Progress, ScanTree, Snapshot};
+use diskghost_core::{Progress, Recorder, ScanTree, Snapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::WalkOpts;
@@ -146,10 +147,17 @@ fn handle(dir: &Path, id: &str, req: Request) {
     };
     let mut opts = req.opts.to_options();
     opts.mft = true;
+    if req.opts.remember {
+        progress.record();
+    }
     let tree = ScanTree::build(&req.path, &opts, &progress);
     done.store(true, Ordering::Relaxed);
     let _ = reporter.join();
     let saved = Snapshot::capture(&tree).save(&dir.join(format!("result-{id}.dgs")));
+    // Where this fails nothing is remembered of it, and the scan is as good.
+    for recorder in progress.recorded() {
+        let _ = recorder.save(&dir.join(format!("files-{id}")));
+    }
     let outcome = Done {
         ok: saved.is_ok(),
         cancelled: tree.cancelled(),
@@ -263,15 +271,15 @@ impl Helper {
     }
 
     /// Scan `path` in the helper as job `id`, mirroring its progress into
-    /// `progress` (and a cancel back). Returns the tree, its snapshot, and
-    /// why the MFT was not used, if so.
+    /// `progress` (and a cancel back), with what it wrote down to be remembered.
+    /// Returns the tree and its snapshot.
     pub fn scan(
         &self,
         id: u64,
         path: &Path,
         opts: &WalkOpts,
         progress: &Progress,
-    ) -> Result<(ScanTree, Snapshot, Option<String>), String> {
+    ) -> Result<(ScanTree, Snapshot), String> {
         let file = |what: &str| self.dir.join(what.replace("{id}", &id.to_string()));
         let req = Request {
             token: self.token.clone(),
@@ -304,7 +312,12 @@ impl Helper {
         } else {
             Err(done.error.unwrap_or_else(|| "the MFT helper failed".into()))
         };
+        let files = file("files-{id}");
+        if let Ok(recorder) = Recorder::load(&files, path, &opts.to_options()) {
+            progress.hand_in(recorder);
+        }
         for f in [
+            "files-{id}",
             "request-{id}.json",
             "progress-{id}.json",
             "cancel-{id}",
@@ -315,11 +328,11 @@ impl Helper {
         }
         let snap = loaded?;
         let mut tree = snap.to_tree().map_err(|e| e.to_string())?;
-        tree.set_engine(done.mft, done.fallback.clone());
+        tree.set_engine(done.mft, done.fallback);
         if done.cancelled {
             tree.mark_cancelled();
         }
         tree.refresh_disk_space();
-        Ok((tree, snap, done.fallback))
+        Ok((tree, snap))
     }
 }

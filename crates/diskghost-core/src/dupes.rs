@@ -33,6 +33,7 @@ use rayon::prelude::*;
 use crate::bounds::NotEntered;
 use crate::disk::with_threads;
 use crate::ignore::{LeftOut, Rules};
+use crate::memory::{Hash, Past};
 use crate::names::{numbered, Id};
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::{modified_ns, walk};
@@ -99,8 +100,8 @@ struct Known {
     /// while size and time are unchanged.
     modified: u64,
     /// (volume, file index) on Windows, (device, inode) elsewhere, when it was
-    /// read. Never to be held against another file's: a device gets a new number
-    /// when it is mounted again.
+    /// read. It tells whether the file at that path is still this one, and never
+    /// whether two are the same: a device gets a new number when it is mounted again.
     id: Id,
     /// BLAKE3 of the first and last [`SAMPLE`] bytes.
     sample: [u8; 32],
@@ -142,15 +143,32 @@ impl HashCache {
         self.len() == 0
     }
 
+    /// What it knows of the file at `path`, where that is still the one it was read
+    /// from. Another one can stand there with the same length and time: another drive's.
     fn get(&self, path: &Path, size: u64, modified: u64) -> Option<Known> {
         if modified == 0 {
             return None; // no reliable time: always look at the file
         }
-        let e = self.entries.lock().ok()?;
-        e.files
-            .get(path)
-            .filter(|k| k.size == size && k.modified == modified)
-            .copied()
+        let known = *self.entries.lock().ok()?.files.get(path)?;
+        let same = known.size == size && known.modified == modified;
+        (same && is_file(known.id, id_now(path)?)).then_some(known)
+    }
+
+    /// Every file it knows, with the number its volume had and what it knows of it.
+    pub(crate) fn each(&self, mut f: impl FnMut(&Path, u64, Past)) {
+        if let Ok(e) = self.entries.lock() {
+            for (path, k) in &e.files {
+                let past = Past {
+                    length: k.size,
+                    modified: k.modified,
+                    id: numbered(k.id.0, k.id.1).map(|id| id.1),
+                    ends: Some(k.sample),
+                    whole: k.full,
+                    ..Past::default()
+                };
+                f(path, k.id.0, past);
+            }
+        }
     }
 
     /// Remember what was read of one file.
@@ -315,6 +333,14 @@ impl HashCache {
 /// Put `bytes` in the place of the file `path` in one step: written beside it
 /// under a name no other saving uses, brought to the disk, then renamed.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_with(path, |file| file.write_all(bytes))
+}
+
+/// [`replace_file`] with what `write` puts into it.
+pub(crate) fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
@@ -331,7 +357,7 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(own);
     let done = (|| {
         let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         // Without this the new name can be on the disk before what it names.
         file.sync_all()?;
         drop(file);
@@ -376,9 +402,41 @@ pub(crate) struct Cand {
     /// The time it had when its content was looked at. A listing can say an older
     /// one of a file that is open, or has several names.
     seen: u64,
+    /// It is on a drive that is not there: all that is known of it is `known`.
+    away: bool,
 }
 
 impl Cand {
+    /// With what is remembered of the same file. `id`: which one it is, as
+    /// [`id_now`] says it; nothing where its drive is not there.
+    pub(crate) fn remembered(mut self, past: &Past, id: Option<Id>) -> Cand {
+        self.away = id.is_none();
+        self.known = past.ends.map(|sample| Known {
+            size: self.size,
+            modified: self.modified,
+            id: id.unwrap_or((u64::MAX, 0)),
+            sample,
+            full: past.whole,
+        });
+        self
+    }
+
+    /// What is known of its content by now: the hash of its ends, and of all.
+    pub(crate) fn hashes(&self) -> Option<(Hash, Option<Hash>)> {
+        self.known.map(|k| (k.sample, k.full))
+    }
+
+    /// The number of the file that was read.
+    pub(crate) fn read_as(&self) -> Option<u64> {
+        let id = self.known?.id;
+        Some(numbered(id.0, id.1)?.1)
+    }
+
+    /// Whether the whole of it is known, or can be read.
+    fn can_be_whole(&self) -> bool {
+        !self.away || self.known.is_some_and(|k| k.full.is_some())
+    }
+
     pub(crate) fn new(
         path: PathBuf,
         size: u64,
@@ -394,6 +452,7 @@ impl Cand {
             id,
             known: None,
             seen: modified,
+            away: false,
         }
     }
 }
@@ -445,8 +504,15 @@ fn file_id(_file: &std::fs::File) -> Option<(u64, u64)> {
     None
 }
 
+/// Whether the file that was read as `then` is the one that is `now` at its path. The
+/// number of a volume stays the same on Windows; elsewhere it is another one with each
+/// mount.
+fn is_file(then: Id, now: Id) -> bool {
+    then.1 == now.1 && (!cfg!(windows) || then.0 == now.0)
+}
+
 /// Which file is at `path` now. It is not read, and not fetched from a cloud.
-fn id_now(path: &Path) -> Option<Id> {
+pub(crate) fn id_now(path: &Path) -> Option<Id> {
     #[cfg(windows)]
     let file = crate::listing::opened(path, crate::listing::ATTRIBUTES, 0);
     #[cfg(windows)]
@@ -498,6 +564,9 @@ fn sample(c: &Cand) -> Option<(Known, u64)> {
 /// said. Nothing for one that is gone or another by now; 0 where only the listing
 /// can be asked (a link, something kept in the cloud).
 fn time_now(c: &Cand, gentle: bool, progress: &Progress) -> Option<u64> {
+    if c.away {
+        return Some(c.modified);
+    }
     if c.by_link {
         return Some(0);
     }
@@ -618,6 +687,10 @@ fn find_watched(
     }
     cands.retain(|c| per_size[&c.size] > 1);
     drop(per_size);
+    // What only the cloud has would be fetched to be read.
+    let in_cloud = |c: &Cand| crate::careful::look(&c.path) == Err(Why::InTheCloud);
+    let kept = cands.into_par_iter().filter(|c| c.by_link || !in_cloud(c));
+    let mut cands: Vec<Cand> = kept.collect();
     // Not as the walk's threads came by: the same each time, and on a hard disk
     // what is close by path is mostly close on the disk. A file's own names come
     // before links to it: the first stands for all of them.
@@ -704,11 +777,13 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
     let sample_bytes = cands.iter().map(|c| c.size.min(2 * SAMPLE)).sum();
     enter(phase::SAMPLE, cands.len() as u64, sample_bytes);
     let look = |c: &mut Cand| {
-        if progress.cancelled() {
+        if progress.cancelled() || c.away {
             return;
         }
-        let known = how.cache;
-        c.known = known.and_then(|k| k.get(&c.path, c.size, c.modified));
+        if c.known.is_none() {
+            let cache = how.cache;
+            c.known = cache.and_then(|k| k.get(&c.path, c.size, c.modified));
+        }
         if c.known.is_none() {
             if let Some((known, seen)) = sample(c) {
                 learn(&c.path, known);
@@ -739,9 +814,11 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
         }
         by_sample.entry((c.size, k.sample)).or_default().push(i);
     }
+    // Of a drive that is not there not all can be read: one alone needs no reading.
+    let whole = |v: &Vec<usize>| v.iter().filter(|i| cands[**i].can_be_whole()).count();
     let mut alike: Vec<usize> = by_sample
         .into_values()
-        .filter(|v| v.len() > 1)
+        .filter(|v| v.len() > 1 && whole(v) > 1)
         .flatten()
         .collect();
 
@@ -750,7 +827,7 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
     let need: Vec<usize> = alike
         .iter()
         .copied()
-        .filter(|&i| cands[i].known.is_some_and(|k| k.full.is_none()))
+        .filter(|&i| !cands[i].away && cands[i].known.is_some_and(|k| k.full.is_none()))
         .collect();
     let need_bytes = need.iter().map(|&i| cands[i].size).sum();
     enter(phase::HASH, need.len() as u64, need_bytes);
@@ -1104,6 +1181,43 @@ mod tests {
         assert_eq!(search(&cache), [[d.join("a.bin"), d.join("c.bin")]]);
         renumber(|_| (1, 1));
         assert_eq!(search(&cache), [[d.join("a.bin"), d.join("c.bin")]]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Another drive at the same letter: its file has the path, the length and the time
+    /// of the one that was read, and one of its bytes is bad.
+    #[test]
+    fn a_hash_counts_only_for_the_file_it_was_read_from() {
+        let d = tmpdir("another");
+        let good = vec![7u8; 200_000];
+        write(&d.join("own.bin"), &good);
+        write(&d.join("stick/own.bin"), &good);
+        let time = std::fs::metadata(d.join("stick/own.bin")).unwrap();
+        let time = time.modified().unwrap();
+        let cache = HashCache::new();
+        let search = || {
+            let read = AtomicUsize::new(0);
+            let p = Progress::default();
+            let g = find_watched(&d, 1, &Options::default(), &p, &cache, &|_| {
+                read.fetch_add(1, Ordering::Relaxed);
+            });
+            (g.len(), read.into_inner())
+        };
+        assert_eq!(search(), (1, 4));
+        assert_eq!(search(), (1, 0));
+        // Made while the first is there, so that it cannot get its number.
+        let mut bad = good.clone();
+        bad[100_000] = 8;
+        write(&d.join("new"), &bad);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(d.join("new"))
+            .unwrap();
+        file.set_modified(time).unwrap();
+        drop(file);
+        std::fs::rename(d.join("new"), d.join("stick/own.bin")).unwrap();
+        assert_eq!(search(), (0, 2), "both ends, then the whole");
+        assert_eq!(search(), (0, 0));
         std::fs::remove_dir_all(&d).ok();
     }
 

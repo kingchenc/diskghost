@@ -25,6 +25,7 @@ use crate::careful;
 use crate::careful::{is_at, look, Facts, Why};
 use crate::owner::trusted;
 use crate::plan::{failed, Place, PlanError, PlanFile};
+use crate::volume::Volume;
 
 /// Of a holding folder of one plan.
 pub(crate) const JOURNAL: &str = "journal.jsonl";
@@ -139,6 +140,17 @@ pub(crate) struct GroupRecord {
     pub(crate) size: u64,
     pub(crate) hash: String,
     pub(crate) keep: Vec<PlanFile>,
+    /// The drives of those that stay on another one than this folder's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) elsewhere: Vec<Elsewhere>,
+}
+
+/// The drive of one of a group's files that stay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Elsewhere {
+    /// Its number among them.
+    pub(crate) file: u32,
+    pub(crate) volume: Volume,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

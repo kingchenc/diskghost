@@ -301,6 +301,85 @@ fn what_changed_after_the_compare_is_not_written() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+#[test]
+fn the_likely_original_stays_by_itself() {
+    let d = tmpdir("plan-original");
+    let root = d.join("root");
+    for (byte, names) in [
+        &["got/beach (1).jpg", "photos/2024/summer/beach.jpg"][..],
+        &["in/a.jpg", "in/a - Kopie.jpg", "z/z/a.jpg"],
+        &["deep/x.txt", "got/y.txt"],
+        &["got/only.zip", "got/only (1).zip"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for name in *names {
+            put(&root, name, &vec![byte as u8 + 1; 9_000 - 1_000 * byte]);
+        }
+    }
+    let kept = |opts: PlanOptions| {
+        let file = d.join("plan.jsonl");
+        plan(&root, &file, &opts);
+        let (head, groups, _) = read(&file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(head.keep, opts.keep);
+        let there = head.downloads.map(|p| p.below().unwrap());
+        assert!(there.is_none_or(|p| p.ends_with("got")));
+        let mut first: Vec<_> = groups
+            .iter()
+            .map(|g| (g.size, below(&root, &g.keep)))
+            .collect();
+        first.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        first
+            .into_iter()
+            .map(|(_, k)| k[0].clone())
+            .collect::<Vec<_>>()
+    };
+    let got = Some(root.join("got"));
+    let opts = PlanOptions {
+        downloads: got.clone(),
+        ..Default::default()
+    };
+    let want = [
+        "photos/2024/summer/beach.jpg",
+        "in/a.jpg",
+        "deep/x.txt",
+        "got/only.zip",
+    ];
+    assert_eq!(kept(opts.clone()), want);
+    // Another rule does not ask for any of it, and a folder named by the user goes
+    // before it.
+    let shortest = PlanOptions {
+        keep: Keep::Shortest,
+        ..opts.clone()
+    };
+    assert_eq!(
+        kept(shortest),
+        ["got/beach (1).jpg", "in/a.jpg", "got/y.txt", "got/only.zip"]
+    );
+    let named = PlanOptions {
+        keep_in: vec![root.join("got")],
+        ..opts
+    };
+    assert_eq!(kept(named), ["got/beach (1).jpg", "in/a.jpg", "got/y.txt"]);
+    // Without such a folder the names still tell.
+    let nowhere = PlanOptions {
+        downloads: Some(d.join("not there")),
+        ..Default::default()
+    };
+    assert_eq!(
+        kept(nowhere),
+        [
+            "photos/2024/summer/beach.jpg",
+            "in/a.jpg",
+            "got/y.txt",
+            "got/only.zip"
+        ]
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// Copies on another drive than the one that stays are named, and stay.
 #[test]
 fn a_copy_on_another_drive_is_shown_and_stays() {
