@@ -1176,3 +1176,35 @@ fn a_drive_with_no_byte_left_is_emptied_and_undone() {
     }
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Several files stayed: one that is still equal is enough, whichever it is.
+#[test]
+fn any_file_that_stayed_and_is_equal_will_do() {
+    let d = tmpdir("held-several");
+    let of = |name: &str| d.join("root").join(name);
+    for (n, name) in ["in/a", "in/b", "in/c", "out/copy"].iter().enumerate() {
+        put(&of(name), &[1; 9_000], n as u64);
+    }
+    let c = Case::of(d.clone());
+    std::fs::remove_file(&c.plan).unwrap();
+    let opts = PlanOptions {
+        keep_in: vec![of("in")],
+        ..Default::default()
+    };
+    write_plan(&[c.root()], &c.plan, &opts, &Progress::default(), None).unwrap();
+    assert_eq!(c.apply(&unwatched).unwrap().moved, 1);
+    // All of them have another content by now: then it stays.
+    let all = ["in/a", "in/b", "in/c"];
+    for name in all {
+        std::fs::write(of(name), [2; 9_000]).unwrap();
+    }
+    let done = c.empty(&unwatched).unwrap();
+    assert_eq!((done.deleted, done.left.len()), (0, 1));
+    assert!(done.left[0].why.contains("not equal"), "{:?}", done.left);
+    // The first is changed, the second gone, the third is as it was.
+    std::fs::remove_file(of("in/b")).unwrap();
+    std::fs::write(of("in/c"), [1; 9_000]).unwrap();
+    let done = c.empty(&unwatched).unwrap();
+    assert_eq!((done.deleted, done.left), (1, Vec::new()));
+    c.done();
+}

@@ -410,6 +410,11 @@ impl Witness {
         })
     }
 
+    /// BLAKE3 of its content, as it is written in a plan.
+    pub(crate) fn hash(&self) -> String {
+        blake3::Hash::from(self.hash).to_hex().to_string()
+    }
+
     /// Read `copy` whole; if it is equal, it goes - by way of `aside`, a name in a
     /// folder that is ours alone, as the copy's is. What that frees: nothing where
     /// it has further names.

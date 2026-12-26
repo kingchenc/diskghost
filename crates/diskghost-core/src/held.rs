@@ -1206,9 +1206,10 @@ fn delete(
     held.sync()
 }
 
-/// The first of the files that stayed which can be read, whole.
+/// The first of the files that stayed whose content is still the group's. Where all
+/// have another one by now, the first that can be read: the copy may have it too.
 fn still_there(root: &Path, group: &GroupRecord, progress: &Progress) -> Result<Witness, Why> {
-    let mut first = None;
+    let (mut first, mut other) = (None, None);
     for kept in &group.keep {
         let read = match kept.seen(root) {
             Some(k) if behind_a_link(root, &k.path) => Err(Why::KeptBehindALink),
@@ -1216,11 +1217,12 @@ fn still_there(root: &Path, group: &GroupRecord, progress: &Progress) -> Result<
             None => Err(Why::NoPath),
         };
         match read {
-            Ok(w) => return Ok(w),
-            Err(why) => first.get_or_insert(why),
-        };
+            Ok(w) if w.hash() == group.hash => return Ok(w),
+            Ok(w) => other = other.or(Some(w)),
+            Err(why) => first = first.or(Some(why)),
+        }
     }
-    Err(first.unwrap_or(Why::KeptGone))
+    other.ok_or(first.unwrap_or(Why::KeptGone))
 }
 
 #[cfg(test)]
