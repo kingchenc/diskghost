@@ -292,7 +292,7 @@ fn every_tool_answers_and_leaves_all_as_it_is() {
 
     let jobs = c.done("list_jobs", json!({}));
     let jobs = jobs["jobs"].as_array().unwrap();
-    assert!((4..=5).contains(&jobs.len()) && jobs.iter().all(|j| j["state"] == "done"));
+    assert!(jobs.len() == 4 && jobs.iter().all(|j| j["state"] == "done"));
     used("list_jobs");
     let last = jobs[jobs.len() - 1]["job"].clone();
     assert_eq!(c.done("cancel_job", json!({"job": last}))["state"], "done");

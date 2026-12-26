@@ -379,13 +379,22 @@ fn jobs_are_bounded_and_kept_a_while() {
     let left: Vec<_> = jobs.list().iter().map(|j| j.what.clone()).collect();
     let running = left.iter().filter(|w| *w == "for a test").count();
     assert_eq!(running, 3, "{left:?}");
-    assert!((4..=5).contains(&(left.len() - 3)), "{left:?}");
-    assert!(left.contains(&"quick 5".into()) && !left.contains(&"broken".into()));
+    let quick: Vec<_> = left.iter().filter(|w| *w != "for a test").collect();
+    assert_eq!(quick, ["quick 2", "quick 3", "quick 4", "quick 5"]);
+    // Four more that end at once, with nobody who starts another one after them.
     server.tools.stop(Duration::from_secs(60));
+    assert_eq!(jobs.list().len(), 4);
+    let last: Vec<_> = (0..4).map(|_| endless(&server)).collect();
+    assert_eq!(jobs.list().len(), 8);
+    last.iter().for_each(|j| j.progress.cancel());
+    last.iter().for_each(|j| j.wait(Duration::from_secs(60)));
+    let left = jobs.list();
+    assert_eq!(left.len(), 4);
+    assert!(left.iter().all(|j| last.iter().any(|l| l.id == j.id)));
 }
 
-/// The person's word: an assistant cannot delete or carry out anything. Whoever adds a
-/// tool has to come by here.
+/// An assistant can look, search and propose; it cannot delete or carry out anything.
+/// Whoever adds a tool has to come by here.
 #[test]
 fn these_are_the_tools() {
     let all = tools::definitions();

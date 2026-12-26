@@ -84,16 +84,37 @@ impl<T> Job<T> {
     }
 }
 
+/// The oldest first.
+type List<T> = Mutex<Vec<Arc<Job<T>>>>;
+
+/// The job ended with `state`. In the same step what is over goes: whoever looks at the
+/// list never sees more that ended than are kept.
+fn end<T>(all: &List<T>, job: &Job<T>, state: State<T>) {
+    let mut list = lock(all);
+    *lock(&job.state) = state;
+    let ended = |j: &Arc<Job<T>>| j.result().is_some();
+    let mut over = (list.iter().filter(|j| ended(j)).count()).saturating_sub(KEPT_MOST);
+    let (old, stay): (Vec<_>, Vec<_>) = list.drain(..).partition(|j| {
+        let goes = over > 0 && ended(j);
+        over -= usize::from(goes);
+        goes
+    });
+    *list = stay;
+    drop(list);
+    job.ended.notify_all();
+    // A large result takes its time to go: nobody waits for that.
+    drop(old);
+}
+
 pub struct Jobs<T> {
-    /// The oldest first.
-    all: Mutex<Vec<Arc<Job<T>>>>,
+    all: Arc<List<T>>,
     last: AtomicU64,
 }
 
 impl<T: Send + Sync + 'static> Jobs<T> {
     pub fn new() -> Jobs<T> {
         Jobs {
-            all: Mutex::default(),
+            all: Arc::default(),
             last: AtomicU64::new(0),
         }
     }
@@ -117,7 +138,7 @@ impl<T: Send + Sync + 'static> Jobs<T> {
             state: Mutex::new(State::Running),
             ended: Condvar::new(),
         });
-        let own = job.clone();
+        let (own, list) = (job.clone(), self.all.clone());
         let run = move || {
             let done = catch_unwind(AssertUnwindSafe(|| work(&own.progress)));
             let state = match done {
@@ -126,24 +147,11 @@ impl<T: Send + Sync + 'static> Jobs<T> {
                 Ok(Err(why)) => State::Failed(why),
                 Err(_) => State::Failed("a fault in Diskghost itself ended this".into()),
             };
-            *lock(&own.state) = state;
-            own.ended.notify_all();
+            end(&list, &own, state);
         };
         let thread = std::thread::Builder::new().name(job.id.clone());
         thread.spawn(run).map_err(|e| e.to_string())?;
         all.push(job.clone());
-        let ended = |j: &Arc<Job<T>>| j.result().is_some();
-        let mut over = (all.iter().filter(|j| ended(j)).count()).saturating_sub(KEPT_MOST);
-        let (old, stay) = all.drain(..).partition(|j| {
-            let goes = over > 0 && ended(j);
-            over -= usize::from(goes);
-            goes
-        });
-        *all = stay;
-        drop(all);
-        // A large result takes its time to go: nobody waits for that.
-        let old: Vec<_> = old;
-        drop(old);
         Ok(job)
     }
 
