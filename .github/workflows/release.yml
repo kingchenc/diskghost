@@ -55,8 +55,8 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust, as rust-toolchain.toml says
-        run: rustup toolchain install --no-self-update
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - name: The target's standard library
         run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -121,8 +121,8 @@ jobs:
           - { os: macos-latest,   name: macos-x64,   target: x86_64-apple-darwin }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust, as rust-toolchain.toml says
-        run: rustup toolchain install --no-self-update
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - name: The target's standard library
         if: matrix.target != ''
         run: rustup target add ${{ matrix.target }}
@@ -220,8 +220,8 @@ jobs:
       id-token: write # trusted publishing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust, as rust-toolchain.toml says
-        run: rustup toolchain install --no-self-update
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - name: Install Tauri system dependencies (Linux)
         run: bash .github/linux.sh
       # All that is built is built here, before there is a key.

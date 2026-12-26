@@ -39,8 +39,8 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust, as rust-toolchain.toml says
-        run: rustup toolchain install --no-self-update
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -88,8 +88,8 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust, as rust-toolchain.toml says
-        run: rustup toolchain install --no-self-update
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       # Tauri needs GTK/WebKit dev headers only on Linux; Windows ships
       # WebView2 and macOS ships WKWebView, so no system deps there.
       - name: Install Tauri system dependencies (Linux)
@@ -153,8 +153,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust, as rust-toolchain.toml says
-        run: rustup toolchain install --no-self-update
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - name: Install Tauri system dependencies (Linux)
         run: bash .github/linux.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
