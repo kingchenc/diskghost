@@ -32,6 +32,7 @@ use rayon::prelude::*;
 
 use crate::bounds::NotEntered;
 use crate::disk::with_threads;
+use crate::names::{numbered, Id};
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::{modified_ns, walk};
 use crate::{phase, DupGroup, Options, Progress, Why};
@@ -70,8 +71,10 @@ struct Known {
     /// Modification time (ns since the epoch); a cached entry only counts
     /// while size and time are unchanged.
     modified: u64,
-    /// (volume, file index) on Windows, (device, inode) elsewhere.
-    id: (u64, u64),
+    /// (volume, file index) on Windows, (device, inode) elsewhere, when it was
+    /// read. Never to be held against another file's: a device gets a new number
+    /// when it is mounted again.
+    id: Id,
     /// BLAKE3 of the first and last [`SAMPLE`] bytes.
     sample: [u8; 32],
     /// BLAKE3 of the whole file, once computed.
@@ -333,6 +336,8 @@ struct Cand {
     modified: u64,
     /// A followed link leads to it; removing that would free nothing.
     by_link: bool,
+    /// Which file it is, as the walk or the file itself says it in this search.
+    id: Option<Id>,
     known: Option<Known>,
     /// The time it had when its content was looked at. A listing can say an older
     /// one of a file that is open, or has several names.
@@ -384,6 +389,22 @@ fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
 #[cfg(not(any(windows, unix)))]
 fn file_id(_file: &std::fs::File) -> Option<(u64, u64)> {
     None
+}
+
+/// Which file is at `path` now. It is not read, and not fetched from a cloud.
+fn id_now(path: &Path) -> Option<Id> {
+    #[cfg(windows)]
+    let file = crate::listing::opened(path, crate::listing::ATTRIBUTES, 0);
+    #[cfg(windows)]
+    return file_id(&file.ok()?).and_then(|(volume, n)| numbered(volume, n));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        numbered(m.dev(), m.ino())
+    }
+    #[cfg(not(any(windows, unix)))]
+    return None;
 }
 
 /// Open the file once: identity plus the hash of both ends (the whole file
@@ -526,14 +547,14 @@ fn find_watched(
     let mut left_out = Vec::new();
     let _ = walk(root, opts, progress, |b| {
         left_out.extend(b.not_entered);
-        let known = b.known.into_iter().map(|k| k.is_some_and(|k| k.by_link));
-        for ((f, modified), by_link) in b.files.into_iter().zip(b.modified).zip(known) {
+        for ((f, modified), known) in b.files.into_iter().zip(b.modified).zip(b.known) {
             if f.logical_size >= min_size && f.logical_size > 0 {
                 cands.push(Cand {
                     path: f.path,
                     size: f.logical_size,
                     modified,
-                    by_link,
+                    by_link: known.is_some_and(|k| k.by_link),
+                    id: known.map(|k| k.id),
                     known: None,
                     seen: modified,
                 });
@@ -572,7 +593,12 @@ fn find_watched(
                 cache.learn(&c.path, known);
                 read(&c.path);
                 (c.known, c.seen) = (Some(known), seen);
+                // The walk's word goes first: the file table counts files in its
+                // own way, and the two are never held against each other.
+                c.id = c.id.or(numbered(known.id.0, known.id.1));
             }
+        } else if c.id.is_none() {
+            c.id = id_now(&c.path);
         }
         progress.files.fetch_add(1, Ordering::Relaxed);
         progress
@@ -586,11 +612,11 @@ fn find_watched(
 
     // Collapse hard links (one physical file reached by several paths), then
     // keep only files whose size and both ends match another file.
-    let mut seen_ids: HashMap<(u64, (u64, u64)), ()> = HashMap::new();
+    let mut seen_ids: HashSet<(u64, Id)> = HashSet::new();
     let mut by_sample: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
     for (i, c) in cands.iter().enumerate() {
         let Some(k) = c.known else { continue };
-        if k.id.0 != u64::MAX && seen_ids.insert((c.size, k.id), ()).is_some() {
+        if c.id.is_some_and(|id| !seen_ids.insert((c.size, id))) {
             continue;
         }
         by_sample.entry((c.size, k.sample)).or_default().push(i);
@@ -949,6 +975,35 @@ mod tests {
             "other.bin.4711-0.tmp",
         ];
         assert_eq!(names, stay);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The disk got another number since the search before.
+    #[test]
+    fn the_cache_says_nothing_about_which_file_it_is() {
+        let d = tmpdir("othernumber");
+        let search = |cache: &HashCache| {
+            let g = find(&d, 1, &Options::default(), &Progress::default(), cache);
+            g.into_iter().map(|g| g.files).collect::<Vec<_>>()
+        };
+        write(&d.join("a.bin"), &[1u8; 50_000]);
+        write(&d.join("other.bin"), &[2u8; 50_000]);
+        let cache = HashCache::new();
+        assert!(search(&cache).is_empty());
+        let renumber = |to: fn(Id) -> Id| {
+            for k in cache.entries.lock().unwrap().files.values_mut() {
+                k.id = to(k.id);
+            }
+        };
+        renumber(|(volume, n)| (volume ^ 77, n));
+        // A new name of a file the cache knows is no copy of it.
+        std::fs::hard_link(d.join("a.bin"), d.join("b.bin")).unwrap();
+        assert!(search(&cache).is_empty());
+        // A copy is one, also where the cache has one number for both.
+        write(&d.join("c.bin"), &[1u8; 50_000]);
+        assert_eq!(search(&cache), [[d.join("a.bin"), d.join("c.bin")]]);
+        renumber(|_| (1, 1));
+        assert_eq!(search(&cache), [[d.join("a.bin"), d.join("c.bin")]]);
         std::fs::remove_dir_all(&d).ok();
     }
 
