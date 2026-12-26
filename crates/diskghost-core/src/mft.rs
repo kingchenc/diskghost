@@ -13,6 +13,7 @@
 //! one entry per hard link (and which are one file), symbolic links and junctions skipped, NTFS
 //! metafiles (`$MFT`, `$Extend`, …) left out.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
@@ -44,6 +45,10 @@ const ATTR_END: u32 = 0xFFFF_FFFF;
 const COMPRESSED_OR_SPARSE: u16 = 0x0001 | 0x8000;
 /// The bit of a reparse tag that says: this stands for something elsewhere.
 const NAME_SURROGATE: u32 = 0x2000_0000;
+/// The tag of a file that Windows keeps compressed (CompactOS, `compact /exe`), and the
+/// name of the stream that holds what it is then.
+const PACKED: u32 = 0x8000_0017;
+const PACKED_STREAM: &str = "WofCompressedData";
 
 /// Why the MFT could not be used.
 #[derive(Debug)]
@@ -256,6 +261,10 @@ struct Rec {
     tag_at: Option<u64>,
     /// From the unnamed data stream's first extent: (on-disk, logical) size.
     data: Option<(u64, u64)>,
+    /// The tag of a file that Windows keeps compressed.
+    packed: bool,
+    /// What is set aside for its compressed stream.
+    packed_size: Option<u64>,
 }
 
 /// Parse one fixed-up record.
@@ -328,10 +337,21 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
                     r.data = size;
                 }
             }
+            // Only in its first extent, as above. One so small that it lies in the
+            // record is left to Windows.
+            ATTR_DATA if a.value.is_none() && u64_at(a.raw, 0x10) == Some(0) => {
+                if is_named(a.raw, PACKED_STREAM) {
+                    let sparse = a.flags & COMPRESSED_OR_SPARSE != 0;
+                    r.packed_size = u64_at(a.raw, if sparse { 0x40 } else { 0x28 });
+                }
+            }
             ATTR_REPARSE_POINT => {
                 r.reparse = true;
                 match a.value {
-                    Some(v) => r.surrogate = is_surrogate(v),
+                    Some(v) => {
+                        r.surrogate = is_surrogate(v);
+                        r.packed = u32_at(v, 0) == Some(PACKED);
+                    }
                     None => r.tag_at = runs(a.raw).first().map(|run| run.0),
                 }
             }
@@ -342,6 +362,20 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
         r.short = dos_names;
     }
     Some(r)
+}
+
+/// Whether the attribute `raw` has this name.
+fn is_named(raw: &[u8], name: &str) -> bool {
+    let (Some(&long), Some(at)) = (raw.get(9), u16_at(raw, 0x0A)) else {
+        return false;
+    };
+    let (at, long) = (usize::from(at), usize::from(long) * 2);
+    let own = raw.get(at..at + long).unwrap_or_default();
+    own.len() == name.len() * 2
+        && own
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .eq(name.encode_utf16())
 }
 
 /// Whether a reparse point of this content is a symlink, a junction or the like.
@@ -573,7 +607,14 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
     nodes.resize_with(count, || None);
     let mut extensions = Vec::new();
     let mut short = Vec::new();
+    // Of files that Windows keeps compressed: the tag and the size, which can stand in
+    // two records.
+    let mut packed: HashMap<u64, (bool, Option<u64>)> = HashMap::new();
     for (index, mut r) in records {
+        if r.packed || r.packed_size.is_some() {
+            let one = packed.entry(r.base).or_default();
+            *one = (one.0 || r.packed, one.1.or(r.packed_size));
+        }
         if !r.short.is_empty() {
             short.push((r.base, std::mem::take(&mut r.short)));
         }
@@ -602,6 +643,13 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
             }
             n.surrogate |= r.surrogate;
             n.cloud |= r.reparse && !r.surrogate;
+        }
+    }
+    // Nothing is asked of Windows where the table says it.
+    for (base, one) in packed {
+        if let (Some(Some(n)), (true, Some(size))) = (nodes.get_mut(base as usize), one) {
+            n.cloud = false;
+            n.size.0 = size;
         }
     }
     // A short name is one of its own only where no record has a long one.
@@ -1035,6 +1083,73 @@ mod tests {
             let more = outside(record(40, false, &[]), ATTR_DATA, flags, sizes, &run(9));
             assert_eq!(size(&[(40, record(0, false, &name)), (50, more)]), want);
         }
+    }
+
+    /// The same record with one more stream of this name, and what is set aside for it.
+    fn stream(rec: Vec<u8>, name: &str, allocated: u64) -> Vec<u8> {
+        let at = u32_at(&rec, 0x18).unwrap() as usize - 8;
+        let mut more: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let long = more.len();
+        more.extend(run(9));
+        let mut rec = outside(rec, ATTR_DATA, 0, [allocated, 7000, 0], &more);
+        rec[at + 9] = (long / 2) as u8;
+        rec[at + 0x0A] = 0x48; // the name, and the runs behind it
+        rec[at + 0x20] = 0x48 + long as u8;
+        rec
+    }
+
+    /// The same record as a reparse point with this tag.
+    fn tagged(rec: Vec<u8>, tag: u32) -> Vec<u8> {
+        let at = u32_at(&rec, 0x18).unwrap() as usize - 8;
+        let mut rec = outside(rec, ATTR_REPARSE_POINT, 0, [0; 3], &[]);
+        rec[at + 8] = 0; // in the record
+        rec[at + 0x10..at + 0x14].copy_from_slice(&4u32.to_le_bytes());
+        rec[at + 0x14..at + 0x16].copy_from_slice(&0x18u16.to_le_bytes());
+        rec[at + 0x18..at + 0x1C].copy_from_slice(&tag.to_le_bytes());
+        rec
+    }
+
+    /// Windows itself is not asked for each of the many files of its own that it keeps
+    /// compressed: their size is in the table.
+    #[test]
+    fn a_file_windows_keeps_compressed_has_its_size_in_the_table() {
+        const CLOUD: u32 = 0x9000_001A;
+        let told = |records: &[(u64, Vec<u8>)]| {
+            let parsed = records.iter().map(|(i, r)| (*i, parse(*i, r).unwrap()));
+            let node = merge(parsed, 64).swap_remove(40).unwrap();
+            (node.cloud, node.size)
+        };
+        let name = [(5, 3, "notepad.exe")];
+        // Its own stream is as long as it seems, and empty.
+        let file = |base, name: &[(u64, u8, &str)]| {
+            let rec = record(base, false, name);
+            outside(rec, ATTR_DATA, 0x8000, [1 << 20, 1_000_000, 0], &run(8))
+        };
+        let packed = |rec| stream(rec, PACKED_STREAM, 425_984);
+        let want = (false, (425_984, 1_000_000));
+        let one = packed(tagged(file(0, &name), PACKED));
+        assert_eq!(told(&[(40, one)]), want);
+        // The stream in a record of its own, which can come first.
+        let (base, more) = (
+            tagged(file(0, &name), PACKED),
+            packed(record(40, false, &[])),
+        );
+        assert_eq!(told(&[(40, base.clone()), (50, more.clone())]), want);
+        assert_eq!(told(&[(30, more), (40, base.clone())]), want);
+        // Not said here, of the cloud, or by another name: Windows is asked.
+        let asked = (true, (0, 1_000_000));
+        assert_eq!(told(&[(40, base.clone())]), asked);
+        let cloud = packed(tagged(file(0, &name), CLOUD));
+        assert_eq!(told(&[(40, cloud)]), asked);
+        assert_eq!(
+            told(&[(40, stream(base, "WofCompressedDato", 4096))]),
+            asked
+        );
+        // The stream alone makes nothing of a file.
+        assert_eq!(
+            told(&[(40, packed(file(0, &name)))]),
+            (false, (0, 1_000_000))
+        );
     }
 
     #[test]
