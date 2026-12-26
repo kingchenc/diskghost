@@ -101,6 +101,17 @@ def reasons(plan, last):
     ]
 
 
+def carried(plan, last, defined):
+    """A program that did not answer now is taken as it was the last time, ours with the
+    version before it: without that there is nothing to hold it against."""
+    for key in defined["programs"]:
+        if key in plan["programs"]:
+            continue
+        for one in (key, f"{key}-before"):
+            if one in last.get("plan", {}):
+                plan["programs"][one] = last["plan"][one]
+
+
 def main():
     defined = json.loads((HERE / "programs.json").read_text(encoding="utf-8"))
     last = json.loads(RESULT.read_text(encoding="utf-8")) if RESULT.exists() else None
@@ -109,10 +120,7 @@ def main():
     if not why and os.environ.get("AGAIN") == "true":
         why = ["asked for by hand"]
     if last:
-        # One that did not answer now is taken as it was the last time.
-        for key in defined["programs"]:
-            if key not in plan["programs"] and key in last.get("plan", {}):
-                plan["programs"][key] = last["plan"][key]
+        carried(plan, last, defined)
     plan["why"] = why
     Path(sys.argv[1]).write_text(json.dumps(plan, indent=1), encoding="utf-8")
     for line in plan["unknown"]:

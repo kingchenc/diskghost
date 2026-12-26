@@ -83,7 +83,114 @@ def plan_with(change=None):
     return need.plan_of(DEFINED, ask, NOW)
 
 
+def measured(seconds=1.0, tasks=None, small=False, taken="2030-01-02T03:04:05+00:00", **more):
+    """What a machine says, all in order: each task (or `tasks`) over each folder."""
+    runs = [
+        {"set": s, "mode": m, "task": t["id"] + b, "seconds": [seconds] * 5, "memory": [9 << 20] * 5}
+        for s, (_, kind) in write.SETS.items()
+        for m in write.MODES
+        for t in DEFINED[kind]
+        for b in (("", "-before") if t["program"] == "diskghost" else ("",))
+        if "only" not in t and (tasks is None or t["id"] + b in tasks)
+    ]
+    ok = {"version": "v1.0.0", "file": "f", "state": "ok", "sha256": "ab", "checked": True}
+    raw = {
+        "taken": taken, "small": small, "cold": "ok", "machine": {"cores": 4}, "notes": [], "runs": runs,
+        "programs": {k: dict(ok) for k in [*DEFINED["programs"], "diskghost-before"]},
+        "sets": {s: {"files": 1, "bytes": 2} for s in write.SETS},
+    }
+    return {**raw, **more}
+
+
+class Page(unittest.TestCase):
+    def page(self, raws, **plan):
+        """The page written from these, on top of what the last call of a test wrote."""
+        if not hasattr(self, "root"):
+            holder = tempfile.TemporaryDirectory()
+            self.addCleanup(holder.cleanup)
+            self.root = Path(holder.name)
+        write.write(self.root, DEFINED, {**plan_with(), "why": ["a try"], **plan}, copy.deepcopy(raws))
+        return (self.root / "README.md").read_text(encoding="utf-8")
+
+    def test_no_slower_is_said_only_where_it_was_measured(self):
+        every = {s: measured() for s in write.SYSTEMS}
+        every["windows"]["runs"] += [{**r, "task": r["task"].replace("diskghost", "diskghost-mft", 1)} for r in every["windows"]["runs"] if r["set"] in ("many_folders", "large_folders") and r["task"] in ("diskghost", "diskghost-before")]
+        said = self.page(every)
+        self.assertIn("Where both were measured, Diskghost v1.0.0 is not slower", said)
+        self.assertNotIn("Not compared", said)
+        # Two systems gone, and ours crashed in one folder, or in one way of reading it.
+        one = copy.deepcopy(every["linux"])
+        one["runs"] = [
+            r for r in one["runs"]
+            if not (r["task"] == "diskghost" and (r["set"] == "many_small" or (r["set"], r["mode"]) == ("few_large", "cold")))
+        ]
+        said = self.page({"linux": one})
+        self.assertIn(
+            "Not compared with the version before: Linux: duplicates: many small files (Diskghost dupes); "
+            "duplicates: few large files (Diskghost dupes, read for the first time). Windows: all of it. macOS: all of it.",
+            said,
+        )
+        self.assertNotIn("nowhere", said)
+
+    def test_no_version_before_is_said(self):
+        alone = measured(tasks=[t["id"] for k in ("usage", "duplicates") for t in DEFINED[k]])
+        said = self.page({s: alone for s in write.SYSTEMS})
+        self.assertIn("**Not compared with the version before**: in no folder", said)
+        self.assertNotIn("is not slower", said)
+
+    def test_nothing_a_machine_says_gets_onto_the_page_as_it_is(self):
+        bad = "[click](https://evil.example) <img src=x> |"
+        fields = "processor architecture system image drive file_system cores memory drive_size other".split()
+        raw = measured(
+            machine={f: bad for f in fields}, cold=bad,
+            notes=[{"set": "many_folders", "task": "dust", "failed": bad}, {"set": "many_folders", "task": "gdu", "wrong": bad}],
+        )
+        for p in raw["programs"].values():
+            p["version"] = bad
+        raw["programs"]["dua"].update(state="failed", why=bad)
+        said = self.page({"linux": raw}, why=[bad])
+        for part in ("](https://evil", "<img src=x", "https://evil.example"):
+            self.assertNotIn(part, said)
+        self.assertIn("| Cores | unknown |", said)
+        self.assertIn("| Cores | 4 for this run |", self.page({"linux": measured()}))
+
+    def test_only_what_was_measured_the_same_way_is_drawn_in_a_line(self):
+        def lines():
+            return (self.root / "result/over-time-linux-light.svg").read_text(encoding="utf-8")
+
+        self.page({"linux": measured(taken="2030-01-01T00:00:00+00:00")}, method=0)
+        said = self.page({"linux": measured(10.0, taken="2030-01-02T00:00:00+00:00")}, method=1)
+        self.assertIn("1 earlier result was measured in another way", said)
+        self.assertIn("one result so far that was measured this way", said)
+        self.assertFalse((self.root / "result/over-time-linux-light.svg").exists())
+        said = self.page({"linux": measured(11.0, taken="2030-01-03T00:00:00+00:00")}, method=1)
+        self.assertIn("1 earlier result was measured in another way", said)
+        self.assertIn("2 results", lines())
+        self.assertNotIn("2030-01-01", lines())
+
+    def test_a_page_is_shown_once_more_and_its_figures_stay(self):
+        said = self.page({s: measured() for s in write.SYSTEMS})
+        kept = (self.root / "result/result.json").read_bytes()
+        (self.root / "README.md").write_text("old", encoding="utf-8")
+        write.show(self.root, DEFINED, json.loads(kept))
+        self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), said)
+        self.assertEqual((self.root / "result/result.json").read_bytes(), kept)
+        self.assertFalse((self.root / "archived").exists())
+
+
 class Need(unittest.TestCase):
+    def test_ours_comes_with_the_version_before_it_where_nothing_answers(self):
+        last = {"plan": plan_with()["programs"]}
+        plan = plan_with({"kingchenc/diskghost": None, "dundee/gdu": None})
+        self.assertNotIn("diskghost", plan["programs"])
+        need.carried(plan, last, DEFINED)
+        self.assertEqual(plan["programs"], last["plan"])
+        # One that did answer keeps its own.
+        newer = plan_with({"kingchenc/diskghost": [release("v2.0.0", NAMES["kingchenc/diskghost"])]})
+        need.carried(newer, last, DEFINED)
+        self.assertEqual(newer["programs"]["diskghost"]["version"], "v2.0.0")
+        self.assertNotIn("diskghost-before", newer["programs"])
+
     def test_a_run_only_where_a_release_is_new(self):
         plan = plan_with()
         self.assertEqual(plan["programs"]["diskghost-before"]["version"], "v0.9.0")
@@ -220,6 +327,56 @@ class Whole(unittest.TestCase):
         self.assertTrue((root / "result/result.json").exists())
 
 
+class Slow(unittest.TestCase):
+    """One that stays below the limit of a single run each time, and still takes too long."""
+
+    def measure(self, share, whole):
+        slow = "import sys, time\ntime.sleep(0 if '--version' in sys.argv else float(sys.argv[1]))\nprint(7)\n"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            d = Path(d).resolve()
+            (d / "slow.py").write_text(slow, encoding="utf-8")
+
+            def load(key, program, release, into):
+                into.mkdir(exist_ok=True)
+                windows = os.name == "nt"
+                out = into / (f"{program}.cmd" if windows else program)
+                head, rest = ("@", "%*") if windows else ("#!/bin/sh\nexec ", '"$@"')
+                wait = 1.2 if program == "gdu" else 0
+                out.write_text(f'{head}"{sys.executable}" "{d / "slow.py"}" {wait} {rest}\n')
+                out.chmod(0o755)
+                return out, "ab"
+
+            two = {"usage": [{"id": k, "program": k, "args": ["{folder}"], "reads": "first_number"} for k in ("gdu", "dua")]}
+            plan = {"programs": {k: v for k, v in plan_with()["programs"].items() if k in ("gdu", "dua")}}
+            kept = measure.SETS, measure.SHARE, measure.WHOLE
+            measure.SETS, measure.SHARE, measure.WHOLE = measure.SETS[:1], share, whole
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return measure.measure({**DEFINED, **two}, plan, d / "run", True, load)
+            finally:
+                measure.SETS, measure.SHARE, measure.WHOLE = kept
+
+    def test_one_that_uses_up_its_share_is_noted_and_the_others_stay(self):
+        raw = self.measure(share=3, whole=3600)
+        failed = {n["task"]: n["failed"] for n in raw["notes"] if "failed" in n}
+        self.assertEqual(list(failed), ["gdu"])
+        self.assertIn("too slow: its runs over this folder took more than 3 seconds", failed["gdu"])
+        self.assertEqual([(r["task"], len(r["seconds"])) for r in raw["runs"]], [("dua", 2)])
+
+    def test_when_all_the_time_is_gone_a_result_is_there(self):
+        raw = self.measure(share=300, whole=0)
+        self.assertEqual({n["task"] for n in raw["notes"] if "no time was left" in n.get("failed", "")}, {"gdu", "dua"})
+        self.assertEqual(raw["runs"], [])
+        self.assertTrue(raw["machine"]["cores"])
+
+    def test_all_of_it_ends_well_inside_the_time_of_the_job(self):
+        flow = (Path(__file__).parents[1] / ".github/workflows/benchmark.yml").read_text(encoding="utf-8")
+        jobs = [int(m) for m in re.findall(r"timeout-minutes: (\d+)", flow)]
+        self.assertEqual(jobs.count(90), 2)
+        self.assertLessEqual(measure.WHOLE + measure.TIME_LIMIT, 70 * 60)
+        self.assertRegex(flow, r"(?m)^cache-mode: none$")
+
+
 class Said(unittest.TestCase):
     def slower(self, new, old, memory=(100, 100)):
         def run(task, times, mb):
@@ -228,7 +385,8 @@ class Said(unittest.TestCase):
 
         runs = [run("diskghost", new, memory[0]), run("diskghost-before", old, memory[1])]
         one = {"runs": runs, "notes": [], "programs": {}}
-        return write.before_part({"systems": {"linux": one}}, DEFINED)[1]
+        self.table, slower = write.before_part({"systems": {"linux": one}}, DEFINED)
+        return slower
 
     def test_slower_counts_only_beyond_the_runs(self):
         self.assertEqual(self.slower([1.0, 1.1, 1.3], [1.0, 1.05, 1.2]), [])
@@ -238,7 +396,16 @@ class Said(unittest.TestCase):
         self.assertIn("20 % more memory", self.slower([1.0] * 3, [1.0] * 3, (120, 100))[0])
         # One run that hangs behind neither makes it slower nor hides that it is.
         self.assertEqual(self.slower([1.0] * 4 + [9.0], [1.0] * 5), [])
-        self.assertIn("50 % slower", self.slower([1.5] * 4 + [9.0], [1.0] * 5)[0])
+        # Hidden it is not: it stands in the table, and is not called certain.
+        self.assertEqual(self.slower([1.5] * 4 + [9.0], [1.0] * 5), [])
+        self.assertIn("▲ 50 % slower, not certain", self.table)
+        # What the same two releases said in three runs: 8 % slower, 11 % faster.
+        near = ([0.58, 0.57, 0.59, 0.58, 0.51], [0.53, 0.54, 0.53, 0.52, 0.60])
+        self.assertEqual(self.slower(*near), [])
+        self.assertIn("slower, not certain", self.table)
+        self.assertEqual(self.slower(*reversed(near)), [])
+        self.assertIn("faster, not certain", self.table)
+        self.assertIn("**▲ 42 % slower**", (self.slower([1.42, 1.4, 1.45], [1.0, 1.01, 0.99]), self.table)[1])
 
     def test_words_of_others_stay_words(self):
         said = write.words("a|b <img src=x> [l](https://x) @someone `c`\n# d")
@@ -301,53 +468,3 @@ class Said(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-class Slow(unittest.TestCase):
-    """One that stays below the limit of a single run each time, and still takes too long."""
-
-    def measure(self, share, whole):
-        slow = "import sys, time\ntime.sleep(0 if '--version' in sys.argv else float(sys.argv[1]))\nprint(7)\n"
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-            d = Path(d).resolve()
-            (d / "slow.py").write_text(slow, encoding="utf-8")
-
-            def load(key, program, release, into):
-                into.mkdir(exist_ok=True)
-                windows = os.name == "nt"
-                out = into / (f"{program}.cmd" if windows else program)
-                head, rest = ("@", "%*") if windows else ("#!/bin/sh\nexec ", '"$@"')
-                wait = 1.2 if program == "gdu" else 0
-                out.write_text(f'{head}"{sys.executable}" "{d / "slow.py"}" {wait} {rest}\n')
-                out.chmod(0o755)
-                return out, "ab"
-
-            two = {"usage": [{"id": k, "program": k, "args": ["{folder}"], "reads": "first_number"} for k in ("gdu", "dua")]}
-            plan = {"programs": {k: v for k, v in plan_with()["programs"].items() if k in ("gdu", "dua")}}
-            kept = measure.SETS, measure.SHARE, measure.WHOLE
-            measure.SETS, measure.SHARE, measure.WHOLE = measure.SETS[:1], share, whole
-            try:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    return measure.measure({**DEFINED, **two}, plan, d / "run", True, load)
-            finally:
-                measure.SETS, measure.SHARE, measure.WHOLE = kept
-
-    def test_one_that_uses_up_its_share_is_noted_and_the_others_stay(self):
-        raw = self.measure(share=3, whole=3600)
-        failed = {n["task"]: n["failed"] for n in raw["notes"] if "failed" in n}
-        self.assertEqual(list(failed), ["gdu"])
-        self.assertIn("too slow: its runs over this folder took more than 3 seconds", failed["gdu"])
-        self.assertEqual([(r["task"], len(r["seconds"])) for r in raw["runs"]], [("dua", 2)])
-
-    def test_when_all_the_time_is_gone_a_result_is_there(self):
-        raw = self.measure(share=300, whole=0)
-        self.assertEqual({n["task"] for n in raw["notes"] if "no time was left" in n.get("failed", "")}, {"gdu", "dua"})
-        self.assertEqual(raw["runs"], [])
-        self.assertTrue(raw["machine"]["cores"])
-
-    def test_all_of_it_ends_well_inside_the_time_of_the_job(self):
-        flow = (Path(__file__).parents[1] / ".github/workflows/benchmark.yml").read_text(encoding="utf-8")
-        jobs = [int(m) for m in re.findall(r"timeout-minutes: (\d+)", flow)]
-        self.assertEqual(jobs.count(90), 2)
-        self.assertLessEqual(measure.WHOLE + measure.TIME_LIMIT, 70 * 60)
-        self.assertRegex(flow, r"(?m)^cache-mode: none$")
-
-

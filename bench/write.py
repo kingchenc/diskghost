@@ -1,5 +1,7 @@
 """Write the result down: tables, charts and the README, the last result archived.
 
+write.py                        : the page and the charts of the result that is there, once
+                                  more: after a change of this script, its figures untouched
 write.py PLAN FOLDER            : from the measurements in FOLDER (one JSON a system)
 write.py PLAN FOLDER --commit B : and as one commit on the branch B, by GitHub's API, so
                                   that GitHub signs it and no half of it is ever there
@@ -93,7 +95,13 @@ def checked(raw, defined):
         "taken": datetime.datetime.fromisoformat(raw["taken"]).isoformat(timespec="seconds"),
         "small": bool(raw.get("small")),
         "cold": str(raw.get("cold"))[:300],
-        "machine": {k: (v if number(v) else v and str(v)[:200]) for k, v in raw["machine"].items()},
+        "machine": {
+            **{k: number(raw["machine"].get(k)) for k in ("cores", "memory", "drive_size")},
+            **{
+                k: raw["machine"].get(k) and str(raw["machine"][k])[:200]
+                for k in ("processor", "architecture", "system", "image", "drive", "file_system")
+            },
+        },
         "programs": programs,
         "sets": sets,
         "runs": runs,
@@ -108,10 +116,10 @@ def middle(run, what="seconds"):
     return statistics.median(run[what]) if run and run[what] else None
 
 
-def wide(values):
-    """How far the runs lie apart, the fastest and the slowest of five and more left out."""
+def wide(values, stray=False):
+    """How far the runs lie apart; `stray`: without the fastest and the slowest one."""
     v = sorted(values)
-    v = v[1:-1] if len(v) >= 5 else v
+    v = v[1:-1] if stray and len(v) >= 5 else v
     return v[-1] - v[0]
 
 
@@ -120,11 +128,12 @@ def find(one, name, mode, task):
     return next(fits, None)
 
 
-def tasks_of(defined, name):
-    """The tasks for a folder: (id, name, ours)."""
+def tasks_of(defined, name, system=None):
+    """The tasks for a folder, all or those of one system: (id, name, ours)."""
     for t in defined[SETS[name][1]]:
-        p = defined["programs"][t["program"]]
-        yield t["id"], t.get("name", p["name"]), bool(p.get("ours"))
+        if system is None or system in t.get("only", [system]):
+            p = defined["programs"][t["program"]]
+            yield t["id"], t.get("name", p["name"]), bool(p.get("ours"))
 
 
 def ranked(one, defined, name, mode, what="seconds"):
@@ -139,8 +148,12 @@ def ranked(one, defined, name, mode, what="seconds"):
 
 
 def against_before(result, defined):
-    """Our release held against the one before it, both measured by turns in this run:
-    another one only where the middle values lie further apart than the runs of one."""
+    """Our release held against the one before it, both measured by turns in this run.
+
+    Another one for sure only where the middle values lie further apart than all runs of
+    either: machines that others use too make differences of a tenth out of nothing. One
+    stray run would hide a real one that way, so where they do without the fastest and
+    the slowest it is `maybe`: shown, and never at the top."""
     out = []
     for system, one in result["systems"].items():
         for name in SETS:
@@ -156,13 +169,45 @@ def against_before(result, defined):
                             continue
                         a, b = middle(old, what), middle(new, what)
                         least = {"seconds": 0.002, "memory": 2 << 20}[what]
-                        apart = max(wide(new[what]), wide(old[what]), 0.05 * a, least)
+                        beyond = lambda stray: abs(b - a) > max(
+                            wide(new[what], stray), wide(old[what], stray), 0.05 * a, least
+                        )
                         row[what] = {
                             "before": a,
                             "now": b,
-                            "is": "same" if abs(b - a) <= apart else "more" if b > a else "less",
+                            "is": "same" if not beyond(True) else "more" if b > a else "less",
+                            "maybe": not beyond(False),
                         }
                     out.append(row)
+    return out
+
+
+def not_compared(result, defined):
+    """Where our release was not held against the one before it, in words."""
+    out = []
+    for system, says in SYSTEMS.items():
+        one = result["systems"].get(system)
+        if one is None:
+            out.append(f"{says}: all of it")
+            continue
+        # Where nothing at all was read for the first time, that is said once, below.
+        modes = [m for m in MODES if m == "warm" or one["cold"] == "ok"]
+        left, any_there = [], False
+        for name, (folder, _) in SETS.items():
+            for key, task, ours in tasks_of(defined, name, system):
+                if not ours:
+                    continue
+                both = (key, f"{key}-before")
+                gone = [m for m in modes if not all(find(one, name, m, k) for k in both)]
+                any_there |= len(gone) < len(modes)
+                if len(gone) == len(modes):
+                    left.append(f"{folder.lower()} ({task})")
+                elif gone:
+                    left.append(f"{folder.lower()} ({task}, {MODES[gone[0]]})")
+        if not any_there:
+            out.append(f"{says}: all of it")
+        elif left:
+            out.append(f"{says}: {'; '.join(left)}")
     return out
 
 
@@ -312,8 +357,9 @@ def before_part(result, defined):
             by = abs(v["now"] / v["before"] - 1) * 100
             better = {"seconds": "faster", "memory": "less"}[what]
             is_worse = v["is"] == "more"
-            cells.append(f"{text}, **{marks[v['is']]} {by:.0f} % {worse if is_worse else better}**")
-            if is_worse:
+            said = f"{marks[v['is']]} {by:.0f} % {worse if is_worse else better}"
+            cells.append(f"{text}, {said}, not certain" if v["maybe"] else f"{text}, **{said}**")
+            if is_worse and not v["maybe"]:
                 where = f"{SYSTEMS[r['system']]}, {SETS[r['set']][0].lower()}, {MODES[r['mode']]}"
                 amount = f"{by:.0f} % {'slower' if what == 'seconds' else 'more memory'}"
                 slower.append(f"{r['task']} on {where}: {amount} ({text})")
@@ -322,14 +368,19 @@ def before_part(result, defined):
 
 
 def history(folder, result):
-    """All results there are, the oldest first."""
-    old = []
+    """All results that were measured as this one was, the oldest first, and how many
+    there are that were not: their figures are no fair neighbours in a chart."""
+    old, other = [], 0
     for f in sorted((folder / "archived").glob("*/result.json")):
         try:
-            old.append(json.loads(f.read_text(encoding="utf-8")))
-        except ValueError:
+            one = json.loads(f.read_text(encoding="utf-8"))
+            if one["method"] == result["method"]:
+                old.append(one)
+            else:
+                other += 1
+        except (ValueError, KeyError):
             print(f"{f} cannot be read and is left out")
-    return sorted([*old, result], key=lambda r: r["taken"])
+    return sorted([*old, result], key=lambda r: r["taken"]), other
 
 
 def draw(folder, result, defined, past):
@@ -378,8 +429,9 @@ def commands(defined):
     return table(["Program", "Command"], rows)
 
 
-def page(root, result, defined, drawn, past):
+def page(root, result, defined, drawn, past, other):
     before, slower = before_part(result, defined)
+    missing = not_compared(result, defined)
     systems = result["systems"]
     gone = [SYSTEMS[s] for s in SYSTEMS if s not in systems]
     out = [
@@ -400,7 +452,17 @@ def page(root, result, defined, drawn, past):
             + (f"\n> - and {len(slower) - 8} more, all of them in the table below" if len(slower) > 8 else "")
         )
     elif before:
-        out.append(f"> Diskghost {words(now)} is nowhere slower than {words(old)}, and needs nowhere more memory.")
+        out.append(
+            f"> Where both were measured, Diskghost {words(now)} is not slower than {words(old)}, and does not "
+            "need more memory, beyond what the runs themselves lie apart."
+        )
+    if not before:
+        out.append(
+            "> [!NOTE]\n> **Not compared with the version before**: in no folder both were measured. Whether "
+            f"Diskghost {words(now)} got slower is not known from this result."
+        )
+    elif missing:
+        out.append("> Not compared with the version before: " + ". ".join(missing) + ".")
     broken = failures(result, defined)
     if broken or gone:
         # The same failure over other folders and systems is one line.
@@ -449,15 +511,22 @@ def page(root, result, defined, drawn, past):
     if before:
         out += [
             f"## Diskghost {words(now)} against {words(old)}",
-            "Both ran by turns in the same measurement. A difference counts only where it is larger than "
-            "what the runs of one version lie apart, and than 5 %.",
+            "Both ran by turns in the same measurement. **Bold** is what is certain: the middle values lie "
+            "further apart than the fastest and the slowest run of either version, and more than 5 %. *Not "
+            "certain*: they do only where the fastest and the slowest run of each are left out, so a stray run, or "
+            "chance, can be the reason. Only what is certain stands at the top of this page.",
             f"<details{' open' if slower else ''}>\n<summary><b>Each measurement</b></summary>\n\n{before}\n\n</details>",
         ]
     out.append("## Over time")
+    if other:
+        out.append(
+            f"{other} earlier {'result was' if other == 1 else 'results were'} measured in another way, and "
+            "cannot be drawn beside these."
+        )
     if drawn["over"]:
         out += [picture(f"over-time-{s}", f"Time over {len(past)} results on {SYSTEMS[s]}") for s in drawn["over"]]
     else:
-        out.append("There is one result so far. From the second on, this shows how each program changes.")
+        out.append("There is one result so far that was measured this way. From the second on, this shows how each program changes.")
     some = next(iter(systems.values()))["sets"]
     f = lambda name, what: f"{some[name][what]:,.0f}" if some.get(name, {}).get(what) is not None else "?"
     out += [
@@ -548,11 +617,17 @@ def write(root, defined, plan, raws):
     archive(root)
     folder = root / "result"
     folder.mkdir()
-    past = history(root, result)
-    drawn = draw(folder, result, defined, past)
     (folder / "result.json").write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8", newline="\n")
-    (root / "README.md").write_text(page(root, result, defined, drawn, past), encoding="utf-8", newline="\n")
+    show(root, defined, result)
     return result
+
+
+def show(root, defined, result):
+    """The charts and the page of a result that is there."""
+    past, other = history(root, result)
+    drawn = draw(root / "result", result, defined, past)
+    said = page(root, result, defined, drawn, past, other)
+    (root / "README.md").write_text(said, encoding="utf-8", newline="\n")
 
 
 def git(root, *args):
@@ -602,9 +677,11 @@ def commit(root, branch, repo, message):
 def main():
     import os
 
-    plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     root = HERE.parent
     defined = json.loads((HERE / "programs.json").read_text(encoding="utf-8"))
+    if len(sys.argv) == 1:
+        return show(root, defined, json.loads((root / "result/result.json").read_text(encoding="utf-8")))
+    plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     raws = {}
     for system in SYSTEMS:
         for f in Path(sys.argv[2]).rglob(f"{system}.json"):
