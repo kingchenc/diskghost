@@ -10,20 +10,24 @@
 //!
 //! What is counted matches the walk: the unnamed data stream of each file
 //! (logical size, or the allocated size for sparse / compressed / cloud files),
-//! one entry per hard link (and which are one file), symbolic links and junctions skipped, NTFS
-//! metafiles (`$MFT`, `$Extend`, …) left out.
+//! one entry per hard link (and which are one file), symbolic links and junctions named and not
+//! followed, NTFS metafiles (`$MFT`, `$Extend`, …) left out.
 
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{c_void, OsString};
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use rayon::prelude::*;
 
 use crate::ignore::Rules;
 use crate::names::Known;
+use crate::pages::Pages;
 use crate::walk::Batch;
 use crate::{FileEntry, Options, Progress};
 
@@ -44,6 +48,113 @@ const ATTR_END: u32 = 0xFFFF_FFFF;
 const COMPRESSED_OR_SPARSE: u16 = 0x0001 | 0x8000;
 /// The bit of a reparse tag that says: this stands for something elsewhere.
 const NAME_SURROGATE: u32 = 0x2000_0000;
+/// The tag of a file that Windows keeps compressed (CompactOS, `compact /exe`), and the
+/// name of the stream that holds what it is then.
+const PACKED: u32 = 0x8000_0017;
+const PACKED_STREAM: &str = "WofCompressedData";
+
+/// How a folder is best read, where both ways can be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pays {
+    /// Folder by folder.
+    Folders,
+    /// By the table.
+    Table,
+    /// Folder by folder, and by the table once that has taken so long: then it takes
+    /// about twice as long as the better way at most, whatever is in the folder and
+    /// whether it was read before.
+    TableAfter(Duration),
+}
+
+/// Which way pays for `root`, where [`Options::mft_where_it_pays`] asks.
+pub(crate) fn pays(root: &Path, opts: &Options) -> Pays {
+    if opts.mft || !opts.mft_where_it_pays || opts.follow_symlinks {
+        return Pays::Folders;
+    }
+    let Ok(at) = std::path::absolute(root) else {
+        return Pays::Folders;
+    };
+    // Only an administrator is told, and only of NTFS.
+    let Some(records) = drive_letter(&at).and_then(records) else {
+        return Pays::Folders;
+    };
+    if opts.max_depth.is_some() {
+        // How much lies so far up nobody knows.
+        return way(false, None, records);
+    }
+    let whole = at.parent().is_none();
+    let known = || crate::drives::files_known(&crate::data_dir()?, &at);
+    way(whole, if whole { None } else { known() }, records)
+}
+
+/// The same for a `whole` drive, or a folder of so many `files`, on a drive whose table
+/// has so many `records`.
+fn way(whole: bool, files: Option<u64>, records: u64) -> Pays {
+    /// The table is read as a whole. A folder with a sixteenth of it takes about as long
+    /// folder by folder where it was read before, and else many times as long.
+    const PART: u64 = 16;
+    /// What reading the table takes, as measured on GitHub's machines.
+    const FIRST: Duration = Duration::from_millis(300);
+    const EACH: Duration = Duration::from_nanos(3000);
+    if whole || files.is_some_and(|f| f.saturating_mul(PART) >= records) {
+        return Pays::Table;
+    }
+    let records = u32::try_from(records).unwrap_or(u32::MAX);
+    Pays::TableAfter(FIRST + EACH.saturating_mul(records))
+}
+
+/// How many records the table of this drive has. Asked, and not read: the first reading
+/// from a drive can take a second where much was written to it.
+fn records(letter: char) -> Option<u64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            code: u32,
+            input: *const c_void,
+            input_len: u32,
+            output: *mut c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    const GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
+    let volume = open_volume(letter).ok()?;
+    // NTFS_VOLUME_DATA_BUFFER
+    let mut data = [0u64; 12];
+    let mut got = 0u32;
+    // SAFETY: an open handle, and a buffer as long as said.
+    let done = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle().cast(),
+            GET_NTFS_VOLUME_DATA,
+            std::ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            std::mem::size_of_val(&data) as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    // The length of a record in bytes, and of all of the table that is in use.
+    let (record, table) = (data[6] & 0xFFFF_FFFF, data[7]);
+    (done != 0 && got as usize >= 64 && record > 0).then(|| table / record)
+}
+
+/// The same for the drive that `path` lies on.
+#[cfg(test)]
+pub(crate) fn records_of(path: &Path) -> Option<u64> {
+    drive_letter(path).and_then(records)
+}
+
+/// The volume itself, which only an administrator can open. It stays usable.
+fn open_volume(letter: char) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7) // read | write | delete
+        .open(format!(r"\\.\{letter}:"))
+}
 
 /// Why the MFT could not be used.
 #[derive(Debug)]
@@ -256,6 +367,10 @@ struct Rec {
     tag_at: Option<u64>,
     /// From the unnamed data stream's first extent: (on-disk, logical) size.
     data: Option<(u64, u64)>,
+    /// The tag of a file that Windows keeps compressed.
+    packed: bool,
+    /// What is set aside for its compressed stream.
+    packed_size: Option<u64>,
 }
 
 /// Parse one fixed-up record.
@@ -328,10 +443,21 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
                     r.data = size;
                 }
             }
+            // Only in its first extent, as above. One so small that it lies in the
+            // record is left to Windows.
+            ATTR_DATA if a.value.is_none() && u64_at(a.raw, 0x10) == Some(0) => {
+                if is_named(a.raw, PACKED_STREAM) {
+                    let sparse = a.flags & COMPRESSED_OR_SPARSE != 0;
+                    r.packed_size = u64_at(a.raw, if sparse { 0x40 } else { 0x28 });
+                }
+            }
             ATTR_REPARSE_POINT => {
                 r.reparse = true;
                 match a.value {
-                    Some(v) => r.surrogate = is_surrogate(v),
+                    Some(v) => {
+                        r.surrogate = is_surrogate(v);
+                        r.packed = u32_at(v, 0) == Some(PACKED);
+                    }
                     None => r.tag_at = runs(a.raw).first().map(|run| run.0),
                 }
             }
@@ -342,6 +468,20 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
         r.short = dos_names;
     }
     Some(r)
+}
+
+/// Whether the attribute `raw` has this name.
+fn is_named(raw: &[u8], name: &str) -> bool {
+    let (Some(&long), Some(at)) = (raw.get(9), u16_at(raw, 0x0A)) else {
+        return false;
+    };
+    let (at, long) = (usize::from(at), usize::from(long) * 2);
+    let own = raw.get(at..at + long).unwrap_or_default();
+    own.len() == name.len() * 2
+        && own
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .eq(name.encode_utf16())
 }
 
 /// Whether a reparse point of this content is a symlink, a junction or the like.
@@ -383,8 +523,8 @@ fn read_tags(volumes: &[File], cluster: u64, mut records: Vec<&mut Rec>) -> std:
         .try_for_each(|(i, group)| {
             let first = place(group[0]);
             let last = place(group[group.len() - 1]);
-            let mut buf = Aligned::new(((last - first + 1) * cluster) as usize);
-            let buf = buf.as_mut();
+            let mut buf = Pages::new(((last - first + 1) * cluster) as usize);
+            let buf = &mut *buf;
             let got = read_at(&volumes[i % volumes.len()], buf, first * cluster)?;
             for r in group {
                 let at = ((place(r) - first) * cluster) as usize;
@@ -426,24 +566,6 @@ impl Trace {
     }
 }
 
-/// A zeroed, page-aligned buffer (volume reads must be sector-aligned).
-struct Aligned {
-    buf: Vec<u8>,
-    start: usize,
-    len: usize,
-}
-
-impl Aligned {
-    fn new(len: usize) -> Aligned {
-        let buf = vec![0u8; len + 4096];
-        let start = buf.as_ptr().align_offset(4096);
-        Aligned { buf, start, len }
-    }
-    fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[self.start..self.start + self.len]
-    }
-}
-
 /// Volume handles read from in parallel: synchronous reads on one handle are
 /// served one after another, so each reader thread gets its own.
 const HANDLES: usize = 4;
@@ -459,24 +581,20 @@ fn read_table(
     let letter = drive_letter(root).ok_or(MftError::NotADrive)?;
     // Buffered on purpose: reading without the cache was measured to be no
     // faster the first time, and through it a repeated scan comes from RAM.
-    let open = || {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(7) // read | write | delete: the volume stays usable
-            .open(format!(r"\\.\{letter}:"))
-            .map_err(MftError::Open)
-    };
+    let open = || open_volume(letter).map_err(MftError::Open);
     let volume = open()?;
     trace.mark("open volume");
 
-    let mut boot = Aligned::new(4096);
-    volume.seek_read(boot.as_mut(), 0)?;
-    let g = geometry(boot.as_mut())?;
+    // The first reading by a handle takes its time where much was written: Windows brings
+    // the drive up to date before. So the table is that of now, without asking for it.
+    let mut boot = Pages::new(4096);
+    volume.seek_read(&mut boot, 0)?;
+    let g = geometry(&boot)?;
 
     // Record 0 describes the MFT itself: where its pieces are on the volume.
-    let mut first_buf = Aligned::new(g.record.max(g.cluster).max(4096) as usize);
-    volume.seek_read(first_buf.as_mut(), g.mft_lcn * g.cluster)?;
-    let first = &mut first_buf.as_mut()[..g.record as usize];
+    let mut first_buf = Pages::new(g.record.max(g.cluster).max(4096) as usize);
+    volume.seek_read(&mut first_buf, g.mft_lcn * g.cluster)?;
+    let first = &mut first_buf[..g.record as usize];
     if !fixup(first) {
         return Err(MftError::NotNtfs("unreadable $MFT record"));
     }
@@ -531,8 +649,8 @@ fn read_table(
             let volume = &handles[c % HANDLES];
             // Whole clusters (the table may end mid-cluster).
             let len = n.div_ceil(g.cluster) * g.cluster;
-            let mut buf = Aligned::new(len as usize);
-            let buf = buf.as_mut();
+            let mut buf = Pages::new(len as usize);
+            let buf = &mut *buf;
             let got = read_at(volume, buf, off)?.min(n as usize);
             let mut out = Vec::with_capacity(got / record);
             for (i, rec) in buf[..got].chunks_exact_mut(record).enumerate() {
@@ -573,7 +691,14 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
     nodes.resize_with(count, || None);
     let mut extensions = Vec::new();
     let mut short = Vec::new();
+    // Of files that Windows keeps compressed: the tag and the size, which can stand in
+    // two records.
+    let mut packed: HashMap<u64, (bool, Option<u64>)> = HashMap::new();
     for (index, mut r) in records {
+        if r.packed || r.packed_size.is_some() {
+            let one = packed.entry(r.base).or_default();
+            *one = (one.0 || r.packed, one.1.or(r.packed_size));
+        }
         if !r.short.is_empty() {
             short.push((r.base, std::mem::take(&mut r.short)));
         }
@@ -602,6 +727,13 @@ fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<
             }
             n.surrogate |= r.surrogate;
             n.cloud |= r.reparse && !r.surrogate;
+        }
+    }
+    // Nothing is asked of Windows where the table says it.
+    for (base, one) in packed {
+        if let (Some(Some(n)), (true, Some(size))) = (nodes.get_mut(base as usize), one) {
+            n.cloud = false;
+            n.size.0 = size;
         }
     }
     // A short name is one of its own only where no record has a long one.
@@ -636,6 +768,9 @@ pub(crate) struct Entry<'a> {
     /// The number Windows says it has.
     pub(crate) number: u64,
     pub(crate) name: &'a OsString,
+    /// A symlink, a junction or the like: neither counted nor followed.
+    pub(crate) link: bool,
+    /// A folder, and no link to one.
     pub(crate) is_dir: bool,
     /// A cloud placeholder (file or folder): sizes and contents must be
     /// asked from Windows.
@@ -699,19 +834,26 @@ impl Table {
         }
     }
 
+    /// This record is a link.
+    #[cfg(test)]
+    pub(crate) fn make_link(&mut self, record: usize) {
+        self.nodes[record].as_mut().unwrap().surrogate = true;
+    }
+
     /// Read the MFT of the volume holding `root`.
     pub(crate) fn read(
         root: &Path,
         threads: Option<usize>,
         progress: &Progress,
     ) -> Result<Table, MftError> {
+        let root = &std::path::absolute(root).map_err(MftError::Io)?;
         let mut trace = Trace::new();
         let nodes = read_table(root, threads, progress, &mut trace)?;
         let mut links: Vec<Link> = Vec::new();
         for (index, n) in nodes.iter().enumerate() {
             let Some(n) = n else { continue };
             let index = index as u64;
-            if (index < FIRST_USER_RECORD && index != ROOT) || n.surrogate {
+            if index < FIRST_USER_RECORD && index != ROOT {
                 continue;
             }
             for (k, (parent, _)) in n.names.iter().enumerate() {
@@ -754,7 +896,8 @@ impl Table {
                 record: u64::from(l.1),
                 number: u64::from(n.used) << 48 | u64::from(l.1),
                 name: &n.names[l.2 as usize].1,
-                is_dir: n.is_dir,
+                link: n.surrogate,
+                is_dir: n.is_dir && !n.surrogate,
                 cloud: n.cloud || self.synced.contains(&u64::from(l.1)),
                 size: n.size.0,
                 logical: n.size.1,
@@ -767,6 +910,17 @@ impl Table {
     /// The record of the folder `root` names (matched without regard to
     /// case, like Windows does) and its path as spelled on disk.
     pub(crate) fn find(&self, root: &Path) -> Result<u64, MftError> {
+        let root = std::path::absolute(root).map_err(MftError::Io)?;
+        self.find_as_named(&root).or_else(|why| {
+            // By a short name (`RUNNER~1`) or through a junction: once more by its own.
+            match std::fs::canonicalize(&root) {
+                Ok(own) if drive_letter(&own) == drive_letter(&root) => self.find_as_named(&own),
+                _ => Err(why),
+            }
+        })
+    }
+
+    fn find_as_named(&self, root: &Path) -> Result<u64, MftError> {
         let mut at = ROOT;
         for c in root.components() {
             match c {
@@ -842,6 +996,10 @@ pub(crate) fn walk(
             if rules.excluded(&p) {
                 continue;
             }
+            if e.link {
+                b.others.push(p);
+                continue;
+            }
             if rules.ignored(&p, None) {
                 b.ignore(p, e.is_dir);
                 continue;
@@ -877,6 +1035,8 @@ pub(crate) fn walk(
                 b.modified.push(e.modified);
                 b.known.push(e.known());
                 b.numbers.push(e.number);
+                // The table alone does not say whether such a one is here by now.
+                b.away.push(e.cloud);
             }
         }
         progress.bytes.store(bytes, Ordering::Relaxed);
@@ -901,9 +1061,8 @@ pub(crate) fn walk_cloud(
             break;
         }
         let local = Options {
-            mft: false,
             max_depth: opts.max_depth.map(|m| m.saturating_sub(*depth)),
-            ..opts.clone()
+            ..opts.by_folders()
         };
         if local.max_depth == Some(0) {
             continue;
@@ -1033,6 +1192,113 @@ mod tests {
             let more = outside(record(40, false, &[]), ATTR_DATA, flags, sizes, &run(9));
             assert_eq!(size(&[(40, record(0, false, &name)), (50, more)]), want);
         }
+    }
+
+    /// The same record with one more stream of this name, and what is set aside for it.
+    fn stream(rec: Vec<u8>, name: &str, allocated: u64) -> Vec<u8> {
+        let at = u32_at(&rec, 0x18).unwrap() as usize - 8;
+        let mut more: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let long = more.len();
+        more.extend(run(9));
+        let mut rec = outside(rec, ATTR_DATA, 0, [allocated, 7000, 0], &more);
+        rec[at + 9] = (long / 2) as u8;
+        rec[at + 0x0A] = 0x48; // the name, and the runs behind it
+        rec[at + 0x20] = 0x48 + long as u8;
+        rec
+    }
+
+    /// The same record as a reparse point with this tag.
+    fn tagged(rec: Vec<u8>, tag: u32) -> Vec<u8> {
+        let at = u32_at(&rec, 0x18).unwrap() as usize - 8;
+        let mut rec = outside(rec, ATTR_REPARSE_POINT, 0, [0; 3], &[]);
+        rec[at + 8] = 0; // in the record
+        rec[at + 0x10..at + 0x14].copy_from_slice(&4u32.to_le_bytes());
+        rec[at + 0x14..at + 0x16].copy_from_slice(&0x18u16.to_le_bytes());
+        rec[at + 0x18..at + 0x1C].copy_from_slice(&tag.to_le_bytes());
+        rec
+    }
+
+    /// Windows itself is not asked for each of the many files of its own that it keeps
+    /// compressed: their size is in the table.
+    #[test]
+    fn a_file_windows_keeps_compressed_has_its_size_in_the_table() {
+        const CLOUD: u32 = 0x9000_001A;
+        let told = |records: &[(u64, Vec<u8>)]| {
+            let parsed = records.iter().map(|(i, r)| (*i, parse(*i, r).unwrap()));
+            let node = merge(parsed, 64).swap_remove(40).unwrap();
+            (node.cloud, node.size)
+        };
+        let name = [(5, 3, "notepad.exe")];
+        // Its own stream is as long as it seems, and empty.
+        let file = |base, name: &[(u64, u8, &str)]| {
+            let rec = record(base, false, name);
+            outside(rec, ATTR_DATA, 0x8000, [1 << 20, 1_000_000, 0], &run(8))
+        };
+        let packed = |rec| stream(rec, PACKED_STREAM, 425_984);
+        let want = (false, (425_984, 1_000_000));
+        let one = packed(tagged(file(0, &name), PACKED));
+        assert_eq!(told(&[(40, one)]), want);
+        // The stream in a record of its own, which can come first.
+        let (base, more) = (
+            tagged(file(0, &name), PACKED),
+            packed(record(40, false, &[])),
+        );
+        assert_eq!(told(&[(40, base.clone()), (50, more.clone())]), want);
+        assert_eq!(told(&[(30, more), (40, base.clone())]), want);
+        // Not said here, of the cloud, or by another name: Windows is asked.
+        let asked = (true, (0, 1_000_000));
+        assert_eq!(told(&[(40, base.clone())]), asked);
+        let cloud = packed(tagged(file(0, &name), CLOUD));
+        assert_eq!(told(&[(40, cloud)]), asked);
+        assert_eq!(
+            told(&[(40, stream(base, "WofCompressedDato", 4096))]),
+            asked
+        );
+        // The stream alone makes nothing of a file.
+        assert_eq!(
+            told(&[(40, packed(file(0, &name)))]),
+            (false, (0, 1_000_000))
+        );
+    }
+
+    #[test]
+    fn the_table_is_read_where_it_pays() {
+        let after = |us| Pays::TableAfter(Duration::from_micros(us));
+        assert_eq!(way(true, None, 1_000_000), Pays::Table);
+        // A large part of it, a small one, and one of which nobody knows.
+        assert_eq!(way(false, Some(62_500), 1_000_000), Pays::Table);
+        assert_eq!(way(false, Some(62_499), 1_000_000), after(3_300_000));
+        assert_eq!(way(false, None, 1_000_000), after(3_300_000));
+        assert_eq!(way(false, Some(3), 100), after(300_300));
+
+        let system = PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap()));
+        let asked = Options {
+            mft_where_it_pays: true,
+            ..Options::default()
+        };
+        // Not asked for, asked for anyway, or not possible.
+        let mft = true;
+        let follow_symlinks = true;
+        for opts in [
+            Options::default(),
+            Options {
+                mft,
+                ..asked.clone()
+            },
+            Options {
+                follow_symlinks,
+                ..asked.clone()
+            },
+        ] {
+            assert_eq!(pays(&system, &opts), Pays::Folders);
+        }
+        assert_eq!(pays(Path::new(r"\\server\share"), &asked), Pays::Folders);
+        // A drive of this machine, where the test has the right to ask.
+        let can = open_volume(drive_letter(&system).unwrap()).is_ok();
+        let want = if can { Pays::Table } else { Pays::Folders };
+        assert_eq!(pays(&system, &asked), want);
+        let below = pays(&system.join("no such folder"), &asked);
+        assert_eq!(matches!(below, Pays::TableAfter(_)), can, "{below:?}");
     }
 
     #[test]

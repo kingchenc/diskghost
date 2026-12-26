@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const SYSTEM: u32 = 0x4;
 pub(crate) const DIRECTORY: u32 = 0x10;
 pub(crate) const REPARSE_POINT: u32 = 0x400;
+/// Its content is somewhere else: offline, fetched when opened, fetched when read.
+pub(crate) const ELSEWHERE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 /// The right to list a folder, and the one to be told of a file.
 pub(crate) const LIST: u32 = 1;
 pub(crate) const ATTRIBUTES: u32 = 0x80;

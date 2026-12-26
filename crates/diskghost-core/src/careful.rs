@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::pages::Pages;
 use crate::Progress;
 
 /// Why a file was left as it was.
@@ -470,7 +471,7 @@ fn hash_of(file: &mut File, facts: &Facts, progress: &Progress) -> Result<[u8; 3
         return Err(Why::Changed);
     }
     let mut hash = blake3::Hasher::new();
-    let mut piece = vec![0u8; 4 << 20];
+    let mut piece = Pages::new(4 << 20);
     loop {
         match file.read(&mut piece) {
             Ok(0) => break,
@@ -501,7 +502,7 @@ fn equal(kept: &mut File, copy: &mut File, length: u64) -> Result<bool, Why> {
     // Pieces so big that the head of a hard disk is not sent to and fro.
     const PIECE: usize = 4 << 20;
     let piece = PIECE.min(usize::try_from(length).unwrap_or(PIECE)).max(1);
-    let (mut x, mut y) = (vec![0u8; piece], vec![0u8; piece]);
+    let (mut x, mut y) = (Pages::new(piece), Pages::new(piece));
     let mut left = length;
     while left > 0 {
         let n = piece.min(usize::try_from(left).unwrap_or(piece));
@@ -577,7 +578,9 @@ fn put_aside(
 #[cfg(windows)]
 mod system {
     use super::{put_aside, step, End, Facts, FileId, Proof, Step, Watch, Why};
-    use crate::listing::{opened, GetFileInformationByHandleEx, ATTRIBUTES, REPARSE_POINT};
+    use crate::listing::{
+        opened, GetFileInformationByHandleEx, ATTRIBUTES, ELSEWHERE, REPARSE_POINT,
+    };
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io::{Error, Result};
@@ -641,8 +644,6 @@ mod system {
     }
 
     pub(super) fn facts(file: &File) -> std::result::Result<Facts, Why> {
-        /// Offline, fetched when opened, fetched when read.
-        const ELSEWHERE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
         const NAME_SURROGATE: u32 = 0x2000_0000;
         const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
         const FILE_ID_INFO: i32 = 18;
@@ -846,12 +847,8 @@ mod system {
         if !meta.is_file() {
             return Err(Why::NotAFile);
         }
-        #[cfg(target_os = "macos")]
-        {
-            const DATALESS: u32 = 0x4000_0000;
-            if std::os::macos::fs::MetadataExt::st_flags(meta) & DATALESS != 0 {
-                return Err(Why::InTheCloud);
-            }
+        if crate::walk::in_the_cloud(meta) {
+            return Err(Why::InTheCloud);
         }
         Ok(Facts {
             id: FileId {

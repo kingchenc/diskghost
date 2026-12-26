@@ -1403,8 +1403,10 @@ impl<'a> Search<'a> {
                 // has the same number too: another one can have its length and time.
                 let known = known.filter(|past| past.ends.is_some() && now.looks_like(past));
                 let own = known.and_then(|past| {
-                    let own = crate::dupes::id_now(&path)?;
-                    (past.id == Some(own.1)).then_some((past, own))
+                    let own = crate::dupes::Now::at(&path)?;
+                    let same = own.is_as(now.length, now.modified) && !own.in_cloud;
+                    let own = own.numbered()?;
+                    (same && past.id == Some(own.1)).then_some((past, own))
                 });
                 let cand = Cand::new(path, c.facts.length, c.facts.modified, false, id);
                 match own {

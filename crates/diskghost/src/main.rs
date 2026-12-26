@@ -22,6 +22,7 @@ use serde::Serialize;
 mod cleanup;
 mod drives;
 mod ignore;
+mod mcp;
 
 /// Run `job` with a `Progress`, printing a live line to stderr while it works
 /// (only when stderr is a terminal, so JSON/pipe output stays clean).
@@ -154,8 +155,8 @@ enum Command {
             long = "in",
             value_name = "FILE",
             conflicts_with_all = [
-                "path", "max_depth", "follow_symlinks", "threads", "mft", "network",
-                "one_file_system"
+                "path", "max_depth", "follow_symlinks", "threads", "mft", "no_mft",
+                "network", "one_file_system"
             ]
         )]
         snapshot: Option<PathBuf>,
@@ -165,7 +166,7 @@ enum Command {
             long,
             conflicts_with_all = [
                 "path", "snapshot", "max_depth", "follow_symlinks", "threads", "mft",
-                "network", "one_file_system"
+                "no_mft", "network", "one_file_system"
             ]
         )]
         everywhere: bool,
@@ -216,7 +217,7 @@ enum Command {
             long,
             conflicts_with_all = [
                 "path", "reclaim", "apply", "remember", "max_depth", "follow_symlinks",
-                "mft", "network", "one_file_system"
+                "mft", "no_mft", "network", "one_file_system"
             ]
         )]
         everywhere: bool,
@@ -264,6 +265,12 @@ enum Command {
     /// Your ignore list: files, folders and patterns that `dupes` and `plan` leave
     /// out and `apply` leaves alone. Empty until you put something on it.
     Ignore(ignore::IgnoreArgs),
+    /// A server for AI assistants: they can look at drives, scan, find files and
+    /// duplicates, and propose a clean-up. They cannot delete or change a file.
+    ///
+    /// It speaks the Model Context Protocol on standard input and output. An assistant
+    /// starts it by itself, once it was told of this command.
+    Mcp,
     /// Delete a file or folder — permanently, or to the OS trash. Dry-run by default.
     Rm {
         /// File or directory to remove.
@@ -296,11 +303,15 @@ struct WalkArgs {
     /// disk). On a hard disk `dupes` reads as many files at once (default: 2).
     #[arg(long)]
     threads: Option<usize>,
-    /// Read the NTFS Master File Table instead of listing directories (much
-    /// faster on Windows; needs an administrator console, falls back to the
-    /// directory walk otherwise).
+    /// Read the NTFS Master File Table instead of listing directories (Windows;
+    /// needs an administrator console, falls back to the directory walk
+    /// otherwise). Such a console does it by itself where it is likely to be
+    /// faster: for a whole drive or a large part of one.
     #[arg(long)]
     mft: bool,
+    /// Always list the directories.
+    #[arg(long, conflicts_with = "mft")]
+    no_mft: bool,
     /// Go into network drives (NFS, SMB, sshfs and other FUSE mounts) below the
     /// root or behind a followed link too. Otherwise they are named and not
     /// read; one that is the root itself always is.
@@ -319,6 +330,7 @@ impl WalkArgs {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            mft_where_it_pays: !self.no_mft,
             network: self.network,
             one_file_system: self.one_file_system,
             ..Options::default()
@@ -690,6 +702,7 @@ fn main() -> ExitCode {
         Command::Held(args) => return cleanup::held(args, cli.json),
         Command::Drives(args) => return drives::run(args, cli.json),
         Command::Ignore(args) => return ignore::run(args, cli.json),
+        Command::Mcp => return mcp::serve(),
         Command::Rm { path, trash, apply } => {
             if !path.exists() {
                 eprintln!("error: no such path: {}", path.display());

@@ -25,6 +25,8 @@
 #[cfg(all(test, target_os = "linux"))]
 mod as_root;
 mod bounds;
+#[cfg(target_os = "macos")]
+mod bulk;
 mod careful;
 mod disk;
 mod drives;
@@ -39,10 +41,12 @@ mod listing;
 mod memory;
 #[cfg(windows)]
 mod mft;
+mod mounted;
 mod mounts;
 mod names;
 mod original;
 mod owner;
+mod pages;
 mod plan;
 mod preview;
 mod snapshot;
@@ -66,6 +70,7 @@ pub use held::{
     UndoReport,
 };
 pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
+pub use mounted::{mounted_drives, MountedDrive};
 pub use mounts::{mounts, Mount};
 pub use original::Originals;
 pub use plan::{
@@ -122,6 +127,12 @@ pub struct Options {
     /// volume, and does not follow links; otherwise the directory walk is
     /// used. See [`ScanTree::engine`] for which one ran.
     pub mft: bool,
+    /// Do that by itself where it is likely to be faster: for a whole drive, and for a
+    /// folder with a large part of its files. How many that has is known where it is
+    /// remembered (see [`remember`] and [`data_dir`]); else a scan begins folder by
+    /// folder, and changes over once that has taken longer than the table would. Without
+    /// administrator rights nothing changes, and nothing is said of it.
+    pub mft_where_it_pays: bool,
     /// Go into network drives (and FUSE ones, which may be) that are mounted
     /// below the root or reached by a followed link. By default such a folder is
     /// named as [`NotEntered`] and not read. A root on a network drive is read
@@ -134,6 +145,18 @@ pub struct Options {
     pub hide_held: bool,
 }
 
+#[cfg(windows)]
+impl Options {
+    /// The same, read folder by folder.
+    pub(crate) fn by_folders(&self) -> Options {
+        Options {
+            mft: false,
+            mft_where_it_pays: false,
+            ..self.clone()
+        }
+    }
+}
+
 /// Live progress + cancellation shared with a running scan / duplicate search.
 /// Clone it (the inner counters are shared) to observe or cancel from another
 /// thread while the operation runs.
@@ -142,6 +165,8 @@ pub struct Progress {
     files: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    /// Ends only the part of the operation that has it.
+    enough: Option<Arc<AtomicBool>>,
     phase: Arc<AtomicU64>,
     total_files: Arc<AtomicU64>,
     total_bytes: Arc<AtomicU64>,
@@ -246,7 +271,25 @@ impl Progress {
     }
     /// Whether cancellation has been requested.
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        let set = |flag: &Arc<AtomicBool>| flag.load(Ordering::Relaxed);
+        set(&self.cancel) || self.enough.as_ref().is_some_and(set)
+    }
+    /// The same operation, for a part of it that `enough` ends too.
+    #[cfg(windows)]
+    pub(crate) fn part(&self, enough: &Arc<AtomicBool>) -> Progress {
+        Progress {
+            enough: Some(enough.clone()),
+            ..self.clone()
+        }
+    }
+    /// The last walk is done anew: what it wrote down goes.
+    #[cfg(windows)]
+    pub(crate) fn forget_last(&self) {
+        if self.recording.load(Ordering::Relaxed) {
+            if let Ok(mut all) = self.recorded.lock() {
+                all.pop();
+            }
+        }
     }
 }
 
@@ -669,7 +712,7 @@ pub fn find_duplicates_with_progress(
     opts: &Options,
     progress: &Progress,
 ) -> Vec<DupGroup> {
-    dupes::find(root, min_size, opts, progress, &HashCache::new())
+    dupes::find(root, min_size, opts, progress, None)
 }
 
 /// [`find_duplicates_with_progress`] that takes hashes from `cache` for files

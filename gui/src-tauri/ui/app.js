@@ -189,8 +189,9 @@ const I18N = {
     adminBadge: "Admin", mftFallback: "MFT not used",
     phaseWalk: "Listing files", phaseWalkD: "Finding files of the same size…",
     phaseCompare: "Comparing contents (BLAKE3)", phaseCompareD: "The first search reads everything and takes longer. Later ones read only what is new or changed, and every setting then works on the result at once. Stopped, it keeps what it has found, the largest savings first.",
-    setEngine: "Scan engine", engineFast: "Fast — SSD / NVMe (default)", engineGentle: "Gentle — HDD / in the background",
-    engineFastD: "Lists many folders at once (2 threads per CPU core), and only a few on a hard disk, whose head would jump around. The right one nearly always.",
+    setEngine: "Scan engine", engineAuto: "Automatic (default)", engineFast: "Fast — SSD / NVMe", engineGentle: "Gentle — HDD / in the background",
+    engineAutoD: "Like Fast. If Diskghost runs as administrator, whole drives and large parts of one are read by the file table, as with Ultra. It never asks for these rights by itself.",
+    engineFastD: "Lists many folders at once (2 threads per CPU core), and only a few on a hard disk, whose head would jump around.",
     engineGentleD: "3 threads on every drive. Good for network drives, and keeps the PC responsive while it scans — slower on SSDs.",
     setKeep: "Snapshots kept per folder", setKeepD: "Older ones are deleted automatically. About 8 bytes per file each.",
     setLook: "Window & language", setWin: "Window size at start", setLang: "Language",
@@ -381,8 +382,9 @@ const I18N = {
     adminBadge: "Admin", mftFallback: "MFT nicht benutzt",
     phaseWalk: "Dateien auflisten", phaseWalkD: "Suche Dateien gleicher Größe…",
     phaseCompare: "Inhalte vergleichen (BLAKE3)", phaseCompareD: "Die erste Suche liest alles und dauert länger. Spätere lesen nur, was neu oder geändert ist, und jede Einstellung wirkt dann sofort auf das Ergebnis. Angehalten behält sie, was sie gefunden hat, die größte Ersparnis zuerst.",
-    setEngine: "Scan-Engine", engineFast: "Schnell — SSD / NVMe (Standard)", engineGentle: "Schonend — HDD / im Hintergrund",
-    engineFastD: "Listet viele Ordner gleichzeitig (2 Threads pro CPU-Kern), auf einer Festplatte nur wenige, weil deren Kopf sonst hin und her springt. Fast immer die richtige Wahl.",
+    setEngine: "Scan-Engine", engineAuto: "Automatisch (Standard)", engineFast: "Schnell — SSD / NVMe", engineGentle: "Schonend — HDD / im Hintergrund",
+    engineAutoD: "Wie Schnell. Läuft Diskghost als Administrator, werden ganze Laufwerke und große Teile davon über die Dateitabelle gelesen, wie bei Ultra. Nach diesen Rechten fragt es dafür nie von sich aus.",
+    engineFastD: "Listet viele Ordner gleichzeitig (2 Threads pro CPU-Kern), auf einer Festplatte nur wenige, weil deren Kopf sonst hin und her springt.",
     engineGentleD: "3 Threads auf jedem Laufwerk. Gut für Netzlaufwerke, und der PC bleibt beim Scannen flüssig — auf SSDs langsamer.",
     setKeep: "Snapshots pro Ordner behalten", setKeepD: "Ältere werden automatisch gelöscht. Etwa 8 Byte pro Datei je Snapshot.",
     setLook: "Fenster & Sprache", setWin: "Fenstergröße beim Start", setLang: "Sprache",
@@ -507,6 +509,7 @@ function walkOpts() {
     // the machine responsive; "fast" lets the walker pick (2 x CPU threads).
     threads: settings.engine === "gentle" ? 3 : null,
     mft: settings.engine === "mft",
+    mft_where_it_pays: settings.engine === "auto",
     hide_held: settings.hide_held,
     remember: settings.remember,
   };
@@ -628,8 +631,8 @@ function renderSettings() {
         checkField(t("setRemember"), t("setRememberD"), settings.remember, (v) => set({ remember: v })),
         checkField(t("setHeld"), t("setHeldD"), settings.hide_held, (v) => set({ hide_held: v }))),
       el("div", { class: "set-grid" },
-        field(t("setEngine"), t({ fast: "engineFastD", gentle: "engineGentleD", mft: "engineMftD" }[settings.engine]),
-          selectInput(settings.engine, [["fast", t("engineFast")], ["gentle", t("engineGentle")], ["mft", t("engineMft")]],
+        field(t("setEngine"), t({ auto: "engineAutoD", fast: "engineFastD", gentle: "engineGentleD", mft: "engineMftD" }[settings.engine]),
+          selectInput(settings.engine, [["auto", t("engineAuto")], ["fast", t("engineFast")], ["gentle", t("engineGentle")], ["mft", t("engineMft")]],
             (v) => set({ engine: v }, true))),
         settings.engine === "mft" && !elevated
           ? el("div", { class: "field" },
@@ -708,8 +711,8 @@ const byId = (id) => jobs.find((j) => j.id === id);
 // How a duplicate search reads. What is left out and how small is no part of it:
 // that works on the result.
 function dupeOpts() {
-  const { threads, mft, remember } = walkOpts();
-  return { threads, mft, remember };
+  const { threads, mft, mft_where_it_pays, remember } = walkOpts();
+  return { threads, mft, mft_where_it_pays, remember };
 }
 
 function enqueue(kind, path, { select = true } = {}) {

@@ -7,16 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, held_left_out, remove_path, validate_globs, DiffReport, DirSize, FileStats, HashCache,
-    HeldLeftOut, Options, Preview, Progress, RemoveMode, RemoveReport, ScanReport, ScanTree,
-    Snapshot,
+    diff, held_left_out, mounted_drives, remove_path, validate_globs, DiffReport, DirSize,
+    FileStats, HashCache, HeldLeftOut, MountedDrive, Options, Preview, Progress, RemoveMode,
+    RemoveReport, ScanReport, ScanTree, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 mod cleanup;
-mod drives;
 mod helper;
 mod path_env;
 mod remembered;
@@ -106,6 +105,8 @@ struct WalkOpts {
     threads: Option<usize>,
     /// Read the NTFS Master File Table (needs administrator rights).
     mft: bool,
+    /// The same where it pays, if this window has those rights: none are asked for.
+    mft_where_it_pays: bool,
     /// Leave the holding folders of clean-up plans out.
     hide_held: bool,
     /// Remember the files, for searches over all drives.
@@ -120,6 +121,7 @@ impl WalkOpts {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            mft_where_it_pays: self.mft_where_it_pays,
             hide_held: self.hide_held,
             // Network drives on the way are named, not read: the user scans one
             // by choosing it.
@@ -383,6 +385,7 @@ fn build_tree(
         Err(why) => {
             let walk_opts = Options {
                 mft: false,
+                mft_where_it_pays: false,
                 ..opts.to_options()
             };
             let mut tree = ScanTree::build(path, &walk_opts, progress);
@@ -656,8 +659,8 @@ fn app_version() -> &'static str {
 /// Every drive, in drive-letter / mount order. Off the UI thread: a sleeping
 /// network drive can take seconds to answer.
 #[tauri::command]
-async fn list_drives() -> Result<Vec<drives::Drive>, String> {
-    blocking(|| Ok(drives::drives())).await
+async fn list_drives() -> Result<Vec<MountedDrive>, String> {
+    blocking(|| Ok(mounted_drives())).await
 }
 
 /// Where the UI's settings are kept: with the data where that has a folder of its

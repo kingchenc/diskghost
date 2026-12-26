@@ -78,8 +78,8 @@ pub struct ScanTree {
     /// Lower-cased file extensions, indexed by [`FileRec::ext`].
     exts: Vec<Box<str>>,
     skipped: u64,
-    /// Links, sockets, devices: seen by the directory walk, neither counted nor
-    /// followed. The MFT and a snapshot do not say them.
+    /// Links, sockets, devices: seen, and neither counted nor followed. A snapshot
+    /// does not say them.
     pub(crate) others: Vec<PathBuf>,
     /// What was left out by intent, by path once the walk is done.
     not_entered: Vec<NotEntered>,
@@ -324,7 +324,10 @@ impl Builder {
             let (mut size, mut count) = (0u64, 0u64);
             let (mut folders, mut files) = (Vec::new(), Vec::new());
             for e in table.children(dir) {
-                if e.is_dir {
+                if e.link {
+                    let path = self.tree.path_of(id).join(e.name);
+                    self.tree.others.push(path);
+                } else if e.is_dir {
                     if recorder.is_some() {
                         folders.push(PathBuf::from(e.name));
                     }
@@ -384,9 +387,8 @@ impl Builder {
                 break;
             }
             let local = Options {
-                mft: false,
                 max_depth: opts.max_depth.map(|m| m.saturating_sub(depth)),
-                ..opts.clone()
+                ..opts.by_folders()
             };
             if local.max_depth == Some(0) {
                 continue;
@@ -405,11 +407,68 @@ impl Builder {
     }
 }
 
+/// Fill `b` the way that is asked for, or that pays where that is left open. Returns the
+/// engine used and, if the MFT was asked for but not used, why.
+#[cfg(windows)]
+fn fill(
+    b: &mut Builder,
+    root: &Path,
+    opts: &Options,
+    progress: &Progress,
+) -> (Engine, Option<String>) {
+    use crate::mft::Pays;
+    match crate::mft::pays(root, opts) {
+        Pays::Folders => return fill_by(b, root, opts, progress),
+        Pays::Table => {}
+        Pays::TableAfter(most) => {
+            if walk_for(most, b, root, opts, progress) {
+                return (Engine::Walk, None);
+            }
+        }
+    }
+    let by_table = Options {
+        mft: true,
+        ..opts.clone()
+    };
+    // Nobody asked for the table, so nobody is told where it could not be read.
+    (fill_by(b, root, &by_table, progress).0, None)
+}
+
+/// Fill `b` folder by folder if that takes no longer than `most`; else nothing came of
+/// it, and all is as before.
+#[cfg(windows)]
+fn walk_for(
+    most: std::time::Duration,
+    b: &mut Builder,
+    root: &Path,
+    opts: &Options,
+    progress: &Progress,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (files, bytes) = (progress.files(), progress.bytes());
+    let enough = std::sync::Arc::new(AtomicBool::new(false));
+    let (part, started) = (progress.part(&enough), std::time::Instant::now());
+    walk(root, &opts.by_folders(), &part, |batch| {
+        if started.elapsed() > most {
+            enough.store(true, Ordering::Relaxed);
+        } else {
+            b.add(batch);
+        }
+    });
+    if !enough.load(Ordering::Relaxed) || progress.cancelled() {
+        return true;
+    }
+    *b = builder(root);
+    progress.set_counts(files, bytes);
+    progress.forget_last();
+    false
+}
+
 /// Fill `b` from the MFT if asked and possible (no exclusions: those need
 /// paths), else from the directory walk. Returns the engine used and, if the
 /// MFT was asked for but not used, why.
 #[cfg(windows)]
-fn fill(
+fn fill_by(
     b: &mut Builder,
     root: &Path,
     opts: &Options,
@@ -428,11 +487,7 @@ fn fill(
         return match direct {
             Ok(()) => (Engine::Mft, None),
             Err(e) => {
-                let walk_opts = Options {
-                    mft: false,
-                    ..opts.clone()
-                };
-                let (engine, _) = walk(root, &walk_opts, progress, |batch| b.add(batch));
+                let (engine, _) = walk(root, &opts.by_folders(), progress, |batch| b.add(batch));
                 (engine, Some(e.to_string()))
             }
         };
@@ -1405,9 +1460,16 @@ mod tests {
     #[test]
     fn the_file_table_counts_as_the_walk_does() {
         let (d, big, own) = with_names("mft");
+        // A link to a folder that needs no right to be made.
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j", "b\\link", "a"])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
         let walked = scanned(&d);
         // `d` as a folder "r" of drive C, its records in no order.
-        let table = crate::mft::Table::of(&[
+        let mut table = crate::mft::Table::of(&[
             (40, true, &[(5, "r")], 0),
             (44, true, &[(40, "a")], 0),
             (41, true, &[(40, "b")], 0),
@@ -1419,7 +1481,11 @@ mod tests {
                 big,
             ),
             (43, false, &[(41, "own.txt")], own),
+            (46, true, &[(41, "link")], 0),
+            // As if the table led on behind it, which is not gone after.
+            (47, false, &[(46, "behind.txt")], own),
         ]);
+        table.make_link(46);
         let root = Path::new(r"C:\r");
         let mut b = builder(root);
         let p = Progress::default();
@@ -1452,7 +1518,135 @@ mod tests {
             (r.total_size, r.total_files, r.other_names, files, dirs)
         };
         assert_eq!(shown(&tree, root), shown(&walked, &d));
+        assert_eq!(tree.others, [root.join(r"b\link")]);
+        assert_eq!(walked.others, [d.join(r"b\link")]);
         assert_eq!(tree.root_report(0).total_size, big + own);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The table of a real drive, read as a whole, says the same of a folder as the folder
+    /// itself: also of what was written or deleted a moment ago. Only an administrator can
+    /// read it, as GitHub's machine is one; anywhere else this says that it did nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_real_file_table_says_what_is_there_now() {
+        let here = std::env::current_dir().unwrap();
+        let mut places = vec![std::env::temp_dir(), here];
+        places.dedup_by_key(|p| p.components().next().unwrap().as_os_str().to_owned());
+        places.retain(|p| crate::mft::records_of(p).is_some());
+        places.sort_by_key(|p| crate::mft::records_of(p));
+        if places.is_empty() {
+            eprintln!("not run: this needs the rights of an administrator, and NTFS");
+        }
+        // Each reading is of the whole table: of the larger one it is a single one.
+        for (nth, place) in places.iter().enumerate() {
+            a_real_file_table(place, if nth == 0 { 3 } else { 0 });
+        }
+    }
+
+    #[cfg(windows)]
+    fn a_real_file_table(place: &Path, rounds: usize) {
+        let d = place.join(format!("diskghost-real-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let output = |program: &str, args: &[&str]| {
+            let mut run = std::process::Command::new(program);
+            run.args(args).current_dir(&d).output().unwrap()
+        };
+        let run = |program: &str, args: &[&str]| {
+            let made = output(program, args);
+            assert!(made.status.success(), "{program} {args:?}: {made:?}");
+        };
+        let text: Vec<u8> = (0..300_000u32).map(|i| (i / 999) as u8).collect();
+        let names = ["plain.bin", "compressed.txt", "sparse.bin", "packed.exe"];
+        for name in names.into_iter().chain(["a/first.bin"]) {
+            write(&d.join(name), &text);
+        }
+        write(&d.join("a/deep/Ä ö 漢字.txt"), b"small");
+        write(&d.join("a/empty.txt"), b"");
+        std::fs::hard_link(d.join("a/first.bin"), d.join("second.bin")).unwrap();
+        run("cmd", &["/d", "/c", "mklink", "/j", "link", "a"]);
+        run("compact", &["/c", "compressed.txt"]);
+        // Not every drive can keep a file so. That of Windows can: it is made for it.
+        let packed = output("compact", &["/c", "/exe:xpress4k", "packed.exe"]);
+        let can = packed.status.success();
+        let system = std::env::var_os("SystemDrive").unwrap();
+        assert!(can || !place.starts_with(system), "{packed:?}");
+        run("fsutil", &["sparse", "setflag", "sparse.bin"]);
+        run(
+            "fsutil",
+            &["sparse", "setrange", "sparse.bin", "0", "262144"],
+        );
+
+        let said_of = |root: &Path, mft: bool| {
+            let opts = Options {
+                mft,
+                ..Options::default()
+            };
+            let mut t = ScanTree::build(root, &opts, &Progress::default());
+            let (engine, why) = (t.engine(), t.mft_fallback());
+            assert_eq!(engine, if mft { "mft" } else { "walk" }, "{why:?}");
+            let r = t.root_report(1000);
+            let file = |f: &FileEntry| (f.path.clone(), f.size, f.logical_size, f.counted);
+            let mut files: Vec<_> = r.top_files.iter().map(file).collect();
+            files.sort();
+            t.others.sort();
+            (r.total_size, r.total_files, r.total_dirs, files, t.others)
+        };
+        let said = |mft: bool| said_of(&d, mft);
+        let first = said(true);
+        assert_eq!(first, said(false));
+        assert_eq!((first.1, first.3.len()), (7, 8));
+        assert_eq!(first.4, [d.join("link")]);
+        let size = |name: &str| first.3.iter().find(|f| f.0 == d.join(name)).unwrap().1;
+        for less in &names[1..if can { 4 } else { 3 }] {
+            assert!(size(less) < size("plain.bin"), "{less}");
+        }
+        // Asked for through the junction, it is the folder behind it.
+        let behind = said_of(&d.join("link"), true);
+        assert_eq!(behind, said_of(&d.join("link"), false));
+        assert_eq!(behind.1, 3);
+        // Each time the table is read right after the change, before anybody looks there.
+        for round in 0..rounds {
+            for i in 0..40 {
+                write(&d.join(format!("new/{round}/{i}.bin")), &text[..1000 * i]);
+            }
+            if round > 0 {
+                std::fs::remove_dir_all(d.join(format!("new/{}", round - 1))).unwrap();
+            }
+            let other = d.join(format!("a/moved {round}.bin"));
+            std::fs::rename(d.join("plain.bin"), &other).unwrap();
+            write(&d.join("plain.bin"), &text[..100_000 * (round + 1)]);
+            let table = said(true);
+            assert_eq!(table.1, 7 + 40 + round as u64 + 1, "round {round}");
+            assert_eq!(table, said(false), "round {round}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A scan that is broken off, to go on by the file table, leaves nothing behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_that_takes_too_long_begins_anew() {
+        use std::time::Duration;
+        let (d, big, own) = with_names("anew");
+        let (opts, p) = (Options::default(), Progress::default());
+        p.record();
+        p.set_counts(3, 5);
+        let mut b = builder(&d);
+        assert!(!walk_for(Duration::ZERO, &mut b, &d, &opts, &p));
+        assert_eq!((p.files(), p.bytes(), p.cancelled()), (3, 5, false));
+        assert!(b.pending.is_empty() && b.tree.nodes.len() == 1);
+        assert!(p.recorded().is_empty());
+        // In time, it is a scan like any other; and it is written down once.
+        p.set_counts(0, 0);
+        assert!(walk_for(Duration::from_secs(600), &mut b, &d, &opts, &p));
+        assert_eq!(p.files(), 4);
+        assert_eq!(p.recorded().len(), 1);
+        assert_eq!(b.finish(false).root_report(0).total_size, big + own);
+        // The user's word ends it for good.
+        p.cancel();
+        assert!(walk_for(Duration::ZERO, &mut builder(&d), &d, &opts, &p));
         std::fs::remove_dir_all(&d).ok();
     }
 

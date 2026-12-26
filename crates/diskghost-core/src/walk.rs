@@ -36,6 +36,9 @@ pub(crate) struct Batch {
     /// The number each of `files` has on its volume, also where it has one name alone;
     /// 0 where nobody says it.
     pub(crate) numbers: Vec<u64>,
+    /// Whether the content of each of `files` may be kept in the cloud: then a look at
+    /// the file says it. Of the others the listing itself says that it is here.
+    pub(crate) away: Vec<bool>,
     /// Subdirectories (also those not descended into because of `max_depth`).
     pub(crate) subdirs: Vec<PathBuf>,
     /// Links to folders, where links are followed. One that is entered comes as a
@@ -90,6 +93,7 @@ impl Batch {
             modified: Vec::new(),
             known: Vec::new(),
             numbers: Vec::new(),
+            away: Vec::new(),
             subdirs: Vec::new(),
             links: Vec::new(),
             others: Vec::new(),
@@ -265,14 +269,19 @@ fn walk_by(
 ) -> (Engine, Option<String>) {
     // Why the MFT was asked for but not used.
     let mut fallback = None;
-    if opts.mft {
+    // What was handed over cannot be taken back, so there is no changing over here.
+    #[cfg(windows)]
+    let pays = crate::mft::pays(root, opts) == crate::mft::Pays::Table;
+    #[cfg(not(windows))]
+    let pays = false;
+    if opts.mft || pays {
         #[cfg(windows)]
         if opts.follow_symlinks {
             fallback = Some("links are followed only by the directory walk".to_string());
         } else {
             match crate::mft::walk(root, opts, progress, sink) {
                 Ok(()) => return (Engine::Mft, None),
-                Err(e) => fallback = Some(e.to_string()),
+                Err(e) => fallback = opts.mft.then(|| e.to_string()),
             }
         }
         #[cfg(not(windows))]
@@ -541,6 +550,7 @@ fn list(
         b.modified.push(m.modified);
         b.known.push(m.known);
         b.numbers.push(m.number);
+        b.away.push(m.away);
         b.files.push(FileEntry {
             path,
             size: m.size,
@@ -563,12 +573,14 @@ struct Measured {
     known: Option<Known>,
     /// Its number on its volume, 0 where nobody says it.
     number: u64,
+    /// Its content is kept in the cloud.
+    away: bool,
 }
 
 #[cfg(windows)]
 mod system {
     use super::{modified_ns, Measured};
-    use crate::listing::{opened, unix_ns, Entries, Entry, ATTRIBUTES};
+    use crate::listing::{opened, unix_ns, Entries, Entry, ATTRIBUTES, ELSEWHERE};
     use crate::names::{numbered, Known};
     use crate::{compressed_size, on_disk_size, size_by_attributes};
     use std::os::windows::fs::MetadataExt;
@@ -658,6 +670,7 @@ mod system {
                         modified: unix_ns(e.written),
                         known: known.map(|id| Known { id, by_link: false }),
                         number: e.number,
+                        away: e.attributes & ELSEWHERE != 0,
                     })
                 }
                 Found::Plain(e) => {
@@ -668,6 +681,7 @@ mod system {
                         modified: modified_ns(&meta),
                         known: None,
                         number: 0,
+                        away: meta.file_attributes() & ELSEWHERE != 0,
                     })
                 }
             }
@@ -685,6 +699,7 @@ mod system {
             modified: modified_ns(&meta),
             known: id.map(|id| Known { id, by_link: true }),
             number: id.map_or(0, |id| id.1),
+            away: meta.file_attributes() & ELSEWHERE != 0,
         })
     }
 
@@ -718,21 +733,56 @@ mod system {
         }
     }
 
-    pub(super) struct Found(DirEntry);
+    pub(super) enum Found {
+        /// With all that is asked of a file.
+        #[cfg(target_os = "macos")]
+        Listed(crate::bulk::Entry),
+        Plain(DirEntry),
+    }
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn entries(
         dir: &Path,
     ) -> std::io::Result<impl Iterator<Item = std::io::Result<Found>>> {
-        Ok(std::fs::read_dir(dir)?.map(|e| e.map(Found)))
+        Ok(std::fs::read_dir(dir)?.map(|e| e.map(Found::Plain)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn entries(
+        dir: &Path,
+    ) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<Found>>>> {
+        match crate::bulk::Entries::open(dir) {
+            Ok(all) => Ok(Box::new(all.map(|e| e.map(Found::Listed)))),
+            // Not every file system can be asked that way.
+            Err(_) => {
+                let all = std::fs::read_dir(dir)?;
+                Ok(Box::new(all.map(|e| e.map(Found::Plain))))
+            }
+        }
     }
 
     impl Found {
         pub(super) fn path(&self) -> PathBuf {
-            self.0.path()
+            match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => e.path.clone(),
+                Found::Plain(e) => e.path(),
+            }
         }
 
         pub(super) fn kind(&self) -> Option<Kind> {
-            let kind = self.0.file_type().ok()?;
+            let kind = match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => {
+                    return Some(match e.kind()? {
+                        crate::bulk::Kind::File => Kind::File,
+                        crate::bulk::Kind::Dir => Kind::Dir,
+                        crate::bulk::Kind::Link => Kind::Link,
+                        crate::bulk::Kind::Other => Kind::Other,
+                    })
+                }
+                Found::Plain(e) => e.file_type().ok()?,
+            };
             Some(if kind.is_symlink() {
                 Kind::Link
             } else if kind.is_dir() {
@@ -745,12 +795,36 @@ mod system {
         }
 
         pub(super) fn device(&self) -> Option<u64> {
-            device(&self.0.metadata().ok()?, Path::new(""))
+            // The folder itself is asked: a listing can say what lies below a mount.
+            let meta = match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => std::fs::symlink_metadata(&e.path),
+                Found::Plain(e) => e.metadata(),
+            };
+            device(&meta.ok()?, Path::new(""))
         }
 
         pub(super) fn measure(&self, _volume: Volume, follow: bool) -> Option<Measured> {
-            let meta = self.0.metadata().ok()?;
-            Some(measured(&meta, &self.0.path(), follow, false))
+            match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => {
+                    let facts = e.facts()?;
+                    let twice = facts.names > 1 || follow;
+                    let id = twice.then(|| crate::names::numbered(facts.device, facts.number));
+                    Some(Measured {
+                        size: facts.allocated,
+                        length: facts.length,
+                        modified: facts.modified,
+                        known: id.flatten().map(|id| Known { id, by_link: false }),
+                        number: facts.number,
+                        away: facts.in_cloud,
+                    })
+                }
+                Found::Plain(e) => {
+                    let meta = e.metadata().ok()?;
+                    Some(measured(&meta, &e.path(), follow, false))
+                }
+            }
         }
     }
 
@@ -764,6 +838,7 @@ mod system {
             number: std::os::unix::fs::MetadataExt::ino(meta),
             #[cfg(not(unix))]
             number: 0,
+            away: super::in_the_cloud(meta),
         }
     }
 
@@ -795,6 +870,21 @@ mod system {
     #[cfg(not(unix))]
     pub(super) fn device(_meta: &Metadata, _path: &Path) -> Option<u64> {
         None
+    }
+}
+
+/// Whether the content of a file is only in the cloud, by what the system says of it.
+#[cfg(not(windows))]
+pub(crate) fn in_the_cloud(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const DATALESS: u32 = 0x4000_0000;
+        std::os::macos::fs::MetadataExt::st_flags(meta) & DATALESS != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        false
     }
 }
 

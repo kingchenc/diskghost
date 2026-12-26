@@ -44,9 +44,13 @@ pub struct PlanArgs {
     #[arg(long)]
     threads: Option<usize>,
     /// Read the NTFS Master File Table instead of listing directories (Windows,
-    /// administrator console).
+    /// administrator console, which does it by itself for a whole drive or a large
+    /// part of one).
     #[arg(long)]
     mft: bool,
+    /// Always list the directories.
+    #[arg(long, conflicts_with = "mft")]
+    no_mft: bool,
     /// Go into network drives below the folders too.
     #[arg(long)]
     network: bool,
@@ -116,6 +120,7 @@ pub fn plan(args: PlanArgs, json: bool) -> ExitCode {
             ignore,
             threads: args.threads,
             mft: args.mft,
+            mft_where_it_pays: !args.no_mft,
             network: args.network,
             one_file_system: args.one_file_system,
             ..Options::default()

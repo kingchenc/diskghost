@@ -6,24 +6,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
-use diskghost_core::disk_space;
+use crate::disk_space;
 use serde::Serialize;
 
 /// A drive / mounted volume that can be scanned as a whole.
 #[derive(Serialize)]
-pub struct Drive {
+pub struct MountedDrive {
     /// Root path to scan (`C:\`, `/`, `/Volumes/Backup`).
-    path: String,
+    pub path: String,
     /// Volume label, if it has one.
-    label: String,
+    pub label: String,
     /// Filesystem (`NTFS`, …), if known.
-    fs: String,
+    pub fs: String,
     /// `fixed`, `removable`, `network` or `other`.
-    kind: String,
+    pub kind: String,
     /// Both 0 where it does not say: a network drive whose server is gone, a disk
     /// that could not be mounted when it was asked.
-    total: u64,
-    free: u64,
+    pub total: u64,
+    pub free: u64,
 }
 
 /// How long one drive may take to answer.
@@ -31,7 +31,7 @@ const PATIENCE: Duration = Duration::from_secs(3);
 
 /// Every drive, in drive-letter / mount order. All of them are asked at once, and
 /// one that does not answer is listed without its figures.
-pub fn drives() -> Vec<Drive> {
+pub fn mounted_drives() -> Vec<MountedDrive> {
     let found = system::found();
     let answers: Vec<_> = found
         .into_iter()
@@ -48,7 +48,7 @@ pub fn drives() -> Vec<Drive> {
             return None;
         }
         let f = f.unwrap_or_default();
-        Some(Drive {
+        Some(MountedDrive {
             label: f.label.unwrap_or(d.label),
             fs: f.fs.unwrap_or(d.fs),
             kind: d.kind.into(),
@@ -230,7 +230,7 @@ mod system {
 
     pub(super) fn found() -> Vec<Found> {
         let user = std::env::var("USER").unwrap_or_default();
-        let mounts = diskghost_core::mounts();
+        let mounts = crate::mounts();
         if mounts.is_empty() {
             return folders(&user);
         }
@@ -286,7 +286,7 @@ use choice::{named, root, usual_places};
 #[cfg(any(not(windows), test))]
 mod choice {
     use super::Found;
-    use diskghost_core::Mount;
+    use crate::Mount;
     use std::path::{Path, PathBuf};
 
     /// File systems that hold no data of their own: memory, the system's own
@@ -413,7 +413,7 @@ mod choice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use diskghost_core::Mount;
+    use crate::Mount;
 
     /// `point fs device part`, a network mount marked by `net`.
     fn table(lines: &str) -> Vec<Mount> {
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn this_machine_has_a_drive() {
-        let all = drives();
+        let all = mounted_drives();
         println!("{}", serde_json::to_string(&all).unwrap());
         let start = if cfg!(windows) { ":\\" } else { "/" };
         assert!(all.iter().any(|d| d.path.ends_with(start) && d.total > 0));

@@ -91,9 +91,9 @@ pub struct FindReport {
     /// Hits that are counted above but not listed.
     pub not_listed: u64,
     /// Links, junctions, sockets and devices whose name matches, by path: they
-    /// are no files or folders of the tree, so they are no hits. Known only
-    /// where the disk was read folder by folder; a search for files or folders
-    /// alone, or for a size, leaves them out.
+    /// are no files or folders of the tree, so they are no hits. A snapshot does
+    /// not know them; a search for files or folders alone, or for a size, leaves
+    /// them out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<PathBuf>,
     /// `false` where only folders are known (a snapshot of format 1): files
