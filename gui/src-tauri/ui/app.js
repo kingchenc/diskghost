@@ -556,7 +556,9 @@ const byId = (id) => jobs.find((j) => j.id === id);
 // Walk options of a duplicate search: unless program and game files are
 // included on purpose, they are not even read.
 function dupeOpts(includeProt) {
-  return { ...walkOpts(), skip_programs: !includeProt };
+  const o = walkOpts();
+  if (!includeProt) o.exclude = [...new Set([...o.exclude, ...protectedExcludes()])];
+  return o;
 }
 
 function enqueue(kind, path, { select = true, includeProt = false } = {}) {
@@ -1861,7 +1863,6 @@ try {
     adaptToElevation();
     if (!active()) renderMain();
   });
-  setPrograms(JSON.parse(await invoke("program_lists")));
   try { settings = mergeSettings(await invoke("load_settings")); } catch (_) { /* defaults */ }
   applyI18n();
   updateExcludeChip();

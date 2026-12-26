@@ -3,8 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A folder of the test's own. Not the system's own one for such things: that is
-/// among the programs' folders on Windows and on a Mac.
+/// A folder of the test's own.
 fn scratch(label: &str) -> PathBuf {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let d = base.join(format!("diskghost-cleanup-{}-{label}", std::process::id()));

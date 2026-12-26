@@ -172,18 +172,16 @@ fn a_file_with_several_names_is_one_copy() {
 }
 
 #[test]
-fn programs_and_what_was_thrown_away_are_left_alone() {
-    let d = tmpdir("plan-theirs");
+fn what_was_thrown_away_is_left_alone() {
+    let d = tmpdir("plan-thrown");
     let root = d.join("root");
     put(&root, "mine", &[1; 9_000]);
-    for theirs in [
-        "steamapps/x",
-        "lib.dll",
+    for thrown in [
         ".diskghost-held/1/files/mine",
         ".Trash-1000/files/mine",
         "$Recycle.Bin/mine",
     ] {
-        put(&root, theirs, &[1; 9_000]);
+        put(&root, thrown, &[1; 9_000]);
     }
     let file = d.join("plan.jsonl");
     assert_eq!(plan(&root, &file, &PlanOptions::default()).groups, 0);
@@ -197,13 +195,27 @@ fn programs_and_what_was_thrown_away_are_left_alone() {
         assert!(!file.exists(), "a plan was begun");
         e.unwrap_err().to_string()
     };
-    assert!(refused("root/steamapps/x", &[]).contains("no folder"));
-    std::fs::create_dir_all(root.join("steamapps/game")).unwrap();
-    assert!(refused("root/steamapps/game", &[]).contains("program"));
+    assert!(refused("root/mine", &[]).contains("no folder"));
     assert!(refused("root/.diskghost-held/1", &[]).contains("holding"));
     assert!(refused("root/$Recycle.Bin", &[]).contains("trash"));
     assert!(refused("root", &["root/.Trash-1000/files"]).contains("trash"));
     assert!(refused("nowhere", &[]).contains("nowhere"));
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// No name makes a file one that is hidden: what is equal is in the plan.
+#[test]
+fn files_of_programs_are_files_like_others() {
+    let d = tmpdir("plan-programs");
+    let root = d.join("root");
+    for f in ["Program Files/App/lib.dll", "node_modules/a/x", "mine"] {
+        put(&root, f, &[1; 9_000]);
+    }
+    put(&root, "Program Files/App/second.dll", &[1; 9_000]);
+    let opts = PlanOptions::default();
+    assert_eq!(plan(&root, &d.join("all.jsonl"), &opts).remove, 3);
+    let within = plan(&root.join("Program Files"), &d.join("in.jsonl"), &opts);
+    assert_eq!(within.remove, 1);
     std::fs::remove_dir_all(&d).ok();
 }
 

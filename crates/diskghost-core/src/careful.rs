@@ -66,8 +66,6 @@ pub enum Why {
     OtherDrive,
     /// Another program has it open.
     InUse,
-    /// It is part of a program or a game.
-    Protected,
     /// It, or the kept file, is in a trash or a holding folder.
     ThrownAway,
     /// Its drive is not there.
@@ -109,7 +107,6 @@ impl std::fmt::Display for Why {
             Why::NoSafeMove => "this file system cannot move a file without replacing another",
             Why::OtherDrive => "is on another drive than the file to keep",
             Why::InUse => "is open in another program",
-            Why::Protected => "belongs to a program or a game",
             Why::ThrownAway => "is in a trash or a holding folder, or the file to keep is",
             Why::NoSuchVolume => "its drive is not there",
             Why::TwoVolumes => "two drives have its number: take one of them off",
@@ -1252,8 +1249,7 @@ pub(crate) mod tests {
     }
 
     /// Where the tests with files work: a folder of another file system can be
-    /// named, to run them there. Not the system's own folder for such things: on
-    /// Windows and on a Mac that is among those of the programs.
+    /// named, to run them there. Otherwise it is one beside the test program.
     pub(crate) fn tmpdir(label: &str) -> PathBuf {
         let base = std::env::var_os("DISKGHOST_TEST_DIR").map(PathBuf::from);
         let base = base.unwrap_or_else(|| {

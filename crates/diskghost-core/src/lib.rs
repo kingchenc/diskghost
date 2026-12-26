@@ -40,7 +40,6 @@ mod mounts;
 mod names;
 mod owner;
 mod plan;
-mod programs;
 mod snapshot;
 mod tree;
 mod volume;
@@ -61,7 +60,6 @@ pub use plan::{
     write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
     PlanSummary, Stays,
 };
-pub use programs::{is_program, PROGRAM_LISTS};
 
 pub use snapshot::{
     diff, format_timestamp, DiffReport, DirDelta, FileDelta, Snapshot, SnapshotError,
@@ -111,9 +109,6 @@ pub struct Options {
     pub network: bool,
     /// Stay on the file system of the root, as `du -x` does.
     pub one_file_system: bool,
-    /// Leave out what belongs to installed programs and games below the root, as
-    /// [`is_program`] knows it.
-    pub skip_programs: bool,
     /// Leave the holding folders of clean-up plans out: they are named as
     /// [`NotEntered`], and [`held_left_out`] says how much is in them.
     pub hide_held: bool,

@@ -648,18 +648,14 @@ fn a_plan_that_is_not_whole_or_not_true_is_refused() {
     let less = less.join("\n") + "\n";
     assert!(with(&less).unwrap_err().to_string().contains("groups"));
     assert_eq!(tree(&c.root()), c.before);
-    // Paths that lead somewhere else, and a program's file.
+    // Paths that lead somewhere else.
     let wrong = |from: &str, to: &str| {
-        let d = c.root();
-        put(&d.join("steamapps/b"), &[2; 10_000], 1_004);
         let done = with(&text.replace(from, to)).unwrap();
         let left = done.left.iter().map(|l| l.why.clone()).collect::<Vec<_>>();
         c.undo(&unwatched).unwrap();
-        std::fs::remove_dir_all(d.join("steamapps")).unwrap();
         left
     };
     assert!(wrong("root/copies/b", "root/../root/copies/b")[0].contains("not a path"));
-    assert!(wrong("root/copies/b", "root/steamapps/b")[0].contains("program"));
     let held = wrong("root/copies/b", "root/.diskghost-held/b");
     assert!(held[0].contains("holding folder"), "{held:?}");
     assert_eq!(tree(&c.root()), c.before);

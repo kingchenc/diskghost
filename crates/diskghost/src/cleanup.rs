@@ -141,8 +141,7 @@ fn print_plan(s: &PlanSummary) {
         println!("  skipped: {} unreadable entries (permissions?)", s.skipped);
     }
     print_not_entered(&s.not_entered);
-    println!("  programs and games are left out; nothing was changed");
-    println!("  `diskghost apply` carries it out");
+    println!("  nothing was changed: `diskghost apply` carries it out");
 }
 
 #[derive(Args)]

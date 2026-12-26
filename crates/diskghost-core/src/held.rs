@@ -30,7 +30,7 @@ use crate::journal::{
 use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
 use crate::volume::{readable, Volume, Volumes};
-use crate::{format_timestamp, is_program, phase, NotEntered, Progress, Reason, HELD_DIR};
+use crate::{format_timestamp, phase, NotEntered, Progress, Reason, HELD_DIR};
 
 /// So many files are written down before they are moved: one wait for the disk
 /// for all of them.
@@ -438,8 +438,8 @@ fn top_of(root: &Path, folder: &Path) -> PathBuf {
 /// folder on its own drive. Its space comes free when that is emptied.
 ///
 /// A copy is left, and named, where it or the file that stays is gone or another
-/// one than when the plan was made, where it is part of a program, and where no
-/// holding folder can be made. Broken off, the same call goes on.
+/// one than when the plan was made, and where no holding folder can be made.
+/// Broken off, the same call goes on.
 pub fn apply_plan(
     file: &Path,
     opts: &HoldOptions,
@@ -623,9 +623,6 @@ impl Applying<'_> {
     fn job(&self, line: u64, f: &PlanFile, group: &Arc<Together>) -> Result<Job, Why> {
         let root = self.root(f.place.volume)?;
         let copy = f.seen(root).ok_or(Why::NoPath)?;
-        if is_program(&copy.path) {
-            return Err(Why::Protected);
-        }
         if thrown_away(&copy.path) {
             return Err(Why::ThrownAway);
         }

@@ -391,7 +391,7 @@ fn fill(
     opts: &Options,
     progress: &Progress,
 ) -> (Engine, Option<String>) {
-    let every = opts.exclude.is_empty() && !opts.skip_programs && !opts.hide_held;
+    let every = opts.exclude.is_empty() && !opts.hide_held;
     if opts.mft && every && !opts.follow_symlinks {
         let direct = crate::mft::Table::read(root, opts.threads, progress).and_then(|mut table| {
             b.add_mft(&table, opts, progress)?;

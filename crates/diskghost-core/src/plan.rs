@@ -34,7 +34,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::careful::{look, Facts, FileId, Seen, Why};
 use crate::dupes::{compare, thrown_away, without_thrown_away, Cand, Comparing};
-use crate::programs::is_program_folder;
 use crate::volume::{readable, Volume, Volumes};
 use crate::walk::walk;
 use crate::{format_timestamp, phase, HashCache, NotEntered, Options, Progress};
@@ -85,8 +84,7 @@ pub struct PlanOptions {
     /// Every copy below the first of these folders that has any stays. Where none
     /// has one, `keep` says it.
     pub keep_in: Vec<PathBuf>,
-    /// What is searched. Links are never followed, and programs and games are left
-    /// out, whatever this says.
+    /// What is searched. Links are never followed, whatever this says.
     pub walk: Options,
 }
 
@@ -580,9 +578,6 @@ fn own_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, PlanError> {
         if thrown_away(&real) {
             return Err(failed(r.display(), Why::ThrownAway));
         }
-        if real.ancestors().any(is_program_folder) {
-            return Err(failed(r.display(), Why::Protected));
-        }
         own.push(real);
     }
     own.sort();
@@ -673,7 +668,6 @@ impl<'a> Search<'a> {
             opts,
             walk: Options {
                 follow_symlinks: false,
-                skip_programs: true,
                 ..without_thrown_away(&opts.walk)
             },
             volumes,
