@@ -303,6 +303,19 @@ test("foldersAbove counts from the nearest folder up to the root", () => {
   assert.deepEqual(lib.foldersAbove("\\\\nas\\share\\c.txt"), [{ path: "\\\\nas\\share", up: 0 }]);
 });
 
+test("a backslash is part of a name where paths begin with a slash", () => {
+  const odd = "/home/me/a\\b/c.txt";
+  assert.deepEqual(lib.foldersAbove(odd), [
+    { path: "/home/me/a\\b", up: 0 }, { path: "/home/me", up: 1 }, { path: "/home", up: 2 }, { path: "/", up: 3 },
+  ]);
+  assert.equal(lib.baseName("/home/me/a\\b"), "a\\b");
+  assert.equal(lib.parentPath("/home/me/a\\b"), "/home/me");
+  assert.ok(lib.isUnder(odd, "/home/me/a\\b"));
+  assert.ok(!lib.isUnder(odd, "/home/me/a"));
+  assert.ok(!lib.isUnder("/home/Me/x\\y", "/home/me")); // names differ by their letters there
+  assert.ok(!lib.isUnder("/a/b\\", "/a/b"));
+});
+
 test("a list of any length can be scrolled to its first and its last row", () => {
   // One that fits is scrolled pixel by pixel.
   assert.equal(lib.listHeight(1000, 36), 36_000);

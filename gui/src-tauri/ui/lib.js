@@ -64,8 +64,15 @@
     return `${m}m ${Math.round(s - m * 60)}s`;
   }
 
+  // Whether a path is one of Windows. Where it begins with a "/" it is not, and a
+  // "\\" in it is part of a name.
+  function isWindows(path) {
+    const p = String(path);
+    return !p.startsWith("/") && (p.includes("\\") || /^[A-Za-z]:/.test(p));
+  }
+
   function baseName(p) {
-    const parts = String(p).split(/[\\/]/).filter(Boolean);
+    const parts = String(p).split(String(p).startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
     return parts[parts.length - 1] || p;
   }
 
@@ -82,9 +89,9 @@
   // a POSIX root "/", and a UNC share "\\server\share" stays one segment.
   function crumbs(path) {
     const p = String(path);
-    const win = p.includes("\\") || /^[A-Za-z]:/.test(p);
+    const win = isWindows(p);
     const sep = win ? "\\" : "/";
-    let parts = p.split(/[\\/]+/).filter((s, i) => s !== "" || i === 0);
+    let parts = p.split(p.startsWith("/") ? /\/+/ : /[\\/]+/).filter((s, i) => s !== "" || i === 0);
     const out = [];
     let acc = "";
     if (win && p.startsWith("\\\\") && parts.length >= 3) {
@@ -407,11 +414,11 @@
   // Whether `path` is `root` or lies below it. Windows paths compare
   // case-insensitively and with either separator.
   function isUnder(path, root) {
-    const win = /\\|^[A-Za-z]:/.test(String(path) + String(root));
+    const win = isWindows(path) || isWindows(root);
     const norm = (s) => {
       let x = String(s);
       if (win) x = x.replace(/\//g, "\\").toLowerCase();
-      return x.replace(/[\\/]+$/, "");
+      return x.replace(win ? /\\+$/ : /\/+$/, "");
     };
     const p = norm(path), r = norm(root);
     return p === r || p.startsWith(r + (win ? "\\" : "/"));
