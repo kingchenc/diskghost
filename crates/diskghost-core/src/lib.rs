@@ -31,6 +31,7 @@ mod du;
 mod dupes;
 mod find;
 mod held;
+mod ignore;
 mod journal;
 #[cfg(windows)]
 mod listing;
@@ -55,6 +56,7 @@ pub use held::{
     apply_plan, data_dir, empty_held, held_left_out, held_plans, undo, ApplyReport, EmptyReport,
     HeldLeftOut, HeldPlan, HeldState, HoldOptions, Left, UndoReport,
 };
+pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
 pub use mounts::{mounts, Mount};
 pub use plan::{
     write_plan, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, PlanOptions,
@@ -92,6 +94,9 @@ pub struct Options {
     /// path component below the walked root, or the file name (so
     /// `node_modules` and `*.tmp` both work).
     pub exclude: Vec<String>,
+    /// The user's own list of what to leave out, by the same rules. What it left
+    /// out is counted: see [`Progress::ignored`] and [`PlanSummary::ignored`].
+    pub ignore: IgnoreList,
     /// Threads listing directories (`None` = twice the CPU cores, which keeps
     /// SSDs busy, or three where the root is on a hard disk). A duplicate search
     /// reads as many files at once on a hard disk (`None` = two) and takes all
@@ -126,6 +131,7 @@ pub struct Progress {
     total_files: Arc<AtomicU64>,
     total_bytes: Arc<AtomicU64>,
     not_entered: Arc<Mutex<Vec<NotEntered>>>,
+    ignored: Arc<Mutex<Option<LeftOut>>>,
 }
 
 /// What a duplicate search is doing (see [`Progress::phase`]).
@@ -169,6 +175,11 @@ impl Progress {
         self.not_entered
             .lock()
             .map_or_else(|_| Vec::new(), |n| n.clone())
+    }
+    /// What the ignore list made a duplicate search leave out
+    /// ([`Options::ignore`]).
+    pub fn ignored(&self) -> Option<LeftOut> {
+        self.ignored.lock().map_or_else(|_| None, |i| i.clone())
     }
     /// Set the counters from outside — for an operation that runs in another
     /// process and reports its progress back (the elevated MFT helper).

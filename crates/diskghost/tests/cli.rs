@@ -3,8 +3,13 @@
 
 use std::process::Command;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_diskghost")
+/// The program, with a data folder that nobody has put anything in: an ignore list of
+/// whoever runs the tests is none of theirs.
+fn diskghost() -> Command {
+    let mut run = Command::new(env!("CARGO_BIN_EXE_diskghost"));
+    let data = concat!(env!("CARGO_TARGET_TMPDIR"), "/diskghost-cli-no-data");
+    run.env("DISKGHOST_DATA", data);
+    run
 }
 
 /// A directory that always exists (this crate's own source tree).
@@ -14,7 +19,7 @@ fn sample_dir() -> &'static str {
 
 #[test]
 fn scan_human_output() {
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", sample_dir(), "--top", "3"])
         .output()
         .expect("run diskghost");
@@ -26,7 +31,7 @@ fn scan_human_output() {
 
 #[test]
 fn scan_json_is_valid() {
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", sample_dir(), "--json"])
         .output()
         .expect("run diskghost");
@@ -43,7 +48,7 @@ fn du_says_the_space_of_each_path() {
     let dir = std::env::temp_dir().join(format!("diskghost-cli-du-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("sub/a.bin"), vec![1u8; 100_000]).unwrap();
-    let run = |args: &[&str]| Command::new(bin()).arg("du").args(args).output().unwrap();
+    let run = |args: &[&str]| diskghost().arg("du").args(args).output().unwrap();
     let (whole, sub) = (dir.to_str().unwrap(), dir.join("sub"));
     let out = run(&[whole, sub.to_str().unwrap(), "--each", "--json"]);
     assert!(out.status.success());
@@ -60,7 +65,7 @@ fn du_says_the_space_of_each_path() {
 
 #[test]
 fn dupes_json_has_groups() {
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["dupes", sample_dir(), "--min-mb", "999999", "--json"])
         .output()
         .expect("run diskghost");
@@ -73,7 +78,7 @@ fn dupes_json_has_groups() {
 
 #[test]
 fn exclude_flag_is_accepted() {
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", sample_dir(), "--exclude", "target", "--json"])
         .output()
         .expect("run diskghost");
@@ -82,7 +87,7 @@ fn exclude_flag_is_accepted() {
 
 #[test]
 fn bad_path_fails() {
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", "definitely-not-a-real-path-xyz-123"])
         .output()
         .expect("run diskghost");
@@ -92,7 +97,7 @@ fn bad_path_fails() {
 #[test]
 fn reclaim_defaults_to_dry_run() {
     // Without --apply, a reclaim must not change anything and must say DRY-RUN.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "dupes",
             sample_dir(),
@@ -127,7 +132,7 @@ fn scan_save_then_since_and_diff() {
     let new = d.join("new.json");
 
     // First scan saves a snapshot; nothing to compare yet.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "scan",
             data.to_str().unwrap(),
@@ -145,7 +150,7 @@ fn scan_save_then_since_and_diff() {
     std::fs::write(data.join("keep/b.bin"), [0u8; 100_000]).unwrap();
     std::fs::create_dir_all(data.join("fresh")).unwrap();
     std::fs::write(data.join("fresh/c.bin"), [0u8; 100]).unwrap();
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "scan",
             data.to_str().unwrap(),
@@ -163,7 +168,7 @@ fn scan_save_then_since_and_diff() {
     assert!(s.contains("New folders:"), "fresh should be new:\n{s}");
 
     // JSON mode nests the diff next to the report fields.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "scan",
             data.to_str().unwrap(),
@@ -183,7 +188,7 @@ fn scan_save_then_since_and_diff() {
     assert!(diff["delta"].as_i64().unwrap() > 0);
 
     // Standalone diff of the two saved snapshots, human and JSON.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["diff", old.to_str().unwrap(), new.to_str().unwrap()])
         .output()
         .expect("run diskghost");
@@ -191,7 +196,7 @@ fn scan_save_then_since_and_diff() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("Grew:") && s.contains("New folders:"), "{s}");
 
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "diff",
             old.to_str().unwrap(),
@@ -209,7 +214,7 @@ fn scan_save_then_since_and_diff() {
     assert!(v["grown"].as_array().unwrap().is_empty()); // keep has no sub-folders
 
     // Comparing identical snapshots says so.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["diff", new.to_str().unwrap(), new.to_str().unwrap()])
         .output()
         .expect("run diskghost");
@@ -236,7 +241,7 @@ fn scan_json_save_reports_in_json() {
     std::fs::write(data.join("a.bin"), [0u8; 100]).unwrap();
     let snap = d.join("snap.json");
 
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "scan",
             data.to_str().unwrap(),
@@ -252,7 +257,7 @@ fn scan_json_save_reports_in_json() {
     assert_eq!(v["snapshot_saved"].as_str(), snap.to_str());
 
     // Without --save there is no such key.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", data.to_str().unwrap(), "--json"])
         .output()
         .expect("run diskghost");
@@ -268,7 +273,7 @@ fn scan_json_save_failure_leaves_stdout_empty() {
     let taken = d.join("taken");
     std::fs::create_dir_all(&taken).unwrap();
 
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "scan",
             sample_dir(),
@@ -301,7 +306,7 @@ fn dupes_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 fn dupes_json_reclaim_reports_in_json() {
     let (d, data) = dupes_fixture("jsonreclaim");
 
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "dupes",
             data.to_str().unwrap(),
@@ -337,7 +342,7 @@ fn dupes_json_cache_warning_goes_into_json() {
     let taken = d.join("taken");
     std::fs::create_dir_all(&taken).unwrap();
 
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "dupes",
             data.to_str().unwrap(),
@@ -359,7 +364,7 @@ fn dupes_json_cache_warning_goes_into_json() {
         .starts_with("cannot save hash cache"));
 
     // Without --json the warning stays on stderr.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "dupes",
             data.to_str().unwrap(),
@@ -379,7 +384,7 @@ fn dupes_json_cache_warning_goes_into_json() {
 #[test]
 fn invalid_exclude_glob_fails() {
     for cmd in ["scan", "dupes"] {
-        let out = Command::new(bin())
+        let out = diskghost()
             .args([cmd, sample_dir(), "--exclude", "a[", "--json"])
             .output()
             .expect("run diskghost");
@@ -397,7 +402,7 @@ fn snapshot_errors_are_reported() {
     std::fs::write(&bad, "not json").unwrap();
 
     // A broken --since fails before scanning.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", sample_dir(), "--since", bad.to_str().unwrap()])
         .output()
         .expect("run diskghost");
@@ -405,7 +410,7 @@ fn snapshot_errors_are_reported() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read snapshot"));
 
     // A missing file for diff fails too.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "diff",
             bad.to_str().unwrap(),
@@ -423,7 +428,7 @@ fn snapshot_errors_are_reported() {
     let sa = d.join("a.json");
     let sb = d.join("b.json");
     for (dir, file) in [(&a, &sa), (&b, &sb)] {
-        let out = Command::new(bin())
+        let out = diskghost()
             .args([
                 "scan",
                 dir.to_str().unwrap(),
@@ -434,7 +439,7 @@ fn snapshot_errors_are_reported() {
             .expect("run diskghost");
         assert!(out.status.success());
     }
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["diff", sa.to_str().unwrap(), sb.to_str().unwrap()])
         .output()
         .expect("run diskghost");
@@ -442,7 +447,7 @@ fn snapshot_errors_are_reported() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("different directories"));
 
     // --at must name a folder inside the newer snapshot.
-    let out = Command::new(bin())
+    let out = diskghost()
         .args([
             "diff",
             sa.to_str().unwrap(),
@@ -474,7 +479,7 @@ fn max_depth_never_shows_unread_folders_as_empty() {
     let d = depth_fixture("depth");
     let dir = d.to_str().unwrap();
     let run = |args: &[&str]| {
-        Command::new(bin())
+        diskghost()
             .args(["scan", dir])
             .args(args)
             .output()
@@ -555,7 +560,7 @@ fn max_depth_is_refused_where_it_would_mislead() {
     let dir = d.to_str().unwrap();
     // A valid snapshot to compare against, from a full scan.
     let full = d.join("full.dgs");
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["scan", dir, "--save", full.to_str().unwrap()])
         .output()
         .expect("run diskghost");
@@ -587,10 +592,7 @@ fn max_depth_is_refused_where_it_would_mislead() {
         (vec!["scan", dir, "--max-depth", "0"], "invalid value '0'"),
         (vec!["dupes", dir, "--max-depth", "0"], "invalid value '0'"),
     ] {
-        let out = Command::new(bin())
-            .args(&args)
-            .output()
-            .expect("run diskghost");
+        let out = diskghost().args(&args).output().expect("run diskghost");
         assert!(!out.status.success(), "{args:?} should fail");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
@@ -602,7 +604,7 @@ fn max_depth_is_refused_where_it_would_mislead() {
 
 /// Runs `diskghost <args> --json`; its answer and what it said on stderr.
 fn json(args: &[&str]) -> (serde_json::Value, String) {
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(args)
         .arg("--json")
         .output()
@@ -674,7 +676,7 @@ fn find_on_the_disk_and_in_a_snapshot() {
     ]);
     assert_eq!((&top["files"], &top["not_listed"]), (&1.into(), &1.into()));
 
-    let out = Command::new(bin())
+    let out = diskghost()
         .args(["find", "setup", "--in", file])
         .output()
         .unwrap();
@@ -721,11 +723,7 @@ fn find_refuses_what_it_cannot_search() {
         ),
         (vec!["find", "a", "--at", "x"], "--in"),
     ] {
-        let out = Command::new(bin())
-            .args(&args)
-            .arg("--json")
-            .output()
-            .unwrap();
+        let out = diskghost().args(&args).arg("--json").output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
         assert!(err.contains(why), "{args:?}: {err}");
@@ -757,7 +755,7 @@ fn one_file_system_names_what_it_left_out() {
     assert!(all.get("not_entered").is_none());
     let (found, _) = json(&["find", "shm", "/dev", "-x"]);
     assert!(found["not_entered"].as_array().unwrap().contains(&shm));
-    let both = Command::new(bin())
+    let both = diskghost()
         .args(["scan", "/dev", "-x", "--network"])
         .output()
         .unwrap();
@@ -782,7 +780,7 @@ fn a_file_with_two_names_counts_once_and_both_are_listed() {
     assert!(v["top_files"][0].get("counted").is_none());
     assert_eq!(v["top_files"][1]["counted"], false);
     assert_eq!(v["children"][0]["size"], 0);
-    let out = Command::new(bin()).args(["scan", path]).output().unwrap();
+    let out = diskghost().args(["scan", path]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains("another name of a file counted already"),

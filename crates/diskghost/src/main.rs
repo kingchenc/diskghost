@@ -13,13 +13,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use diskghost_core::{
     diff, du, find_duplicates_cached, format_timestamp, held_left_out, human_delta, human_size,
     phase, reclaim, remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport,
-    HashCache, HeldLeftOut, Kind, NotEntered, Options, Progress, Query, Reason, ReclaimAction,
-    ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot,
+    HashCache, HeldLeftOut, Kind, LeftOut, NotEntered, Options, Progress, Query, Reason,
+    ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot,
     HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
 mod cleanup;
+mod ignore;
 
 /// Run `job` with a `Progress`, printing a live line to stderr while it works
 /// (only when stderr is a terminal, so JSON/pipe output stays clean).
@@ -209,6 +210,10 @@ enum Command {
         /// from there.
         #[arg(long, value_name = "FILE")]
         cache: Option<PathBuf>,
+        /// Search what is on your ignore list too, this time (see `diskghost
+        /// ignore`).
+        #[arg(long)]
+        no_ignore: bool,
     },
     /// Write a clean-up plan: which copies of a file go, which one stays, and how
     /// much that frees. Changes nothing.
@@ -220,6 +225,9 @@ enum Command {
     Undo(cleanup::UndoArgs),
     /// List what waits in holding folders, or empty them for good.
     Held(cleanup::HeldArgs),
+    /// Your ignore list: files, folders and patterns that `dupes` and `plan` leave
+    /// out and `apply` leaves alone. Empty until you put something on it.
+    Ignore(ignore::IgnoreArgs),
     /// Delete a file or folder — permanently, or to the OS trash. Dry-run by default.
     Rm {
         /// File or directory to remove.
@@ -502,6 +510,7 @@ fn main() -> ExitCode {
             reclaim: reclaim_arg,
             apply,
             cache,
+            no_ignore,
         } => {
             if !path.is_dir() {
                 eprintln!("error: not a directory: {}", path.display());
@@ -510,9 +519,15 @@ fn main() -> ExitCode {
             if !check_globs(&walk.exclude) {
                 return ExitCode::FAILURE;
             }
-            let opts = walk.to_options();
+            let Some(ignore) = ignore::list(no_ignore) else {
+                return ExitCode::FAILURE;
+            };
+            let opts = Options {
+                ignore,
+                ..walk.to_options()
+            };
             let hashes = cache.as_deref().map(HashCache::load).unwrap_or_default();
-            let mut not_entered = Vec::new();
+            let (mut not_entered, mut ignored) = (Vec::new(), None);
             let groups = with_progress(|p| {
                 let min = min_mb * 1024 * 1024;
                 let search = || find_duplicates_cached(&path, min, &opts, p, &hashes);
@@ -520,7 +535,7 @@ fn main() -> ExitCode {
                     Some(file) => hashes.saving_while(file, HASH_SAVE_INTERVAL, search),
                     None => search(),
                 };
-                not_entered = p.not_entered();
+                (not_entered, ignored) = (p.not_entered(), p.ignored());
                 groups
             });
             // With --json, warnings go into the output instead of stderr.
@@ -538,6 +553,7 @@ fn main() -> ExitCode {
             if !cli.json {
                 print_dupes(&groups);
                 print_not_entered(&not_entered);
+                ignore::print_left_out(ignored.as_ref());
             }
             let reclaimed = reclaim_arg.map(|arg| run_reclaim(&path, &groups, arg.into(), !apply));
             if cli.json {
@@ -545,6 +561,7 @@ fn main() -> ExitCode {
                     groups: &groups,
                     reclaim: reclaimed.as_ref(),
                     not_entered: &not_entered,
+                    ignored: ignored.as_ref(),
                     warnings,
                 };
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -581,6 +598,7 @@ fn main() -> ExitCode {
         Command::Apply(args) => return cleanup::apply(args, cli.json),
         Command::Undo(args) => return cleanup::undo(args, cli.json),
         Command::Held(args) => return cleanup::held(args, cli.json),
+        Command::Ignore(args) => return ignore::run(args, cli.json),
         Command::Rm { path, trash, apply } => {
             if !path.exists() {
                 eprintln!("error: no such path: {}", path.display());
@@ -668,6 +686,9 @@ struct DupesOutput<'a> {
     /// Folders left out by intent: network drives, other file systems.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     not_entered: &'a [NotEntered],
+    /// What the ignore list left out: how many folders and files, and one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignored: Option<&'a LeftOut>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }

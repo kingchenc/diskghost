@@ -24,6 +24,7 @@ use crate::careful::{
     Step, Watch, Why, Witness,
 };
 use crate::dupes::{replace_file, thrown_away};
+use crate::ignore::{IgnoreList, Ignoring};
 use crate::journal::{
     has_journal, move_at, peek, read_small, GroupRecord, Held, MoveRecord, Record, State,
 };
@@ -44,6 +45,9 @@ pub struct HoldOptions {
     /// Put the holding folder in this one. Otherwise it is made in the topmost
     /// folder of the volume that can be written to.
     pub held_in: Option<PathBuf>,
+    /// The user's ignore list as it is now: a copy that came onto it since the plan
+    /// was made stays.
+    pub ignore: IgnoreList,
     /// Look, and change nothing.
     pub dry_run: bool,
 }
@@ -438,8 +442,8 @@ fn top_of(root: &Path, folder: &Path) -> PathBuf {
 /// folder on its own drive. Its space comes free when that is emptied.
 ///
 /// A copy is left, and named, where it or the file that stays is gone or another
-/// one than when the plan was made, and where no holding folder can be made.
-/// Broken off, the same call goes on.
+/// one than when the plan was made, where it is on the ignore list by now, and
+/// where no holding folder can be made. Broken off, the same call goes on.
 pub fn apply_plan(
     file: &Path,
     opts: &HoldOptions,
@@ -491,6 +495,10 @@ struct Applying<'a> {
     opts: &'a HoldOptions,
     head: PlanHead,
     roots: Vec<Result<PathBuf, Why>>,
+    ignoring: Ignoring,
+    /// The folders that were searched, as they were named then and where they are
+    /// now.
+    searched: Vec<PathBuf>,
     holds: Vec<Held>,
     /// The holding folder for each [`top_of`], or why there is none.
     by_top: HashMap<PathBuf, Result<usize, Why>>,
@@ -516,9 +524,17 @@ pub(crate) fn apply_watched(
     let mut plan = Plan::open(file)?;
     progress.enter(phase::HELD, whole.remove, 0);
     let head = plan.head.clone();
+    let roots: Vec<Result<PathBuf, Why>> = head.volumes.iter().map(Volume::locate).collect();
+    let now = |at: &Place| {
+        let root = roots.get(at.volume as usize)?.as_ref().ok()?;
+        Some(PathBuf::from(readable(&root.join(at.below()?))))
+    };
+    let then = head.roots.iter().map(|at| PathBuf::from(&at.shown));
     let mut run = Applying {
         opts,
-        roots: head.volumes.iter().map(Volume::locate).collect(),
+        ignoring: Ignoring::new(&opts.ignore),
+        searched: then.chain(head.roots.iter().filter_map(now)).collect(),
+        roots,
         report: ApplyReport {
             plan: head.id.clone(),
             dry_run: opts.dry_run,
@@ -625,6 +641,11 @@ impl Applying<'_> {
         let copy = f.seen(root).ok_or(Why::NoPath)?;
         if thrown_away(&copy.path) {
             return Err(Why::ThrownAway);
+        }
+        let named = [f.place.shown.clone(), readable(&copy.path)];
+        let hides = |path: &String| self.ignoring.hides(&self.searched, Path::new(path));
+        if named.iter().any(hides) {
+            return Err(Why::Ignored);
         }
         Ok(Job {
             line,

@@ -12,7 +12,7 @@ use diskghost_core::{
 };
 use serde::Serialize;
 
-use crate::{check_globs, print_not_entered, with_progress};
+use crate::{check_globs, ignore, print_not_entered, with_progress};
 
 #[derive(Args)]
 pub struct PlanArgs {
@@ -52,6 +52,10 @@ pub struct PlanArgs {
     /// Keep file hashes in this file between runs, as `dupes --cache` does.
     #[arg(long, value_name = "FILE")]
     cache: Option<PathBuf>,
+    /// Plan what is on your ignore list too, this time (see `diskghost ignore`).
+    /// `diskghost apply` leaves it alone unless it is told the same.
+    #[arg(long)]
+    no_ignore: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,7 +79,7 @@ impl From<KeepArg> for Keep {
 }
 
 /// Print `what` as JSON.
-fn print_json(what: &impl Serialize) {
+pub fn print_json(what: &impl Serialize) {
     match serde_json::to_string_pretty(what) {
         Ok(text) => println!("{text}"),
         Err(e) => eprintln!("error: {e}"),
@@ -86,12 +90,16 @@ pub fn plan(args: PlanArgs, json: bool) -> ExitCode {
     if !check_globs(&args.exclude) {
         return ExitCode::FAILURE;
     }
+    let Some(ignore) = ignore::list(args.no_ignore) else {
+        return ExitCode::FAILURE;
+    };
     let opts = PlanOptions {
         min_size: args.min_mb.saturating_mul(1024 * 1024),
         keep: args.keep.into(),
         keep_in: args.keep_in,
         walk: Options {
             exclude: args.exclude,
+            ignore,
             threads: args.threads,
             mft: args.mft,
             network: args.network,
@@ -141,6 +149,7 @@ fn print_plan(s: &PlanSummary) {
         println!("  skipped: {} unreadable entries (permissions?)", s.skipped);
     }
     print_not_entered(&s.not_entered);
+    ignore::print_left_out(s.ignored.as_ref());
     println!("  nothing was changed: `diskghost apply` carries it out");
 }
 
@@ -155,6 +164,10 @@ pub struct ApplyArgs {
     /// copies (default: the topmost folder of the drive that can be written to).
     #[arg(long, value_name = "DIR")]
     held_in: Option<PathBuf>,
+    /// Move copies that are on your ignore list too, this time (see `diskghost
+    /// ignore`).
+    #[arg(long)]
+    no_ignore: bool,
 }
 
 #[derive(Args)]
@@ -187,7 +200,7 @@ enum HeldCommand {
 }
 
 /// The folder that remembers where the holding folders are.
-fn data() -> Result<PathBuf, PlanError> {
+pub fn data() -> Result<PathBuf, PlanError> {
     data_dir().ok_or_else(|| {
         PlanError::new("no folder for the program's data is known: set DISKGHOST_DATA to one")
     })
@@ -224,10 +237,14 @@ fn say<T: Serialize>(
 }
 
 pub fn apply(args: ApplyArgs, json: bool) -> ExitCode {
+    let Some(ignore) = ignore::list(args.no_ignore) else {
+        return ExitCode::FAILURE;
+    };
     let done = data().and_then(|data| {
         let opts = HoldOptions {
             data,
             held_in: args.held_in,
+            ignore,
             dry_run: !args.apply,
         };
         with_progress(|p| apply_plan(&args.plan, &opts, p))

@@ -100,7 +100,7 @@ impl Case {
             opts: HoldOptions {
                 data: d.join("data"),
                 held_in: Some(d.join("hold")),
-                dry_run: false,
+                ..HoldOptions::default()
             },
             d,
         }

@@ -32,6 +32,7 @@ use rayon::prelude::*;
 
 use crate::bounds::NotEntered;
 use crate::disk::with_threads;
+use crate::ignore::{LeftOut, Rules};
 use crate::names::{numbered, Id};
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::{modified_ns, walk};
@@ -163,14 +164,21 @@ impl HashCache {
 
     /// Forget every file below `root` but those in `there` - the others are
     /// gone or changed. Only for a search that has seen all of `root`; of what is
-    /// in the folders it left out it can say nothing.
-    fn keep_only(&self, root: &Path, there: &HashSet<&Path>, left_out: &[NotEntered]) {
+    /// in the folders it left out, or on the ignore list, it can say nothing.
+    fn keep_only(
+        &self,
+        root: &Path,
+        there: &HashSet<&Path>,
+        left_out: &[NotEntered],
+        rules: &Rules,
+    ) {
         if let Ok(mut e) = self.entries.lock() {
             let before = e.files.len();
             e.files.retain(|p, _| {
                 there.contains(p.as_path())
                     || !p.starts_with(root)
                     || left_out.iter().any(|n| p.starts_with(&n.path))
+                    || rules.hides(p)
             });
             if e.files.len() != before {
                 e.state += 1;
@@ -582,9 +590,10 @@ fn find_watched(
     // Trash folders hold what was just reclaimed: never duplicates to act on.
     let opts = &without_thrown_away(opts);
     let mut cands: Vec<Cand> = Vec::new();
-    let mut left_out = Vec::new();
+    let (mut left_out, mut ignored) = (Vec::new(), None);
     let _ = walk(root, opts, progress, |b| {
         left_out.extend(b.not_entered);
+        ignored = LeftOut::and(ignored.take(), b.ignored);
         for ((f, modified), known) in b.files.into_iter().zip(b.modified).zip(b.known) {
             if f.logical_size >= min_size && f.logical_size > 0 {
                 let by_link = known.is_some_and(|k| k.by_link);
@@ -596,6 +605,9 @@ fn find_watched(
     left_out.sort_by(|a, b| a.path.cmp(&b.path));
     if let Ok(mut n) = progress.not_entered.lock() {
         n.clone_from(&left_out);
+    }
+    if let Ok(mut i) = progress.ignored.lock() {
+        *i = ignored;
     }
     if progress.cancelled() {
         return Vec::new();
@@ -625,7 +637,7 @@ fn find_watched(
         .filter(|c| c.known.is_some())
         .map(|c| c.path.as_path())
         .collect();
-    cache.keep_only(root, &there, &left_out);
+    cache.keep_only(root, &there, &left_out, &Rules::new(root, opts));
 
     let mut groups: Vec<DupGroup> = alike
         .into_iter()

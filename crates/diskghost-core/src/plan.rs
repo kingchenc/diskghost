@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::careful::{look, Facts, FileId, Seen, Why};
 use crate::dupes::{compare, thrown_away, without_thrown_away, Cand, Comparing};
+use crate::ignore::LeftOut;
 use crate::volume::{readable, Volume, Volumes};
 use crate::walk::walk;
 use crate::{format_timestamp, phase, HashCache, NotEntered, Options, Progress};
@@ -312,6 +313,9 @@ pub struct PlanSummary {
     pub skipped: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_entered: Vec<NotEntered>,
+    /// What the user's ignore list left out ([`Options::ignore`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<LeftOut>,
     /// It was broken off: the plan has no last line and is not carried out.
     pub cancelled: bool,
 }
@@ -556,6 +560,7 @@ fn write_watched(
         other_drive: out.other_drive,
         skipped: search.skipped,
         not_entered: search.not_entered,
+        ignored: search.ignored,
         cancelled: progress.cancelled(),
     })
 }
@@ -645,6 +650,7 @@ struct Search<'a> {
     keep_in: Vec<At>,
     skipped: u64,
     not_entered: Vec<NotEntered>,
+    ignored: Option<LeftOut>,
     at_once: (usize, u64),
 }
 
@@ -676,6 +682,7 @@ impl<'a> Search<'a> {
             keep_in,
             skipped: 0,
             not_entered: Vec::new(),
+            ignored: None,
             at_once: AT_ONCE,
         })
     }
@@ -689,6 +696,7 @@ impl<'a> Search<'a> {
             let _ = walk(root, &self.walk, progress, |b| {
                 self.skipped += b.skipped;
                 self.not_entered.extend(b.not_entered);
+                self.ignored = LeftOut::and(self.ignored.take(), b.ignored);
                 for f in b.files.iter().filter(|f| f.logical_size >= least) {
                     *lengths.entry(f.logical_size).or_default() += 1;
                 }

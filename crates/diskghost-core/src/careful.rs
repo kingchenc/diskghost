@@ -68,6 +68,8 @@ pub enum Why {
     InUse,
     /// It, or the kept file, is in a trash or a holding folder.
     ThrownAway,
+    /// It is on the user's ignore list.
+    Ignored,
     /// Its drive is not there.
     NoSuchVolume,
     /// Two drives have the number its drive is known by.
@@ -108,6 +110,7 @@ impl std::fmt::Display for Why {
             Why::OtherDrive => "is on another drive than the file to keep",
             Why::InUse => "is open in another program",
             Why::ThrownAway => "is in a trash or a holding folder, or the file to keep is",
+            Why::Ignored => "is on the ignore list",
             Why::NoSuchVolume => "its drive is not there",
             Why::TwoVolumes => "two drives have its number: take one of them off",
             Why::NoHoldingFolder => "no holding folder can be made on its drive",

@@ -19,8 +19,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 
 use crate::bounds::{Bounds, Leads, NotEntered, Reason};
+use crate::ignore::{LeftOut, Rules};
 use crate::names::Known;
-use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
+use crate::{FileEntry, Options, Progress};
 use system::{Found, Kind, Volume};
 
 /// What one directory contains.
@@ -45,6 +46,8 @@ pub(crate) struct Batch {
     /// What was not entered by intent: folders that are in `subdirs` too, and
     /// links (then in `others`) of which only their target could say more.
     pub(crate) not_entered: Vec<NotEntered>,
+    /// What the user's ignore list left out: it is in none of the others.
+    pub(crate) ignored: Option<LeftOut>,
     /// Entries (or this directory itself) that could not be read.
     pub(crate) skipped: u64,
 }
@@ -66,6 +69,12 @@ impl Batch {
         });
     }
 
+    /// `path` is on the user's ignore list.
+    pub(crate) fn ignore(&mut self, path: PathBuf, folder: bool) {
+        let one = LeftOut::one(path, folder);
+        self.ignored = LeftOut::and(self.ignored.take(), Some(one));
+    }
+
     pub(crate) fn new(dir: PathBuf) -> Batch {
         Batch {
             dir,
@@ -76,6 +85,7 @@ impl Batch {
             links: Vec::new(),
             others: Vec::new(),
             not_entered: Vec::new(),
+            ignored: None,
             skipped: 0,
         }
     }
@@ -93,7 +103,7 @@ struct Dir {
 
 struct Ctx<'a> {
     root: &'a Path,
-    glob: globset::GlobSet,
+    rules: Rules,
     hide_held: bool,
     max_depth: Option<usize>,
     bounds: &'a Bounds,
@@ -149,6 +159,12 @@ pub(crate) fn walk_dyn(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) -> (Engine, Option<String>) {
+    if !opts.ignore.is_empty() && Rules::new(root, opts).root_ignored() {
+        let mut b = Batch::new(root.to_path_buf());
+        b.ignore(root.to_path_buf(), true);
+        sink(b);
+        return (Engine::Walk, None);
+    }
     // Why the MFT was asked for but not used.
     let mut fallback = None;
     if opts.mft {
@@ -185,7 +201,7 @@ fn walk_in(
     let (tx, rx) = mpsc::channel();
     let ctx = Ctx {
         root,
-        glob: build_globset(&opts.exclude),
+        rules: Rules::new(root, opts),
         hide_held: opts.hide_held,
         max_depth: opts.max_depth,
         bounds,
@@ -281,7 +297,7 @@ fn list(
             continue;
         };
         let path = entry.path();
-        if !ctx.glob.is_empty() && is_excluded(&ctx.glob, ctx.root, &path) {
+        if ctx.rules.excluded(&path) {
             continue;
         }
         let Some(kind) = entry.kind() else {
@@ -292,6 +308,10 @@ fn list(
             .real
             .as_ref()
             .and_then(|d| Some(d.join(path.file_name()?)));
+        if matches!(kind, Kind::Dir | Kind::File) && ctx.rules.ignored(&path, real.as_deref()) {
+            b.ignore(path, kind == Kind::Dir);
+            continue;
+        }
         let measured = match kind {
             Kind::Link => {
                 // Only where links are followed is there an own path to go by.
@@ -306,6 +326,10 @@ fn list(
                     }
                     Leads::Network { folder, why } => (folder, Some(why)),
                     Leads::To(to, meta) => {
+                        if ctx.rules.ignored(&path, Some(&to)) || ctx.rules.within_ignored(&to) {
+                            b.ignore(path, meta.is_dir());
+                            continue;
+                        }
                         if ctx.bounds.other_device(|| system::device(&meta, &to)) {
                             (meta.is_dir(), Some(Reason::OtherFileSystem))
                         } else if meta.is_file() {
@@ -905,7 +929,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let ctx = Ctx {
             root: &d,
-            glob: build_globset(&[]),
+            rules: Rules::new(&d, &Options::default()),
             hide_held: false,
             max_depth: None,
             bounds: &bounds,

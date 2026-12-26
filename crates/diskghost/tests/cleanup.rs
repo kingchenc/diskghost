@@ -61,6 +61,105 @@ fn a_plan_is_written_and_nothing_changed() {
 }
 
 #[test]
+fn the_ignore_list_is_kept_and_gone_by() {
+    let d = scratch("ignore");
+    let ok = |args: &[&str]| {
+        let out = run(&d, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        out
+    };
+    let refused = |args: &[&str]| {
+        let out = run(&d, args);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        text(&out)
+    };
+    let dupes = |more: &[&str]| {
+        let all = [&["dupes", "root", "--min-mb", "0", "--json"], more].concat();
+        let out = json(&ok(&all));
+        (
+            out["groups"].as_array().unwrap().len(),
+            out["ignored"].clone(),
+        )
+    };
+    assert!(text(&ok(&["ignore"])).contains("Nothing is ignored"));
+    assert_eq!(dupes(&[]), (2, serde_json::Value::Null));
+    ok(&["plan", "root", "-o", "p.jsonl", "--min-mb", "0"]);
+
+    // A folder by its path from here, and a name.
+    let out = json(&ok(&["ignore", "add", "root/copies/", "*.tmp", "--json"]));
+    assert_eq!(
+        (&out["added"], &out["entries"][1]["kind"]),
+        (&2.into(), &"pattern".into())
+    );
+    let folder = out["entries"][0]["what"].as_str().unwrap().to_string();
+    assert!(Path::new(&folder).is_absolute() && Path::new(&folder).ends_with("root/copies"));
+    assert!(text(&ok(&["ignore", "add", &folder])).contains("already"));
+    let shown = text(&ok(&["ignore", "list"]));
+    assert!(
+        shown.contains(&folder) && shown.contains("*.tmp  (pattern)"),
+        "{shown}"
+    );
+
+    let (groups, ignored) = dupes(&[]);
+    assert_eq!(
+        (groups, &ignored["folders"], &ignored["files"]),
+        (0, &1.into(), &0.into())
+    );
+    assert_eq!(dupes(&["--no-ignore"]), (2, serde_json::Value::Null));
+    let words = text(&ok(&["dupes", "root", "--min-mb", "0"]));
+    assert!(
+        words.contains("left out by your ignore list: 1 folder(s), 0 file(s)"),
+        "{words}"
+    );
+    let words = text(&ok(&["plan", "root", "-o", "q.jsonl", "--min-mb", "0"]));
+    assert!(
+        words.contains("0 file(s) can go") && words.contains("ignore list: 1 folder(s)"),
+        "{words}"
+    );
+    let all = [
+        "plan",
+        "root",
+        "-o",
+        "r.jsonl",
+        "--min-mb",
+        "0",
+        "--no-ignore",
+        "--json",
+    ];
+    assert_eq!(json(&ok(&all))["remove"], 2);
+    // The plan is older than the list: what is on it by now stays.
+    assert_eq!(
+        refused(&["apply", "p.jsonl"])
+            .matches("is on the ignore list")
+            .count(),
+        2
+    );
+    assert!(text(&ok(&["apply", "p.jsonl", "--no-ignore"])).contains("DRY-RUN: 2 file(s)"));
+
+    // All of what is asked for or nothing.
+    refused(&["ignore", "add", "fine", "[bad"]);
+    refused(&["ignore", "remove", "*.tmp", "never there"]);
+    let out = json(&ok(&["ignore", "--json"]));
+    assert_eq!(out["entries"].as_array().unwrap().len(), 2);
+    ok(&["ignore", "remove", "./root/copies", "*.tmp"]);
+    assert_eq!(dupes(&[]).0, 2);
+
+    // A list that cannot be read is not taken for an empty one.
+    std::fs::write(d.join("data/ignore.json"), "{").unwrap();
+    for args in [
+        &["dupes", "root"][..],
+        &["plan", "root", "-o", "s.jsonl"],
+        &["apply", "p.jsonl"],
+        &["ignore"],
+    ] {
+        assert!(refused(args).contains("damaged"), "{args:?}");
+    }
+    assert!(!d.join("s.jsonl").exists());
+    assert_eq!(dupes(&["--no-ignore"]).0, 2);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn a_plan_is_carried_out_undone_and_emptied() {
     let d = scratch("whole");
     let ok = |args: &[&str]| {

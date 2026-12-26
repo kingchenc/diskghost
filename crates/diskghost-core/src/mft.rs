@@ -22,9 +22,10 @@ use std::sync::atomic::Ordering;
 
 use rayon::prelude::*;
 
+use crate::ignore::Rules;
 use crate::names::Known;
 use crate::walk::Batch;
-use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
+use crate::{FileEntry, Options, Progress};
 
 /// Record number of the volume's root directory.
 const ROOT: u64 = 5;
@@ -812,7 +813,7 @@ pub(crate) fn walk(
         return Ok(());
     }
 
-    let glob = build_globset(&opts.exclude);
+    let rules = Rules::new(root, opts);
     let mut cloud_dirs: Vec<(PathBuf, usize)> = Vec::new();
     let mut queue = vec![(start, root.to_path_buf(), 0usize)];
     let mut bytes = 0u64;
@@ -829,7 +830,11 @@ pub(crate) fn walk(
         let descend = opts.max_depth.is_none_or(|m| child_depth < m);
         for e in table.children(dir) {
             let p = path.join(e.name);
-            if !glob.is_empty() && is_excluded(&glob, root, &p) {
+            if rules.excluded(&p) {
+                continue;
+            }
+            if rules.ignored(&p, None) {
+                b.ignore(p, e.is_dir);
                 continue;
             }
             if e.is_dir && opts.hide_held && crate::walk::is_held(&p) {
