@@ -231,9 +231,10 @@ listed; `"counted": false` marks those that no total has. `find` lists every nam
 and sums all of them in `file_bytes`; `file_bytes_again` is the part of it that is
 further names of files counted already. A `diff` that had to count every name
 carries `"each_name_counted": true`; in its lists of files `"counted": false` marks
-a name that came or went while the file has others, and `new_files_bytes_again` and
-`removed_files_bytes_again` say how much of the bytes is only such names. Each of these is there only where it says
-something.
+a name that came or went while the file has others, or a further name of a file
+that changed; `new_files_bytes_again`, `removed_files_bytes_again` and
+`changed_files_delta_again` say how much of the sums is only such names. Each of
+these is there only where it says something.
 
 Folders left out by intent are in `not_entered` (`scan`, `find` and `dupes`):
 `[{"path": "/mnt/nas", "reason": "network"}]`, the reason being `network`,

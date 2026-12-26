@@ -35,7 +35,7 @@ const I18N = {
     noAnswer: "does not answer",
     otherName: "another name of a file counted already (hard link)",
     otherNames: (n) => `${n} further names, counted once`,
-    nameOnly: "only a name: the file has others (hard link), no space came or went",
+    nameOnly: "a further name of a file (hard link), adds nothing here",
     eachName: "One of the two scans is from before version 0.14 and counts a file with several names once for each. Both are compared that way, so the sizes here can be larger than those of the scan.",
     stQueued: "Queued", stRunning: "Scanning", stSearching: "Searching duplicates", stDone: "Done",
     stCancelled: "Cancelled — partial", stError: "Error", stLoading: "Loading",
@@ -152,7 +152,7 @@ const I18N = {
     noAnswer: "antwortet nicht",
     otherName: "ein weiterer Name einer schon gezählten Datei (Hardlink)",
     otherNames: (n) => `${n} weitere Namen, einmal gezählt`,
-    nameOnly: "nur ein Name: Die Datei hat weitere (Hardlink), am Platz ändert sich nichts",
+    nameOnly: "ein weiterer Name einer Datei (Hardlink), zählt hier nicht mit",
     eachName: "Einer der beiden Scans stammt aus einer Version vor 0.14 und zählt eine Datei mit mehreren Namen für jeden davon. Beide werden so verglichen, die Größen hier können also über denen des Scans liegen.",
     stQueued: "Wartet", stRunning: "Scannt", stSearching: "Sucht Duplikate", stDone: "Fertig",
     stCancelled: "Abgebrochen — unvollständig", stError: "Fehler", stLoading: "Lädt",
@@ -525,7 +525,7 @@ const driveIcon = (k) => ({ removable: "🔌", network: "🌐" }[k] || "💽");
 
 function driveButton(d) {
   const used = d.total - d.free;
-  const silent = !d.total; // a network drive that did not answer
+  const silent = !d.total; // a drive that did not answer
   const name = d.label ? `${d.path.replace(/\\$/, "")} ${d.label}` : d.path;
   const btn = el("button", { type: "button", class: "drive", onclick: () => enqueue("scan", d.path) },
     el("span", { class: "dicon", text: driveIcon(d.kind) }),
@@ -1502,11 +1502,12 @@ function renderChanges(d, box, j) {
   box.append(el("div", { class: "chead" },
     el("span", { class: `delta-big ${tint.cls}`, text: humanDelta(d.delta) }),
     el("span", { class: "muted", text: `${t("changes")} ${fmtDate(d.old_taken_at)}: ${human(d.old_size)} → ${human(d.new_size)}, ${d.files_delta >= 0 ? "+" : ""}${num(d.files_delta)} ${t("files")}` })));
+  const changedDelta = d.changed_files_delta - (d.changed_files_delta_again || 0);
   if (d.files_compared) {
     box.append(el("div", { class: "kpis", style: { margin: "10px 0" } },
       kpi(t("newFiles"), num(d.new_files_count), `+${human(d.new_files_bytes - (d.new_files_bytes_again || 0))}`, {}, d.new_files_count ? "grow" : ""),
       kpi(t("removedFiles"), num(d.removed_files_count), `-${human(d.removed_files_bytes - (d.removed_files_bytes_again || 0))}`, {}, d.removed_files_count ? "shrink" : ""),
-      kpi(t("changedFiles"), num(d.changed_files_count), humanDelta(d.changed_files_delta), {}, deltaTint(d.changed_files_delta, 1).cls)));
+      kpi(t("changedFiles"), num(d.changed_files_count), humanDelta(changedDelta), {}, deltaTint(changedDelta, 1).cls)));
   } else {
     box.append(el("div", { class: "muted", text: t("oldSnapshotNoFiles") }));
   }

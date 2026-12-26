@@ -1700,6 +1700,43 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// A file that grew did so once, however many names say so.
+    #[test]
+    fn a_file_with_several_names_grows_once() {
+        let d = tmpdir("grows");
+        write(&d.join("m/film.bin"), &[7u8; 300_000]);
+        write(&d.join("z/own.bin"), &[7u8; 50_000]);
+        std::fs::hard_link(d.join("m/film.bin"), d.join("z/film2.bin")).unwrap();
+        let take = || crate::Snapshot::capture(&scanned(&d));
+        let before = take();
+        write(&d.join("m/film.bin"), &[7u8; 700_000]);
+        write(&d.join("z/own.bin"), &[7u8; 150_000]);
+        let after = take();
+        // The same with one more name, first by path: compared where both have it.
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::hard_link(d.join("m/film.bin"), d.join("a/link.bin")).unwrap();
+        let linked = take();
+        for new in [&after, &linked] {
+            for (old, new) in [(&before, new), (new, &before)] {
+                for (at, names) in [("", 3), ("m", 1), ("z", 2)] {
+                    let at = if at.is_empty() { d.clone() } else { d.join(at) };
+                    let r = crate::diff(old, new, &at).unwrap();
+                    let said = format!("at {}: {r:?}", at.display());
+                    assert_eq!(r.changed_files_count, names, "{said}");
+                    for f in &r.changed_files_list {
+                        let only_a_name = f.path == d.join("z/film2.bin");
+                        assert_eq!(f.counted, !only_a_name, "{said}");
+                    }
+                    // What the files say is what the folder says.
+                    let once = r.changed_files_delta - r.changed_files_delta_again;
+                    assert_eq!(once, r.delta, "{said}");
+                    assert!(r.delta != 0, "{said}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn the_empty_snapshot_of_format_1_against_a_new_one() {
         let (d, big, own) = with_names("format1");

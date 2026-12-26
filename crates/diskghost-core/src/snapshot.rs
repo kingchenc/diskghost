@@ -20,7 +20,7 @@
 //! against them, only folder changes can be reported.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -773,7 +773,9 @@ pub struct FileDelta {
     pub new_size: u64,
     pub delta: i64,
     /// False where only a name is new or gone and the file is not: it had, or it
-    /// keeps, another one. No space came or went with it. Written only when false.
+    /// keeps, another one. No space came or went with it. And for a file that
+    /// changed: false at its further names, so its change is there once. Written
+    /// only when false.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub counted: bool,
 }
@@ -785,6 +787,11 @@ fn yes() -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde asks for
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_change(n: &i64) -> bool {
+    *n == 0
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -857,6 +864,10 @@ pub struct DiffReport {
     pub changed_files_count: u64,
     #[serde(default)]
     pub changed_files_delta: i64,
+    /// How much of `changed_files_delta` is further names of files that changed
+    /// under another one already. Written only where there are some.
+    #[serde(default, skip_serializing_if = "is_zero_change")]
+    pub changed_files_delta_again: i64,
 }
 
 impl DiffReport {
@@ -966,6 +977,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
         gone_again: 0,
         changed_count: 0,
         changed_delta: 0,
+        changed_again: 0,
     };
 
     // Merge-join the two sorted streams. A name that is a folder on one side
@@ -988,7 +1000,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
                 n.advance()?;
             }
             Ordering::Equal => {
-                acc.both(&o.at, &n.at);
+                acc.both(&o.at, &n.at, o.counts() || n.counts());
                 o.advance()?;
                 n.advance()?;
             }
@@ -1020,9 +1032,9 @@ struct Side<'a> {
     /// Bytes and files to add, for each directory whose totals the comparison
     /// shows: the whole, the one it is about, and those right below that.
     more: HashMap<Vec<u8>, (i64, i64)>,
-    /// The files with several names of which the other snapshot has one too: a
-    /// name of these that is only here brings or takes no space.
-    known: HashSet<u32>,
+    /// The files with several names of which the other snapshot has one too, and
+    /// the name each is compared at: only there does it bring or take space.
+    known: HashMap<u32, Vec<u8>>,
 }
 
 /// Call `each` with every directory whose totals show what lies at `key`: the
@@ -1134,7 +1146,7 @@ impl<'a> Side<'a> {
             each_name: other.counts_each_name(),
             names_added: false,
             more: HashMap::new(),
-            known: HashSet::new(),
+            known: HashMap::new(),
         };
         if side.each_name && snap.names.as_ref().is_some_and(|n| !n.is_empty()) {
             side.add_names(at)?;
@@ -1166,8 +1178,8 @@ impl<'a> Side<'a> {
     fn move_names(&mut self, files: HashMap<u32, Several>, at: &[u8]) {
         for (file, one) in files {
             let Some((_, both)) = one.both else { continue };
-            self.known.insert(file);
             if both == one.counts {
+                self.known.insert(file, both);
                 continue;
             }
             let size = signed(one.size);
@@ -1176,16 +1188,20 @@ impl<'a> Side<'a> {
                 shown_above(&one.counts, at, |dir| self.add(dir, -size, -1));
             }
             shown_above(&both, at, |dir| self.add(dir, size, 1));
+            self.known.insert(file, both);
         }
     }
 
-    /// Whether space came or went with the entry, where only this side has it.
+    /// Whether the space of the file is counted at this entry: it is no name alone.
     fn counts(&self) -> bool {
         let shared = self.at.shared;
-        self.each_name
-            || shared
-                .file()
-                .map_or(true, |file| !shared.again() && !self.known.contains(&file))
+        let Some(file) = shared.file().filter(|_| !self.each_name) else {
+            return true;
+        };
+        match self.known.get(&file) {
+            Some(at) => *at == self.at.key,
+            None => !shared.again(),
+        }
     }
 
     /// Whether an entry lies in what is cut out.
@@ -1256,6 +1272,7 @@ struct Acc<'a> {
     gone_again: u64,
     changed_count: u64,
     changed_delta: i64,
+    changed_again: i64,
 }
 
 impl Acc<'_> {
@@ -1321,8 +1338,8 @@ impl Acc<'_> {
         }
     }
 
-    /// The same entry in both snapshots.
-    fn both(&mut self, o: &Cursor, n: &Cursor) {
+    /// The same entry in both snapshots. `counts`: a file's space is counted there.
+    fn both(&mut self, o: &Cursor, n: &Cursor, counts: bool) {
         match (self.rel(&n.key), n.dir) {
             (Rel::At, true) => {
                 self.old_tot = Some((o.size, o.files));
@@ -1349,8 +1366,10 @@ impl Acc<'_> {
             }
             (Rel::Child | Rel::Deeper, false) if self.files_compared && o.size != n.size => {
                 self.changed_count += 1;
-                self.changed_delta += signed(n.size) - signed(o.size);
-                self.changed_files.push(&n.key, o.size, n.size, true);
+                let delta = signed(n.size) - signed(o.size);
+                self.changed_delta += delta;
+                self.changed_again += if counts { 0 } else { delta };
+                self.changed_files.push(&n.key, o.size, n.size, counts);
             }
             _ => {}
         }
@@ -1400,6 +1419,7 @@ impl Acc<'_> {
             removed_files_bytes_again: self.gone_again,
             changed_files_count: self.changed_count,
             changed_files_delta: self.changed_delta,
+            changed_files_delta_again: self.changed_again,
         })
     }
 }
