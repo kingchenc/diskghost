@@ -97,6 +97,7 @@ gh attestation verify <file> --repo kingchenc/diskghost
 | 🔎 **Find by name** | Search a whole drive, or a scan from last week without touching the disk. |
 | 🔌 **Unplugged drives too** | Diskghost remembers the files of your drives. Find files and duplicates on the one in the drawer. |
 | 📏 **Exact sizes** | Every file counts once, even one with several names. `du` says what folders take, block by block. |
+| 💬 **Ask an AI assistant** | Claude, Gemini and others can look, search and propose a clean-up. They cannot delete anything. |
 | 🤖 **Made for scripts too** | Every command answers in JSON with `--json`. |
 
 ## Using the app (GUI)
@@ -113,8 +114,9 @@ Drop folders onto the window, click a drive or press **Scan all drives**. Severa
 - **English and German**.
 
 <details>
-<summary><b>Scan engines: Fast, Gentle and Ultra</b></summary>
+<summary><b>Scan engines: Automatic, Fast, Gentle and Ultra</b></summary>
 
+- **Automatic** is the one to start with: the same as Fast. If you run Diskghost as administrator, it reads whole drives and large folders as Ultra does. It never asks for these rights by itself.
 - **Fast** reads many folders at once. A hard disk is recognised and read gently by itself.
 - **Gentle** always reads few at once. Better for network drives, or while you work.
 - **Ultra** (Windows, NTFS) reads the drive's file table instead of opening every folder. Windows asks once for administrator rights, for a small helper; the window itself never has them. Without rights, or on another file system, the normal scan runs and the app says why.
@@ -186,6 +188,7 @@ diskghost find invoice --in monday.dgs                # search a kept scan, no d
 - **Files with several names** (hard links) count once, in the folder of their first name by path. The other names are listed and marked.
 - **Hard disks** are read gently by themselves, SSDs with all there is. `--threads` overrules it.
 - `--mft` (Windows, NTFS, as administrator) reads the drive's file table. On one system drive this took a user folder from 196 to 37 seconds. If it cannot be used, the normal scan runs and says why.
+- As administrator, a scan reads the file table by itself where that is likely to be faster: for a whole drive, for a folder that is known to be large, and for any other once it takes long. `--no-mft` always goes folder by folder. The JSON says which way it was in `engine`.
 - `--follow-symlinks` follows links and junctions; otherwise they are left alone.
 
 </details>
@@ -242,6 +245,37 @@ diskghost find invoice --in monday.dgs                # search a kept scan, no d
 
 </details>
 
+## Ask an AI assistant
+
+`diskghost mcp` lets an AI assistant look at your drives, over the [Model Context Protocol](https://modelcontextprotocol.io). You add it once, then ask in your own words: *what fills my drive C?* Or: *which films do I have twice?*
+
+```bash
+claude mcp add --scope user diskghost -- diskghost mcp      # Claude Code
+gemini mcp add --scope user diskghost diskghost mcp         # Gemini CLI
+code --add-mcp '{"name":"diskghost","command":"diskghost","args":["mcp"]}'    # VS Code
+```
+
+Claude Desktop, Cursor and most others take the same as an entry in their settings:
+
+```json
+{ "mcpServers": { "diskghost": { "command": "diskghost", "args": ["mcp"] } } }
+```
+
+**It can look, not touch.** There is no tool that deletes, moves or changes a file of yours. For a clean-up the assistant writes down a proposal. You open it in the app with **Open a plan…**, see every file, and decide.
+
+<details>
+<summary><b>What an assistant can do with it, and what it gets to see</b></summary>
+
+- List the drives, the remembered ones too. Scan a folder or a drive and look around in it. Find files by name and files with the same content. Propose a clean-up.
+- What takes long goes on by itself. The assistant asks for it again, and can stop it.
+- Your ignore list is obeyed, and what it left out is said.
+- Proposals lie in the folder `proposals` of the program's own folder. Nothing deletes them but you.
+- Folders on another computer (`\\server\share`) are not opened for an assistant. A network drive that is connected is, if it is asked for.
+- The names, sizes and places of your files go to the assistant, and with most of them to the company behind it. What is in the files does not.
+- It speaks the versions 2026-07-28, 2025-11-25 and 2025-06-18 of the protocol. The `diskghost` command has to be found by its name, else give its whole path.
+
+</details>
+
 ## For scripts and AI agents
 
 Add `--json` to any command. A run that succeeds writes exactly one JSON document to standard output. An error goes to standard error, with an exit code that is not zero.
@@ -280,7 +314,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 ## How it works
 
 - **Scan**: many folders are read at once, and sizes come from the folder listings; ordinary files are never opened. The whole tree stays in memory, so clicking through it is instant.
-- **Duplicates**: only files of the same length are looked at. First both ends are compared, then whatever still looks alike is read whole and compared by its BLAKE3 hash.
+- **Duplicates**: only files of the same length are looked at. First both ends are compared, then whatever still looks alike is read whole and compared by its BLAKE3 hash. A small file is read whole at once: opening it again would take longer.
 - **Remembered drives**: one compressed file a drive. What is new is put beside it and worked in now and then, so a small scan writes little.
 - **Kept scans**: every folder and file, compressed to about 8 bytes a file. Two of them are compared in one pass without unpacking them.
 
