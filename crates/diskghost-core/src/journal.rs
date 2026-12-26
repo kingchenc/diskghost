@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 use crate::careful;
-use crate::careful::{look, Facts};
+use crate::careful::{look, Facts, Why};
 use crate::plan::{failed, PlanError, PlanFile};
 
 /// Of a holding folder of one plan.
@@ -53,6 +53,15 @@ pub(crate) enum Record {
     Dropped(Vec<u32>),
     /// They are at neither place.
     Lost(Vec<u32>),
+}
+
+/// Whether a journal is in `dir`: an error where that cannot be seen.
+pub(crate) fn has_journal(dir: &Path) -> Result<bool, Why> {
+    match look(&dir.join(JOURNAL)) {
+        Ok(_) => Ok(true),
+        Err(why) if why.is_not_there() => Ok(false),
+        Err(why) => Err(why),
+    }
 }
 
 /// The files that stay while a group's copies are here.
@@ -242,7 +251,8 @@ impl Held {
         }
         held.settle()?;
         for n in 0..held.contents.files.len() {
-            if held.contents.files[n].state == State::Held {
+            let state = held.contents.files[n].state;
+            if state == State::Held || is_open(state) {
                 let key = key(&held.record(n as u32)?.file);
                 held.by_place.insert(key, n as u32);
             }
@@ -343,19 +353,30 @@ impl Held {
         let Some(n) = self.by_place.get(&key(file)).copied() else {
             return false;
         };
-        let held = self.contents.files[n as usize].state == State::Held;
-        let there = |p: (PathBuf, PathBuf)| look(&p.1).is_ok() && look(&p.0).is_err();
-        held && self.places(file).is_some_and(there)
+        let state = self.contents.files[n as usize].state;
+        let there = |(old, new): (PathBuf, PathBuf)| {
+            !look(&new).is_err_and(|w| w.is_not_there()) && look(&old).is_err()
+        };
+        (state == State::Held || is_open(state)) && self.places(file).is_some_and(there)
+    }
+
+    /// The files whose intent has no outcome, as they cannot be looked at, each
+    /// with the reason.
+    pub(crate) fn unsettled(&mut self) -> Result<Vec<(u32, PlanFile, Why)>, PlanError> {
+        let mut out = Vec::new();
+        for n in 0..self.contents.files.len() as u32 {
+            if is_open(self.contents.files[n as usize].state) {
+                let file = self.record(n)?.file;
+                let new = self.places(&file).map_or(Err(Why::NoPath), |p| look(&p.1));
+                out.push((n, file, new.err().unwrap_or(Why::InUse)));
+            }
+        }
+        Ok(out)
     }
 
     /// Every intent without an outcome gets one, by what is on the disk.
     fn settle(&mut self) -> Result<(), PlanError> {
-        let open = |s| {
-            matches!(
-                s,
-                State::Moving | State::Returning | State::Dropping | State::Lost
-            )
-        };
+        let open = |s| is_open(s) || s == State::Lost;
         let all: Vec<u32> = (0..self.contents.files.len() as u32)
             .filter(|n| open(self.contents.files[*n as usize].state))
             .collect();
@@ -363,7 +384,8 @@ impl Held {
         self.sync()
     }
 
-    /// Look where these files are, and write it down.
+    /// Look where these files are, and write it down. Of one that cannot be looked
+    /// at nothing is written: its intent stays open, for the next run to ask.
     pub(crate) fn outcome(&mut self, files: &[u32]) -> Result<(), PlanError> {
         let (mut here, mut home, mut dropped, mut lost) =
             <(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>::default();
@@ -394,9 +416,14 @@ impl Held {
         let time = Some(m.file.modified).filter(|t| *t != 0);
         let ours = |now: &Facts| now.as_found(size, time);
         let aside = self.inside(n);
-        if let Ok(facts) = look(&aside) {
+        let found = look(&aside);
+        if let Ok(facts) = found {
+            let at_home = look(&old);
+            if at_home.as_ref().is_err_and(|w| !w.is_not_there()) {
+                return Ok(was);
+            }
             // Its old place has it already: this was the last of two names.
-            if look(&old).is_ok_and(|now| now.id == facts.id) {
+            if at_home.is_ok_and(|now| now.id == facts.id) {
                 let gone = std::fs::remove_file(&aside).is_ok();
                 return Ok(if gone { State::Home } else { was });
             }
@@ -406,7 +433,13 @@ impl Held {
                 return Ok(was);
             }
         }
-        if look(&new).is_ok() {
+        let there = look(&new);
+        for seen in [&found, &there] {
+            if seen.as_ref().is_err_and(|w| !w.is_not_there()) {
+                return Ok(was);
+            }
+        }
+        if there.is_ok() {
             #[cfg(unix)]
             return Ok(finish(&old, &new, &self.outside(&old, n), was));
             #[cfg(not(unix))]
@@ -417,6 +450,7 @@ impl Held {
         }
         Ok(match look(&old) {
             Ok(now) if ours(&now) => State::Home,
+            Err(why) if !why.is_not_there() => was,
             _ => State::Lost,
         })
     }
@@ -440,7 +474,9 @@ impl Held {
         prune(&files);
         let done = |f: &Entry| matches!(f.state, State::Home | State::Dropped);
         // Something the journal does not name keeps it all.
-        if !self.contents.files.iter().all(done) || std::fs::symlink_metadata(&files).is_ok() {
+        let gone = std::fs::symlink_metadata(&files)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !self.contents.files.iter().all(done) || !gone {
             return Ok(false);
         }
         let _ = std::fs::remove_dir(self.dir.join(ASIDE));
@@ -483,6 +519,10 @@ fn finish(old: &Path, new: &Path, outside: &Path, was: State) -> State {
         return State::Home;
     }
     State::Held
+}
+
+fn is_open(state: State) -> bool {
+    matches!(state, State::Moving | State::Returning | State::Dropping)
 }
 
 /// Remove the folders below `dir` that are empty, and `dir` itself then. Never a

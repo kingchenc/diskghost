@@ -322,6 +322,7 @@ fn print_held(all: &[HeldPlan]) {
             ),
             HeldState::DriveAway => println!("  its drive is not there; it was {}", h.folder),
             HeldState::Gone => println!("  its holding folder is gone: {}", h.folder),
+            HeldState::Unreadable => println!("  its holding folder cannot be read: {}", h.folder),
         }
     }
     println!("`diskghost undo` brings files back, `diskghost held empty` deletes them for good.");

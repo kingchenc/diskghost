@@ -1,7 +1,8 @@
 use super::*;
 #[cfg(unix)]
 use crate::careful::tests::WITHOUT_EXCLUSIVE;
-use crate::careful::tests::{links, tmpdir};
+use crate::careful::tests::{links, tmpdir, UNREADABLE};
+use crate::journal::JOURNAL;
 use crate::plan::{write_plan, Keep, PlanOptions};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -970,4 +971,85 @@ fn a_file_with_an_ending_of_ours_is_no_leftover() {
         }
         c.done();
     }
+}
+
+/// What cannot be looked at for a moment is not gone.
+#[test]
+fn an_error_is_not_taken_for_gone() {
+    let c = Case::new("noaccess");
+    c.apply(&unwatched).unwrap();
+    let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let files = tree(&folder.join("files"));
+    let deep = files.keys().find(|k| k.contains("deeper")).unwrap();
+    let deep = folder.join("files").join(deep);
+    let deep = deep.parent().unwrap().to_path_buf();
+    let deep = own_path(&deep);
+
+    // Two held files are there, and nobody can look at them while it is emptied.
+    let hidden = |path: &Path, run: &dyn Fn()| {
+        UNREADABLE.set(vec![path.to_path_buf()]);
+        run();
+        UNREADABLE.set(Vec::new());
+    };
+    hidden(&deep, &|| {
+        for deleted in [2, 0] {
+            let done = c.empty(&unwatched).unwrap();
+            assert_eq!((done.deleted, done.left.len()), (deleted, 2));
+            assert!(
+                done.left.iter().all(|l| l.why == "no access"),
+                "{:?}",
+                done.left
+            );
+        }
+        assert_eq!(c.held(), 2);
+        let back = c.undo(&unwatched).unwrap();
+        assert_eq!((back.returned, back.left.len()), (0, 2));
+        let again = c.apply(&unwatched).unwrap();
+        assert_eq!((again.moved, again.before), (0, 2), "{:?}", again.left);
+    });
+    // The same for the folder itself: it is named, and not forgotten.
+    hidden(&own_path(&folder), &|| {
+        assert_eq!(held_plans(&c.opts.data)[0].state, HeldState::Unreadable);
+        let done = c.empty(&unwatched).unwrap();
+        assert_eq!((done.deleted, done.left.len()), (0, 1), "{:?}", done.left);
+        assert_eq!(c.undo(&unwatched).unwrap().left.len(), 1);
+        assert!(c.apply(&unwatched).is_err());
+    });
+    assert_eq!(c.held(), 2);
+    let back = c.undo(&unwatched).unwrap();
+    assert_eq!((back.returned, back.left.len()), (2, 0), "{:?}", back.left);
+    for name in ["copies/deeper/a again", "copies/deeper/c"] {
+        assert_eq!(tree(&c.root())[name], c.before[name]);
+    }
+    c.done();
+}
+
+/// Nor is it when a file cannot be looked at in the middle of a move.
+#[test]
+fn an_error_after_a_crash_leaves_the_intent_open() {
+    each_way(|way| {
+        for stop in [Step::Moved, Step::Linked, Step::Acted] {
+            let c = Case::new("noaccess-crash");
+            let stopped = c.apply(&|s: Step, _: &Path| s != stop);
+            if stopped.is_ok() {
+                c.done();
+                continue;
+            }
+            UNREADABLE.set(vec![c.d.clone(), own_path(&c.d)]);
+            let _ = c.undo(&unwatched);
+            UNREADABLE.set(Vec::new());
+            let back = c.undo(&unwatched);
+            assert!(back.is_ok_and(|b| b.left.is_empty()), "{way} {stop:?}");
+            assert_eq!(tree(&c.root()), c.before, "{way} {stop:?}");
+            c.done();
+        }
+    });
+}
+
+/// `path` as the program names it: on a Mac on its data volume.
+fn own_path(path: &Path) -> PathBuf {
+    let mut volumes = Volumes::default();
+    let own = std::fs::canonicalize(path).unwrap();
+    let (_, below) = volumes.of(&own).unwrap();
+    volumes.all[0].1.join(below)
 }

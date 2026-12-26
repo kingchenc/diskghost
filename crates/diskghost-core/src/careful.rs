@@ -149,6 +149,12 @@ fn of_kept(why: Why) -> Why {
 }
 
 impl Why {
+    /// Whether the file is surely not there. Any other error says nothing: what
+    /// cannot be looked at now may be there all the same.
+    pub(crate) fn is_not_there(&self) -> bool {
+        matches!(self, Why::Gone | Why::NotAFile)
+    }
+
     /// Whether it is about the file that was to stay. Another one may do then.
     pub(crate) fn is_of_kept(&self) -> bool {
         matches!(
@@ -227,6 +233,10 @@ impl Facts {
 
 /// What the regular file at `path` is. It is not read, and a link not followed.
 pub(crate) fn look(path: &Path) -> Result<Facts, Why> {
+    #[cfg(test)]
+    if tests::UNREADABLE.with_borrow(|all| all.iter().any(|a| path.starts_with(a))) {
+        return Err(Why::System("no access".into()));
+    }
     system::look(path)
 }
 
@@ -983,6 +993,11 @@ fn stranded(path: &Path, at: &Path) -> Why {
 pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    thread_local! {
+        /// Folders in which nothing can be looked at.
+        pub(crate) static UNREADABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     #[cfg(unix)]
     thread_local! {

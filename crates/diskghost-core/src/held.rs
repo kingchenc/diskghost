@@ -25,7 +25,7 @@ use crate::careful::{
 };
 use crate::dupes::{replace_file, thrown_away};
 use crate::journal::{
-    move_at, peek, read_small, GroupRecord, Held, MoveRecord, Record, State, JOURNAL,
+    has_journal, move_at, peek, read_small, GroupRecord, Held, MoveRecord, Record, State,
 };
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
 use crate::volume::{readable, Volume, Volumes};
@@ -128,6 +128,8 @@ pub enum HeldState {
     DriveAway,
     /// Its drive is there, the folder is not.
     Gone,
+    /// It cannot be read now.
+    Unreadable,
 }
 
 /// A plan that was carried out and neither undone nor emptied yet.
@@ -238,7 +240,7 @@ fn named(which: Option<&str>, data: &Path) -> Result<Vec<Note>, PlanError> {
         return Ok(all);
     };
     let path = Path::new(which);
-    if path.join(JOURNAL).is_file() {
+    if has_journal(path).map_err(|why| failed(which, why))? {
         let bad = |e: std::io::Error| failed(which, e);
         let own = std::fs::canonicalize(path).map_err(bad)?;
         let (_, contents) = peek(&own).map_err(bad)?;
@@ -296,11 +298,14 @@ pub fn held_plans(data: &Path) -> Vec<HeldPlan> {
         };
         if let Ok((_, dir)) = n.locate() {
             plan.folder = readable(&dir);
-            plan.state = HeldState::Gone;
-            if let Ok((files, bytes)) = sums(&dir) {
-                (plan.files, plan.bytes) = (files, bytes);
-                plan.state = HeldState::Here;
-            }
+            plan.state = match (has_journal(&dir), sums(&dir)) {
+                (Ok(false), _) => HeldState::Gone,
+                (Ok(true), Ok((files, bytes))) => {
+                    (plan.files, plan.bytes) = (files, bytes);
+                    HeldState::Here
+                }
+                _ => HeldState::Unreadable,
+            };
         }
         plan
     })
@@ -672,7 +677,8 @@ impl Applying<'_> {
             let Ok((root, dir)) = note.locate() else {
                 continue;
             };
-            if !dir.join(JOURNAL).is_file() {
+            // One that cannot be read may hold what this plan moved.
+            if !has_journal(&dir).map_err(|why| failed(readable(&dir), why))? {
                 continue;
             }
             if self.opts.dry_run {
@@ -1001,10 +1007,13 @@ pub(crate) fn undo_watched(
     };
     let (mut met, mut unreached) = (0, 0);
     for note in found {
-        let (root, dir) = match note.locate() {
-            Ok((root, dir)) if dir.join(JOURNAL).is_file() => (root, dir),
-            other => {
-                let why = other.err().unwrap_or(Why::Gone);
+        let there = note.locate().and_then(|(root, dir)| {
+            let there = has_journal(&dir)?;
+            there.then_some((root, dir)).ok_or(Why::Gone)
+        });
+        let (root, dir) = match there {
+            Ok(there) => there,
+            Err(why) => {
                 report.left.push(left(note.place.shown, &why));
                 unreached += 1;
                 continue;
@@ -1031,6 +1040,12 @@ pub(crate) fn undo_watched(
         for (n, _) in all.iter().filter(|(_, s)| *s == State::Lost) {
             let shown = held.record(*n)?.file.place.shown;
             report.left.push(left(shown, &Why::Gone));
+        }
+        for (n, file, why) in held.unsettled()? {
+            if wanted(&mut held, n)? {
+                met += 1;
+                report.left.push(left(file.place.shown, &why));
+            }
         }
         all.retain(|(_, s)| *s == State::Held);
         for part in all.chunks(AT_ONCE) {
@@ -1168,16 +1183,22 @@ pub(crate) fn empty_watched(
                 continue;
             }
         };
-        if !dir.join(JOURNAL).is_file() {
-            // Somebody deleted it.
-            report.left.push(left(readable(&dir), &Why::Gone));
-            if !dry_run {
-                let _ = std::fs::remove_file(note.file(data));
+        let there = has_journal(&dir).and_then(|there| match there {
+            true => Ok(sums(&dir)?),
+            false => Err(Why::Gone),
+        });
+        let (files, bytes) = match there {
+            Ok(sums) => sums,
+            Err(why) => {
+                // Somebody deleted it, if it is surely not there.
+                if why == Why::Gone && !dry_run {
+                    let _ = std::fs::remove_file(note.file(data));
+                }
+                report.left.push(left(readable(&dir), &why));
+                continue;
             }
-            continue;
-        }
+        };
         report.plans.push(note.plan.clone());
-        let (files, bytes) = sums(&dir).map_err(|e| failed(readable(&dir), e))?;
         if dry_run {
             report.deleted += files;
             report.bytes = report.bytes.saturating_add(bytes);
@@ -1211,6 +1232,9 @@ fn delete(
         report.left.push(left(shown, &Why::Gone));
     }
     held.note(lost, Record::Dropped)?;
+    for (_, file, why) in held.unsettled()? {
+        report.left.push(left(file.place.shown, &why));
+    }
     let all = of(held, State::Held);
     let mut witness: Option<(u32, Result<Witness, Why>)> = None;
     for part in all.chunks(AT_ONCE) {
