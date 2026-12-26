@@ -1578,12 +1578,12 @@ mod tests {
             &["sparse", "setrange", "sparse.bin", "0", "262144"],
         );
 
-        let said = |mft: bool| {
+        let said_of = |root: &Path, mft: bool| {
             let opts = Options {
                 mft,
                 ..Options::default()
             };
-            let mut t = ScanTree::build(&d, &opts, &Progress::default());
+            let mut t = ScanTree::build(root, &opts, &Progress::default());
             let (engine, why) = (t.engine(), t.mft_fallback());
             assert_eq!(engine, if mft { "mft" } else { "walk" }, "{why:?}");
             let r = t.root_report(1000);
@@ -1593,6 +1593,7 @@ mod tests {
             t.others.sort();
             (r.total_size, r.total_files, r.total_dirs, files, t.others)
         };
+        let said = |mft: bool| said_of(&d, mft);
         let first = said(true);
         assert_eq!(first, said(false));
         assert_eq!((first.1, first.3.len()), (7, 8));
@@ -1601,6 +1602,10 @@ mod tests {
         for less in &names[1..if can { 4 } else { 3 }] {
             assert!(size(less) < size("plain.bin"), "{less}");
         }
+        // Asked for through the junction, it is the folder behind it.
+        let behind = said_of(&d.join("link"), true);
+        assert_eq!(behind, said_of(&d.join("link"), false));
+        assert_eq!(behind.1, 3);
         // Each time the table is read right after the change, before anybody looks there.
         for round in 0..rounds {
             for i in 0..40 {

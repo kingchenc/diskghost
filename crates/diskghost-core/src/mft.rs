@@ -585,6 +585,8 @@ fn read_table(
     let volume = open()?;
     trace.mark("open volume");
 
+    // The first reading by a handle takes its time where much was written: Windows brings
+    // the drive up to date before. So the table is that of now, without asking for it.
     let mut boot = Pages::new(4096);
     volume.seek_read(&mut boot, 0)?;
     let g = geometry(&boot)?;
@@ -909,6 +911,16 @@ impl Table {
     /// case, like Windows does) and its path as spelled on disk.
     pub(crate) fn find(&self, root: &Path) -> Result<u64, MftError> {
         let root = std::path::absolute(root).map_err(MftError::Io)?;
+        self.find_as_named(&root).or_else(|why| {
+            // By a short name (`RUNNER~1`) or through a junction: once more by its own.
+            match std::fs::canonicalize(&root) {
+                Ok(own) if drive_letter(&own) == drive_letter(&root) => self.find_as_named(&own),
+                _ => Err(why),
+            }
+        })
+    }
+
+    fn find_as_named(&self, root: &Path) -> Result<u64, MftError> {
         let mut at = ROOT;
         for c in root.components() {
             match c {
