@@ -17,13 +17,17 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::careful::{self, look, unwatched, Facts};
+#[cfg(unix)]
+use crate::careful;
+use crate::careful::{look, Facts};
 use crate::plan::{failed, PlanError, PlanFile};
 
 /// Of a holding folder of one plan.
 pub(crate) const JOURNAL: &str = "journal.jsonl";
 const LOCK: &str = "lock";
 pub(crate) const FILES: &str = "files";
+/// Where a file has a name for a moment that no other file has.
+const ASIDE: &str = "aside";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -207,6 +211,10 @@ impl Held {
             Err(fs4::TryLockError::Error(e)) => return Err(bad(e)),
         }
         let journal = open(JOURNAL)?;
+        match std::fs::create_dir(dir.join(ASIDE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(bad(e)),
+            _ => {}
+        }
         let contents = Contents::read(&journal).map_err(bad)?;
         // A line that was only half written is cut off: nothing was done on the
         // ground of it. One with others after it is left, and passed over.
@@ -365,7 +373,8 @@ impl Held {
                 State::Held => &mut here,
                 State::Home => &mut home,
                 State::Dropped => &mut dropped,
-                _ if before == State::Lost => continue,
+                // Nothing new.
+                state if state == before => continue,
                 _ => &mut lost,
             };
             list.push(n);
@@ -384,23 +393,24 @@ impl Held {
         };
         let time = Some(m.file.modified).filter(|t| *t != 0);
         let ours = |now: &Facts| now.as_found(size, time);
-        // Its place here first: nobody else puts a file there.
-        if look(&new).is_ok() {
-            return Ok(finish(&old, &new, was == State::Returning));
-        }
-        // Deleting gives a file another name first.
-        if let Some((aside, facts)) =
-            careful::left_aside(&new, ours).and_then(|p| Some((p.clone(), look(&p).ok()?)))
-        {
-            // Its old place has it already: this was the last of two names here.
+        let aside = self.inside(n);
+        if let Ok(facts) = look(&aside) {
+            // Its old place has it already: this was the last of two names.
             if look(&old).is_ok_and(|now| now.id == facts.id) {
                 let gone = std::fs::remove_file(&aside).is_ok();
-                return Ok(if gone { State::Home } else { State::Lost });
+                return Ok(if gone { State::Home } else { was });
             }
-            return Ok(match careful::move_new(&aside, &new, &facts, &unwatched) {
-                Ok(()) => finish(&old, &new, false),
-                Err(_) => State::Lost,
-            });
+            // Only this program puts files into the folder.
+            let free = std::fs::symlink_metadata(&new).is_err();
+            if !free || std::fs::rename(&aside, &new).is_err() {
+                return Ok(was);
+            }
+        }
+        if look(&new).is_ok() {
+            #[cfg(unix)]
+            return Ok(finish(&old, &new, &self.outside(&old, n), was));
+            #[cfg(not(unix))]
+            return Ok(State::Held);
         }
         if was == State::Dropping {
             return Ok(State::Dropped);
@@ -409,6 +419,17 @@ impl Held {
             Ok(now) if ours(&now) => State::Home,
             _ => State::Lost,
         })
+    }
+
+    /// The name by which the file `n` goes for a moment where a step takes two, in
+    /// this folder: by its number, so that it is never taken for another file's.
+    pub(crate) fn inside(&self, n: u32) -> PathBuf {
+        self.dir.join(ASIDE).join(n.to_string())
+    }
+
+    /// The same beside its old place.
+    pub(crate) fn outside(&self, old: &Path, n: u32) -> PathBuf {
+        old.with_file_name(format!(".diskghost-{}-{n}.tmp", self.contents.plan))
     }
 
     /// Take away what is no longer needed: folders that are empty, and with the
@@ -422,6 +443,7 @@ impl Held {
         if !self.contents.files.iter().all(done) || std::fs::symlink_metadata(&files).is_ok() {
             return Ok(false);
         }
+        let _ = std::fs::remove_dir(self.dir.join(ASIDE));
         let dir = self.dir.clone();
         drop(self.journal);
         let journal = std::fs::remove_file(dir.join(JOURNAL));
@@ -437,42 +459,29 @@ impl Held {
     }
 }
 
-/// `new` is the file's place here and it is there. A move in two steps may have
-/// left more names of it: they go. Where the file is then.
+/// The file is at `new`, its place here. A move in two steps that was broken off
+/// may have left more names of it, `outside` beside its old place: they go. Where
+/// the file is then.
 #[cfg(unix)]
-fn finish(old: &Path, new: &Path, returning: bool) -> State {
+fn finish(old: &Path, new: &Path, outside: &Path, was: State) -> State {
     let Ok(here) = look(new) else {
-        return State::Lost;
+        return was;
     };
-    let same = |now: &Facts| now.id == here.id;
-    // Deleting it was broken off when it had a second name in this folder.
-    while let Some(aside) = careful::left_aside(new, same) {
-        if std::fs::remove_file(aside).is_err() {
-            break;
-        }
+    let same = |p: &Path| look(p).is_ok_and(|now| now.id == here.id);
+    if same(outside) {
+        let _ = std::fs::remove_file(outside);
+    } else if look(outside).is_ok() {
+        // Somebody's file that had come to the old place in between.
+        let _ = careful::put_back(outside, old);
     }
-    if look(old).is_ok_and(|now| same(&now)) {
-        // Both names are there: it goes on the way it went.
-        if returning {
-            let gone = careful::drop_name(new, old).is_ok();
-            return if gone { State::Home } else { State::Held };
-        }
-        if careful::drop_name(old, new).is_err() && look(old).is_ok_and(|now| same(&now)) {
-            let gone = std::fs::remove_file(new).is_ok();
-            return if gone { State::Home } else { State::Held };
-        }
+    if !same(old) {
         return State::Held;
     }
-    // The name was put aside already.
-    let going = if returning { new } else { old };
-    if let Some(aside) = careful::left_aside(going, same) {
-        let _ = std::fs::remove_file(aside);
+    // Both names are there: it goes on the way it went.
+    let back = was == State::Returning || careful::drop_name(old, new, outside).is_err();
+    if back && same(old) && std::fs::remove_file(new).is_ok() {
+        return State::Home;
     }
-    State::Held
-}
-#[cfg(not(unix))]
-fn finish(_old: &Path, _new: &Path, _returning: bool) -> State {
-    // A move is one step here.
     State::Held
 }
 

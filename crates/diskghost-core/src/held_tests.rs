@@ -925,3 +925,49 @@ fn a_scan_can_leave_the_holding_folder_out() {
     assert_eq!(back.root_report(20).not_entered, own.not_entered);
     c.done();
 }
+
+/// A journal without what came of the last batch: the program died right then.
+fn forget_the_outcome(journal: &Path) {
+    let text = std::fs::read(journal).unwrap();
+    let last = text[..text.len() - 1].iter().rposition(|b| *b == b'\n');
+    std::fs::write(journal, &text[..=last.unwrap()]).unwrap();
+}
+
+/// Names that look like what a broken step leaves are files like any other.
+#[test]
+fn a_file_with_an_ending_of_ours_is_no_leftover() {
+    // Two names of one file, and two files with one time.
+    for linked in [true, false] {
+        if linked && !can_link() {
+            continue;
+        }
+        let d = tmpdir(&format!("held-ending-{linked}"));
+        let of = |name: &str| d.join("root").join(name);
+        put(&of("k"), &[1; 9_000], 1);
+        put(&of("yy"), &[1; 9_000], 2);
+        if linked {
+            std::fs::hard_link(of("yy"), of("yy.dghtmp")).unwrap();
+        } else {
+            put(&of("yy.dghtmp"), &[1; 9_000], 2);
+        }
+        put(&of(".1-1.dghtmp"), &[1; 9_000], 2);
+        let c = Case::of(d.clone());
+        let all = c.before.len() as u64 - 1;
+        // Everything is held, and only one of them, when it dies.
+        for home in [0, 1, 2] {
+            let done = c.apply(&unwatched).unwrap();
+            assert_eq!((done.moved, done.left.len()), (all, 0), "{:?}", done.left);
+            let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+            forget_the_outcome(&folder.join(JOURNAL));
+            let files = tree(&folder.join("files"));
+            for name in files.keys().filter(|k| k.contains("yy")).take(home) {
+                let own = name.rsplit('/').next().unwrap();
+                std::fs::rename(folder.join("files").join(name), of(own)).unwrap();
+            }
+            let back = c.undo(&unwatched).unwrap();
+            assert!(back.left.is_empty(), "{linked} {home}: {:?}", back.left);
+            assert_eq!(tree(&c.root()), c.before, "{linked} {home}");
+        }
+        c.done();
+    }
+}

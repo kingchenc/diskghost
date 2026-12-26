@@ -779,7 +779,7 @@ impl Applying<'_> {
         let mut here: HashMap<usize, Vec<u32>> = HashMap::new();
         let mut unsure: HashMap<usize, Vec<u32>> = HashMap::new();
         for (job, hold, n, disk) in going {
-            match self.move_one(&job, hold) {
+            match self.move_one(&job, hold, n) {
                 Ok(()) => {
                     self.count(disk);
                     here.entry(hold).or_default().push(n);
@@ -827,21 +827,21 @@ impl Applying<'_> {
 
     /// Both are looked at right before, the copy moves, and the file that stays has
     /// to be there still.
-    fn move_one(&self, job: &Job, hold: usize) -> Result<(), Why> {
+    fn move_one(&self, job: &Job, hold: usize, n: u32) -> Result<(), Why> {
         let (nth, kept, facts) = self.witness(job)?;
         let held = &self.holds[hold];
         let (old, new) = held.places(&job.file).ok_or(Why::NoPath)?;
         if let Some(folder) = new.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        move_new(&old, &new, &facts, self.watch)?;
+        move_new(&old, &new, &facts, &held.outside(&old, n), self.watch)?;
         let why = match look(&job.group.keep[nth].1.path) {
             Ok(now) if kept.unchanged(&now) => return Ok(()),
             // It went away with the copy: one file, seen at two paths.
             Err(Why::Gone) => Why::OneFileTwoPaths,
             _ => Why::KeptChanged,
         };
-        move_new(&new, &old, &facts, self.watch)?;
+        move_new(&new, &old, &facts, &held.inside(n), self.watch)?;
         Err(why)
     }
 
@@ -1092,7 +1092,7 @@ fn bring_back(
     let (mut home, mut unsure) = (Vec::new(), Vec::new());
     for &n in files {
         let file = held.record(n)?.file;
-        match back(held, &file, watch) {
+        match back(held, n, &file, watch) {
             Ok(()) => home.push(n),
             Err(Why::Stopped) => return Err(stopped(Why::Stopped)),
             Err(why) => {
@@ -1117,7 +1117,7 @@ fn bring_back(
     go(watch, Step::Settled, &held.dir)
 }
 
-fn back(held: &Held, file: &PlanFile, watch: Watch<'_>) -> Result<(), Why> {
+fn back(held: &Held, n: u32, file: &PlanFile, watch: Watch<'_>) -> Result<(), Why> {
     let (old, new) = held.places(file).ok_or(Why::NoPath)?;
     let facts = look(&new)?;
     if std::fs::symlink_metadata(&old).is_ok() {
@@ -1129,7 +1129,7 @@ fn back(held: &Held, file: &PlanFile, watch: Watch<'_>) -> Result<(), Why> {
     if let Some(folder) = old.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    move_new(&new, &old, &facts, watch)
+    move_new(&new, &old, &facts, &held.inside(n), watch)
 }
 
 // ------------------------------- emptying it -------------------------------
@@ -1230,7 +1230,9 @@ fn delete(
             }
             let kept = witness.as_ref().map(|w| &w.1);
             let done = match (kept, held.places(&m.file)) {
-                (Some(Ok(kept)), Some((_, new))) => kept.destroy(&new, progress, watch),
+                (Some(Ok(kept)), Some((_, new))) => {
+                    kept.destroy(&new, &held.inside(n), progress, watch)
+                }
                 (Some(Err(why)), _) => Err(why.clone()),
                 _ => Err(Why::NoPath),
             };
