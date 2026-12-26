@@ -33,6 +33,9 @@ const I18N = {
     free: "free", of: "of", used: "used",
     kindFixed: "Local disk", kindRemovable: "Removable", kindNetwork: "Network drive", kindOther: "Volume",
     noAnswer: "does not answer",
+    otherName: "another name of a file counted already (hard link)",
+    otherNames: (n) => `${n} further names, counted once`,
+    eachName: "One of the two scans is from before version 0.14 and counts a file with several names once for each. Both are compared that way, so the sizes here can be larger than those of the scan.",
     stQueued: "Queued", stRunning: "Scanning", stSearching: "Searching duplicates", stDone: "Done",
     stCancelled: "Cancelled — partial", stError: "Error", stLoading: "Loading",
     queuedPos: "Waiting in queue — position", queuedWhy: "Scans running at the same time:",
@@ -146,6 +149,9 @@ const I18N = {
     free: "frei", of: "von", used: "belegt",
     kindFixed: "Lokale Festplatte", kindRemovable: "Wechseldatenträger", kindNetwork: "Netzlaufwerk", kindOther: "Volume",
     noAnswer: "antwortet nicht",
+    otherName: "ein weiterer Name einer schon gezählten Datei (Hardlink)",
+    otherNames: (n) => `${n} weitere Namen, einmal gezählt`,
+    eachName: "Einer der beiden Scans stammt aus einer Version vor 0.14 und zählt eine Datei mit mehreren Namen für jeden davon. Beide werden so verglichen, die Größen hier können also über denen des Scans liegen.",
     stQueued: "Wartet", stRunning: "Scannt", stSearching: "Sucht Duplikate", stDone: "Fertig",
     stCancelled: "Abgebrochen — unvollständig", stError: "Fehler", stLoading: "Lädt",
     queuedPos: "Wartet in der Warteschlange — Position", queuedWhy: "Gleichzeitig laufende Scans:",
@@ -973,7 +979,7 @@ function driveOf(path) {
 // Folders left out by intent (network drives), named; nothing where there are none.
 function notEnteredNote(all) {
   const { count, paths } = notEnteredText(all);
-  return count ? el("div", { class: "notice", text: `ⓘ ${t("notEntered")(num(count), paths)}` }) : null;
+  return count ? el("div", { class: "notice calm", text: `ⓘ ${t("notEntered")(num(count), paths)}` }) : null;
 }
 
 function scanView(j) {
@@ -1032,7 +1038,7 @@ function kpiRow(j, v) {
   row.append(kpi(t("kSize"), atLeast + human(v.total_size),
     used > 0 ? `${pct(v.total_size, used)} ${t("kSizeOfUsed")} ${d ? d.path : t("kSizeOfDisk")}` : null));
   row.append(kpi(t("kFiles"), atLeast + num(v.total_files),
-    v.total_files ? `${t("kAvg")} ${human(Math.round(v.total_size / v.total_files))} ${t("kPerFile")}` : null));
+    v.total_files ? `${t("kAvg")} ${human(Math.round(v.total_size / v.total_files))} ${t("kPerFile")}${v.other_names ? ` · ${t("otherNames")(num(v.other_names))}` : ""}` : null));
   row.append(kpi(t("kFolders"), atLeast + num(v.total_dirs), `${num(v.root_files_count)} ${t("kDirect")}`));
   const bigDir = v.children[0];
   if (bigDir) {
@@ -1339,10 +1345,10 @@ function filesTab(j, v, body, tools) {
       return el("div", { class: "vrow" },
         el("div", { style: { minWidth: "0" } },
           el("div", { class: "nm", style: { fontWeight: "600", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, text: baseName(x.path) }),
-          el("div", { class: "pth", style: { fontSize: "12px", color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, text: parentPath(x.path) || "" })),
+          el("div", { class: "pth", style: { fontSize: "12px", color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, text: `${parentPath(x.path) || ""}${x.counted === false ? ` · ${t("otherName")}` : ""}` })),
         el("span", {}, ext ? el("span", { class: "ext", text: `.${ext.toLowerCase()}` }) : null),
         el("span", { class: "num", text: human(x.size) }),
-        el("span", { class: "num", text: pct(x.size, v.total_size) }),
+        el("span", { class: "num", text: x.counted === false ? "—" : pct(x.size, v.total_size) }),
         delButton(x.path));
     });
   };
@@ -1502,6 +1508,7 @@ function renderChanges(d, box, j) {
   } else {
     box.append(el("div", { class: "muted", text: t("oldSnapshotNoFiles") }));
   }
+  if (d.each_name_counted) box.append(el("div", { class: "muted", text: t("eachName") }));
   const unchanged = !d.grown.length && !d.shrunk.length && !d.added.length && !d.removed.length &&
     !d.new_files_count && !d.removed_files_count && !d.changed_files_count;
   if (unchanged) {

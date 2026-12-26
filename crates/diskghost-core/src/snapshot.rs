@@ -9,11 +9,18 @@
 //! megabytes per second. Because both sides are sorted the same way, [`diff`] compares two
 //! snapshots in one streaming pass without ever expanding them in memory.
 //!
+//! A file with several names is recorded under each, with its size; in the totals
+//! it is once, as in the scan. Which names are one file, and which of them counts,
+//! stands in a list of its own behind the entries, where readers before 0.14 do
+//! not look. That such a list is there (it may be empty) is also the mark of how
+//! it was counted: snapshots before 0.14 have none and count each name, and
+//! [`diff`] compares the two kinds that way.
+//!
 //! Format 1 snapshots (plain JSON, directories only) are still read; compared
 //! against them, only folder changes can be reported.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::bounds::{NotEntered, Reason};
+use crate::names::Shared;
 use crate::tree::cmp_name;
 use crate::{DirSize, ScanTree};
 
@@ -62,6 +70,11 @@ const FLAG_HAS_FILES: u64 = 1;
 const FLAG_PARTIAL: u64 = 2;
 /// Some directory was left out by intent.
 const FLAG_NOT_ENTERED: u64 = 4;
+/// A file with several names counts once, and the list of them follows.
+const FLAG_NAMES: u64 = 8;
+/// What ends a snapshot with that list: a frame that zstd passes over, with the
+/// length of the frame before it.
+const NAMES_END: [u8; 8] = [0x50, 0x2A, 0x4D, 0x18, 8, 0, 0, 0];
 
 /// Why a snapshot could not be read, written or compared.
 #[derive(Debug)]
@@ -147,6 +160,9 @@ pub struct Snapshot {
     pub entries: u64,
     /// The zstd-compressed entry stream.
     data: Vec<u8>,
+    /// For each entry that shares its file with others: how far it is from the
+    /// one before, and its [`Shared`]. `None`: not known, each name was counted.
+    names: Option<Vec<u8>>,
 }
 
 /// A format 1 (JSON) snapshot; only what is needed to convert it.
@@ -177,7 +193,7 @@ fn now_unix() -> u64 {
 /// Sort order of entry keys: byte order with the separator below every other
 /// byte, so a folder's contents directly follow it — the order a depth-first
 /// walk over name-sorted children produces.
-fn cmp_key(a: &[u8], b: &[u8]) -> Ordering {
+pub(crate) fn cmp_key(a: &[u8], b: &[u8]) -> Ordering {
     let map = |c: &u8| if *c == b'/' { 0 } else { *c };
     a.iter().map(map).cmp(b.iter().map(map))
 }
@@ -248,6 +264,11 @@ struct Encoder {
     prev: Vec<u8>,
     buf: Vec<u8>,
     count: u64,
+    names: Vec<u8>,
+    /// The last entry in `names`.
+    named: u64,
+    /// The number each file has in `names`, by the one it has in the tree.
+    files: HashMap<u32, u32>,
 }
 
 impl Encoder {
@@ -259,6 +280,9 @@ impl Encoder {
             prev: Vec::new(),
             buf: Vec::with_capacity(1 << 16),
             count: 0,
+            names: Vec::new(),
+            named: 0,
+            files: HashMap::new(),
         }
     }
 
@@ -285,16 +309,29 @@ impl Encoder {
         }
     }
 
+    /// Note what the entry just written shares with others.
+    fn share(&mut self, shared: Shared) {
+        let Some(file) = shared.file() else { return };
+        // Numbered as they come, so one folder gives one snapshot.
+        let next = self.files.len() as u32;
+        let file = *self.files.entry(file).or_insert(next);
+        put_varint(&mut self.names, self.count - self.named);
+        let own = Shared::new(file, shared.by_link(), shared.again());
+        put_varint(&mut self.names, u64::from(own.bits()));
+        self.named = self.count;
+    }
+
     fn flush(&mut self) {
         // Writing into a Vec cannot fail.
         let _ = self.out.write_all(&self.buf);
         self.buf.clear();
     }
 
-    fn finish(mut self) -> (Vec<u8>, u64) {
+    /// The entries, how many, and the list of shared files.
+    fn finish(mut self) -> (Vec<u8>, u64, Vec<u8>) {
         self.flush();
         let data = self.out.finish().unwrap_or_default();
-        (data, self.count)
+        (data, self.count, self.names)
     }
 }
 
@@ -307,12 +344,21 @@ pub(crate) struct Cursor<'a> {
     pub(crate) dir: bool,
     pub(crate) size: u64,
     pub(crate) files: u64,
+    /// What the entry shares with others, where that is known.
+    pub(crate) shared: Shared,
     pub(crate) done: bool,
+    /// The rest of the list of shared files, and how far its next one is.
+    names: &'a [u8],
+    until_named: u64,
 }
 
 impl<'a> Cursor<'a> {
     pub(crate) fn new(s: &'a Snapshot) -> Result<Cursor<'a>, SnapshotError> {
+        let mut names = s.names.as_deref().unwrap_or_default();
         Ok(Cursor {
+            until_named: next_named(&mut names)?,
+            names,
+            shared: Shared::default(),
             r: BufReader::with_capacity(
                 1 << 16,
                 zstd::stream::read::Decoder::with_buffer(&s.data[..])?,
@@ -351,8 +397,26 @@ impl<'a> Cursor<'a> {
         } else {
             0
         };
+        self.shared = Shared::default();
+        self.until_named -= 1;
+        if self.until_named == 0 {
+            let bits = get_varint(&mut self.names)?;
+            self.shared = Shared::from_bits(bits as u32);
+            self.until_named = next_named(&mut self.names)?;
+        }
         self.done = false;
         Ok(())
+    }
+}
+
+/// How many entries on the next of the list is; never comes where there is none.
+fn next_named(names: &mut &[u8]) -> Result<u64, SnapshotError> {
+    if names.is_empty() {
+        return Ok(u64::MAX);
+    }
+    match get_varint(names)? {
+        0 => Err(SnapshotError::Corrupt("bad list of names".into())),
+        n => Ok(n),
     }
 }
 
@@ -362,7 +426,7 @@ impl Snapshot {
         let mut enc = Encoder::new();
         let mut key = Vec::new();
         capture_node(tree, 0, &mut key, &mut enc);
-        let (data, entries) = enc.finish();
+        let (data, entries, names) = enc.finish();
         let root = &tree.nodes[0];
         let r = tree.root_report(0);
         Snapshot {
@@ -377,13 +441,43 @@ impl Snapshot {
             left_out: !tree.not_entered(tree.root()).is_empty(),
             entries,
             data,
+            names: Some(names),
         }
+    }
+
+    /// As a version before 0.14 made it.
+    #[cfg(test)]
+    pub(crate) fn without_names(self) -> Snapshot {
+        Snapshot {
+            names: None,
+            ..self
+        }
+    }
+
+    /// Whether how it counts a file with several names matters to a comparison:
+    /// it counted each of them.
+    fn counts_each_name(&self) -> bool {
+        self.names.is_none() && self.total_files > 0
+    }
+
+    /// The list of shared files as it is saved.
+    fn names_saved(&self) -> Vec<u8> {
+        let Some(names) = &self.names else {
+            return Vec::new();
+        };
+        // Compressing into memory cannot fail.
+        let mut out = zstd::bulk::compress(names, ZSTD_LEVEL).unwrap_or_default();
+        let len = out.len() as u64;
+        out.extend_from_slice(&NAMES_END);
+        out.extend_from_slice(&len.to_le_bytes());
+        out
     }
 
     /// Bytes the snapshot takes when saved: its compressed entries plus a
     /// small header.
     pub fn stored_size(&self) -> u64 {
-        (MAGIC.len() + 64 + self.root.to_string_lossy().len() + self.data.len()) as u64
+        let root = self.root.to_string_lossy().len();
+        (MAGIC.len() + 64 + root + self.data.len() + self.names_saved().len()) as u64
     }
 
     /// Read a snapshot written by [`Snapshot::save`] (or a format 1 JSON one).
@@ -429,6 +523,12 @@ impl Snapshot {
             String::from_utf8(b[..root_len].to_vec())
                 .map_err(|_| SnapshotError::Corrupt("bad root".into()))?,
         );
+        let mut data = b[root_len..].to_vec();
+        let names = if flags & FLAG_NAMES != 0 {
+            Some(split_names(&mut data)?)
+        } else {
+            None
+        };
         Ok(Snapshot {
             format: SNAPSHOT_FORMAT,
             taken_at,
@@ -440,7 +540,8 @@ impl Snapshot {
             complete: flags & FLAG_PARTIAL == 0,
             left_out: flags & FLAG_NOT_ENTERED != 0,
             entries,
-            data: b[root_len..].to_vec(),
+            data,
+            names,
         })
     }
 
@@ -459,7 +560,7 @@ impl Snapshot {
         for (k, d) in &dirs {
             enc.entry(k, ENTRY_DIR, d.size, d.file_count);
         }
-        let (data, entries) = enc.finish();
+        let (data, entries, _) = enc.finish();
         Ok(Snapshot {
             format: 1,
             taken_at: old.taken_at,
@@ -472,6 +573,7 @@ impl Snapshot {
             left_out: false,
             entries,
             data,
+            names: None,
         })
     }
 
@@ -493,7 +595,11 @@ impl Snapshot {
         if self.left_out {
             flags |= FLAG_NOT_ENTERED;
         }
-        let mut out = Vec::with_capacity(self.data.len() + 80 + root.len());
+        if self.names.is_some() {
+            flags |= FLAG_NAMES;
+        }
+        let names = self.names_saved();
+        let mut out = Vec::with_capacity(self.data.len() + names.len() + 80 + root.len());
         out.extend_from_slice(MAGIC);
         for v in [
             self.taken_at,
@@ -503,12 +609,13 @@ impl Snapshot {
             self.entries,
             flags,
             root.len() as u64,
-            self.data.len() as u64,
+            (self.data.len() + names.len()) as u64,
         ] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(root.as_bytes());
         out.extend_from_slice(&self.data);
+        out.extend_from_slice(&names);
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out)?;
         std::fs::rename(&tmp, path)?;
@@ -533,7 +640,7 @@ impl Snapshot {
         let mut c = Cursor::new(self)?;
         c.advance()?;
         while !c.done {
-            entries.push((c.key.clone(), c.kind, c.size));
+            entries.push((c.key.clone(), c.kind, c.size, c.shared));
             c.advance()?;
         }
         Ok(ScanTree::from_entries(&self.root, entries))
@@ -589,6 +696,18 @@ impl Snapshot {
     }
 }
 
+/// Take the list of shared files off the end of what follows the header.
+fn split_names(data: &mut Vec<u8>) -> Result<Vec<u8>, SnapshotError> {
+    let bad = || SnapshotError::Corrupt("bad list of names".into());
+    let (rest, len) = data.split_last_chunk::<8>().ok_or_else(bad)?;
+    let rest = rest.strip_suffix(&NAMES_END).ok_or_else(bad)?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| bad())?;
+    let from = rest.len().checked_sub(len).ok_or_else(bad)?;
+    let names = zstd::stream::decode_all(&rest[from..])?;
+    data.truncate(from);
+    Ok(names)
+}
+
 /// Depth-first over name-sorted children and files, merged by name — which
 /// yields the entries in [`cmp_key`] order.
 fn capture_node(tree: &ScanTree, id: usize, key: &mut Vec<u8>, enc: &mut Encoder) {
@@ -620,6 +739,7 @@ fn capture_node(tree: &ScanTree, id: usize, key: &mut Vec<u8>, enc: &mut Encoder
             let file = &node.files[f];
             key.extend_from_slice(file.name.as_encoded_bytes());
             enc.entry(key, ENTRY_FILE, file.size, 0);
+            enc.share(file.shared);
             f += 1;
         }
         key.truncate(len);
@@ -671,6 +791,12 @@ pub struct DiffReport {
     pub added: Vec<DirSize>,
     /// Immediate sub-folders present before but gone now, largest first.
     pub removed: Vec<DirSize>,
+    /// True if one of the two snapshots is from before 0.14, which counted a file
+    /// once for each of its names, and there are such files: then both are
+    /// compared that way, and the sizes here are larger than the scan's own.
+    /// Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each_name_counted: bool,
     /// Whether file-level changes are known (both snapshots record files).
     #[serde(default)]
     pub files_compared: bool,
@@ -781,8 +907,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
         });
     }
     let at_key = key_of(&new.root, at).ok_or_else(|| SnapshotError::NotInSnapshot(at.into()))?;
-    let mut o = Side::new(old, new)?;
-    let mut n = Side::new(new, old)?;
+    let mut o = Side::new(old, new, &at_key)?;
+    let mut n = Side::new(new, old, &at_key)?;
     let mut acc = Acc {
         root: &new.root,
         at_key: &at_key,
@@ -830,7 +956,11 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
             }
         }
     }
-    acc.finish(old, new, at)
+    let each_name_counted = !(o.more.is_empty() && n.more.is_empty());
+    Ok(DiffReport {
+        each_name_counted,
+        ..acc.finish(old, new, at)?
+    })
 }
 
 /// Whether `key` lies below the directory `dir`.
@@ -839,16 +969,22 @@ fn is_below(key: &[u8], dir: &[u8]) -> bool {
 }
 
 /// One of the two snapshots of a [`diff`], read so that it covers what the other
-/// one does.
+/// one does and counts as that one does.
 struct Side<'a> {
     snap: &'a Snapshot,
     at: Cursor<'a>,
     /// What the other one left out by intent: key, bytes and files here.
     cut: Vec<(Vec<u8>, u64, u64)>,
+    /// Every name counts: the other one is so old that it knows no better.
+    each_name: bool,
+    /// Bytes and files the further names add then, for each directory whose
+    /// totals the comparison shows: the whole, the one it is about, and those
+    /// right below that.
+    more: HashMap<Vec<u8>, (u64, u64)>,
 }
 
 impl<'a> Side<'a> {
-    fn new(snap: &'a Snapshot, other: &Snapshot) -> Result<Side<'a>, SnapshotError> {
+    fn new(snap: &'a Snapshot, other: &Snapshot, at: &[u8]) -> Result<Side<'a>, SnapshotError> {
         let mut cut: Vec<_> = other
             .keys_left_out()?
             .into_iter()
@@ -866,15 +1002,58 @@ impl<'a> Side<'a> {
                 c.advance()?;
             }
         }
-        Ok(Side {
+        let mut side = Side {
             at: Cursor::new(snap)?,
             snap,
             cut,
-        })
+            each_name: other.counts_each_name(),
+            more: HashMap::new(),
+        };
+        if side.each_name && snap.names.as_ref().is_some_and(|n| !n.is_empty()) {
+            side.add_names(at)?;
+        }
+        Ok(side)
     }
 
-    /// The figures of a directory without what is cut out at or below it.
-    fn without(&self, key: &[u8], size: u64, files: u64) -> (u64, u64) {
+    /// Fill `more`.
+    fn add_names(&mut self, at: &[u8]) -> Result<(), SnapshotError> {
+        let mut c = Cursor::new(self.snap)?;
+        c.advance()?;
+        while !c.done {
+            if c.shared.again() && !self.is_cut(&c.key) {
+                let mut add = |dir: &[u8]| {
+                    let more = self.more.entry(dir.to_vec()).or_default();
+                    more.0 += c.size;
+                    more.1 += 1;
+                };
+                add(b"");
+                let below = at.is_empty() || is_below(&c.key, at);
+                if below && !at.is_empty() {
+                    add(at);
+                }
+                let from = if at.is_empty() { 0 } else { at.len() + 1 };
+                if let Some(end) = below
+                    .then(|| c.key[from..].iter().position(|&b| b == b'/'))
+                    .flatten()
+                {
+                    add(&c.key[..from + end]);
+                }
+            }
+            c.advance()?;
+        }
+        Ok(())
+    }
+
+    /// Whether an entry lies in what is cut out.
+    fn is_cut(&self, key: &[u8]) -> bool {
+        self.cut.iter().any(|(cut, ..)| is_below(key, cut))
+    }
+
+    /// The figures of a directory as they are compared: without what is cut out at
+    /// or below it, and with the names the other side counts.
+    fn figures(&self, key: &[u8], size: u64, files: u64) -> (u64, u64) {
+        let more = self.more.get(key).copied().unwrap_or_default();
+        let (size, files) = (size + more.0, files + more.1);
         let below = |cut: &[u8]| key.is_empty() || cut == key || is_below(cut, key);
         let cut = self.cut.iter().filter(|(cut, ..)| below(cut));
         cut.fold((size, files), |(s, f), (_, size, files)| {
@@ -884,19 +1063,22 @@ impl<'a> Side<'a> {
 
     /// The whole snapshot's figures.
     fn root(&self) -> (u64, u64) {
-        self.without(b"", self.snap.total_size, self.snap.total_files)
+        self.figures(b"", self.snap.total_size, self.snap.total_files)
     }
 
     fn advance(&mut self) -> Result<(), SnapshotError> {
         loop {
             self.at.advance()?;
             let c = &self.at;
-            if c.done || !self.cut.iter().any(|(cut, ..)| is_below(&c.key, cut)) {
+            // Counted once, a further name is no file of its own: where the first
+            // goes, the file is gone there and comes up at the next.
+            let passed_over = c.shared.again() && !self.each_name;
+            if c.done || !(passed_over || self.is_cut(&c.key)) {
                 break;
             }
         }
-        if self.at.dir && !self.cut.is_empty() {
-            let (size, files) = self.without(&self.at.key, self.at.size, self.at.files);
+        if self.at.dir && !(self.cut.is_empty() && self.more.is_empty()) {
+            let (size, files) = self.figures(&self.at.key, self.at.size, self.at.files);
             (self.at.size, self.at.files) = (size, files);
         }
         Ok(())
@@ -1045,6 +1227,7 @@ impl Acc<'_> {
         self.removed
             .sort_by_key(|d| (Reverse(d.size), d.path.clone()));
         Ok(DiffReport {
+            each_name_counted: false,
             root: at.to_path_buf(),
             old_taken_at: old.taken_at,
             new_taken_at: new.taken_at,

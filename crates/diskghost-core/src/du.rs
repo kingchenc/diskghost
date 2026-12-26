@@ -27,6 +27,8 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 
+use crate::names::Id;
+
 /// The figures of one path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DuPath {
@@ -73,9 +75,6 @@ pub struct DuReport {
     /// two children): it is counted in one of them, which one is by chance.
     pub shared: bool,
 }
-
-/// A file's identity: the volume and its number there.
-type Id = (u64, u64);
 
 /// One entry of a folder, as its listing has it.
 struct Item {
@@ -296,26 +295,25 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
 }
 
 #[cfg(windows)]
+pub(crate) use windows::names_of;
+#[cfg(windows)]
 use windows::{list, look};
 #[cfg(windows)]
 mod windows {
-    use super::{Id, Item, ItemKind, Listing};
-    use std::ffi::{c_void, OsString};
-    use std::fs::{File, OpenOptions};
+    use super::{Item, ItemKind, Listing};
+    use crate::listing::{
+        opened, Entries, GetFileInformationByHandleEx, ATTRIBUTES, LIST, REPARSE_POINT, SYSTEM,
+    };
+    use crate::names::numbered;
+    use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Result};
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    const SYSTEM: u32 = 0x4;
-    const DIRECTORY: u32 = 0x10;
-    const REPARSE_POINT: u32 = 0x400;
     /// Sparse, reparse point, compressed, offline, recalled on open or on read:
     /// the listing's allocation is not the file's.
     const ASKED: u32 = 0x200 | REPARSE_POINT | 0x800 | 0x1000 | 0x4_0000 | 0x40_0000;
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// `du` counts blocks of 1 KB, one begun is one.
     const BLOCK: u64 = 1024;
@@ -333,27 +331,9 @@ mod windows {
         directory: u8,
     }
     const FILE_STANDARD_INFO: i32 = 1;
-    const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
-    const NO_MORE_FILES: i32 = 18;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: *mut c_void,
-            class: i32,
-            info: *mut c_void,
-            size: u32,
-        ) -> i32;
-    }
 
     fn blocks(bytes: i64) -> u64 {
         u64::try_from(bytes).unwrap_or(0).div_ceil(BLOCK) * BLOCK
-    }
-
-    /// Volumes and shares that number no files say 0, or all ones: that names no
-    /// file, and taken for one all of them would count as a single file.
-    pub(super) fn numbered(volume: u64, number: u64) -> Option<Id> {
-        (number != 0 && number != u64::MAX).then_some((volume, number))
     }
 
     fn standard(file: &File) -> Result<Standard> {
@@ -374,16 +354,11 @@ mod windows {
         Ok(info)
     }
 
-    /// Opened for its facts alone: no right to read it is asked, a link is
-    /// itself, and nothing kept in the cloud is fetched.
-    fn opened(path: &Path, access: u32, flags: u32) -> Result<File> {
-        OpenOptions::new()
-            .access_mode(access)
-            .custom_flags(BACKUP_SEMANTICS | flags)
-            .open(path)
+    /// How many names the file at `path` has.
+    pub(crate) fn names_of(path: &Path) -> Option<u64> {
+        let info = standard(&opened(path, ATTRIBUTES, OPEN_REPARSE_POINT).ok()?).ok()?;
+        Some(u64::from(info.links))
     }
-    const LIST: u32 = 1;
-    const ATTRIBUTES: u32 = 0x80;
 
     /// The path given: a file with its figures, or nothing for a folder - and
     /// the volume it lies on.
@@ -453,108 +428,53 @@ mod windows {
 
     /// Everything a folder says of itself and its entries.
     pub(super) fn list(dir: &Path, volume: u64) -> Result<Listing> {
-        // Offsets in FILE_ID_BOTH_DIR_INFO.
-        const CREATED: usize = 8;
-        const WRITTEN: usize = 24;
-        const CHANGED: usize = 32;
-        const END: usize = 40;
-        const ALLOCATION: usize = 48;
-        const ATTRIBUTES_AT: usize = 56;
-        const NAME_LENGTH: usize = 60;
-        const TAG: usize = 64;
-        const ID: usize = 96;
-        const NAME: usize = 104;
-
-        let handle = opened(dir, LIST, 0)?;
-        let own = standard(&handle)?;
+        let entries = Entries::of(dir, opened(dir, LIST, 0)?);
+        let own = standard(entries.file())?;
         let mut out = Listing {
             items: Vec::new(),
             apparent: 0,
             allocated: blocks(own.allocation),
         };
         let lately = moment(SystemTime::now() - LATELY);
-        // Of u64, so the entries lie aligned.
-        let mut buffer = vec![0u64; 8 * 1024];
-        let bytes = buffer.len() * 8;
-        loop {
-            // SAFETY: the handle is an open folder, the buffer is writable for
-            // the size said.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    handle.as_raw_handle(),
-                    FILE_ID_BOTH_DIRECTORY_INFO,
-                    buffer.as_mut_ptr().cast(),
-                    bytes as u32,
-                )
+        for entry in entries {
+            let e = entry?;
+            let kind = if e.is_reparse_point() {
+                reparse_kind(e.tag, &e.path, e.is_dir())
+            } else if e.is_dir() {
+                ItemKind::Dir
+            } else if e.attributes & SYSTEM != 0 && e.length <= 4096 && is_msys_link(&e.path) {
+                ItemKind::Odd
+            } else {
+                ItemKind::File
             };
-            if ok == 0 {
-                let error = Error::last_os_error();
-                if error.raw_os_error() == Some(NO_MORE_FILES) {
-                    return Ok(out);
-                }
-                return Err(error);
-            }
-            // SAFETY: the buffer's own memory, every byte of it initialised.
-            let raw = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes) };
-            let mut at = 0;
-            loop {
-                let entry = &raw[at..];
-                let int = |from: usize| {
-                    i64::from_le_bytes(entry[from..from + 8].try_into().unwrap_or_default())
-                };
-                let word = |from: usize| {
-                    u32::from_le_bytes(entry[from..from + 4].try_into().unwrap_or_default())
-                };
-                let name: Vec<u16> = entry[NAME..NAME + word(NAME_LENGTH) as usize]
-                    .chunks_exact(2)
-                    .map(|two| u16::from_le_bytes([two[0], two[1]]))
-                    .collect();
-                if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
-                    let path = dir.join(OsString::from_wide(&name));
-                    let attributes = word(ATTRIBUTES_AT);
-                    let is_dir = attributes & DIRECTORY != 0;
-                    let kind = if attributes & REPARSE_POINT != 0 {
-                        reparse_kind(word(TAG), &path, is_dir)
-                    } else if is_dir {
-                        ItemKind::Dir
-                    } else if attributes & SYSTEM != 0 && int(END) <= 4096 && is_msys_link(&path) {
-                        ItemKind::Odd
-                    } else {
-                        ItemKind::File
-                    };
-                    let length = u64::try_from(int(END)).unwrap_or(0);
-                    let mut item = Item {
-                        path,
-                        kind,
-                        length,
-                        apparent: length,
-                        allocated: blocks(int(ALLOCATION)),
-                        id: None,
-                    };
-                    if kind == ItemKind::File {
-                        item.id = numbered(volume, int(ID) as u64);
-                        let touched = int(CREATED).max(int(WRITTEN)).max(int(CHANGED));
-                        if attributes & ASKED != 0
-                            || int(END) == 0
-                            || int(ALLOCATION) == 0
-                            || touched > lately
-                        {
-                            let asked = opened(&item.path, ATTRIBUTES, OPEN_REPARSE_POINT)
-                                .and_then(|f| standard(&f));
-                            if let Ok(now) = asked {
-                                item.apparent = u64::try_from(now.end).unwrap_or(0);
-                                item.allocated = blocks(now.allocation);
-                            }
-                        }
+            let length = u64::try_from(e.length).unwrap_or(0);
+            let mut item = Item {
+                path: e.path,
+                kind,
+                length,
+                apparent: length,
+                allocated: blocks(e.allocation),
+                id: None,
+            };
+            if kind == ItemKind::File {
+                item.id = numbered(volume, e.number);
+                let touched = e.created.max(e.written).max(e.changed);
+                if e.attributes & ASKED != 0
+                    || e.length == 0
+                    || e.allocation == 0
+                    || touched > lately
+                {
+                    let asked = opened(&item.path, ATTRIBUTES, OPEN_REPARSE_POINT)
+                        .and_then(|f| standard(&f));
+                    if let Ok(now) = asked {
+                        item.apparent = u64::try_from(now.end).unwrap_or(0);
+                        item.allocated = blocks(now.allocation);
                     }
-                    out.items.push(item);
-                }
-                match word(0) as usize {
-                    0 => break,
-                    next => at += next,
                 }
             }
+            out.items.push(item);
         }
+        Ok(out)
     }
 }
 
@@ -740,14 +660,6 @@ mod tests {
         let kb: u64 = said.split_whitespace().next().unwrap().parse().unwrap();
         assert_eq!(one(&d, false).allocated.div_ceil(1024), kb);
         std::fs::remove_dir_all(&d).ok();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_volume_that_numbers_no_files_names_none() {
-        use super::windows::numbered;
-        assert_eq!(numbered(7, 42), Some((7, 42)));
-        assert_eq!((numbered(7, 0), numbered(7, u64::MAX)), (None, None));
     }
 
     #[cfg(not(windows))]

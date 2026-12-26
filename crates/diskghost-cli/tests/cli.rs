@@ -763,3 +763,34 @@ fn one_file_system_names_what_it_left_out() {
         .unwrap();
     assert!(!both.status.success());
 }
+
+#[test]
+fn a_file_with_two_names_counts_once_and_both_are_listed() {
+    let d = scratch("names");
+    let data = d.join("data");
+    std::fs::create_dir_all(data.join("b")).unwrap();
+    std::fs::write(data.join("a.bin"), vec![1u8; 300_000]).unwrap();
+    std::fs::hard_link(data.join("a.bin"), data.join("b/again.bin")).unwrap();
+    let path = data.to_str().unwrap();
+    let (v, _) = json(&["scan", path]);
+    let size = v["top_files"][0]["size"].as_u64().unwrap();
+    assert_eq!(
+        (v["total_size"].as_u64(), &v["total_files"]),
+        (Some(size), &1.into())
+    );
+    assert_eq!(v["other_names"], 1);
+    assert!(v["top_files"][0].get("counted").is_none());
+    assert_eq!(v["top_files"][1]["counted"], false);
+    assert_eq!(v["children"][0]["size"], 0);
+    let out = Command::new(bin()).args(["scan", path]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("another name of a file counted already"),
+        "{text}"
+    );
+    // Without such files the fields are not there.
+    std::fs::remove_file(data.join("b/again.bin")).unwrap();
+    let (v, _) = json(&["scan", path]);
+    assert!(v.get("other_names").is_none());
+    std::fs::remove_dir_all(&d).ok();
+}

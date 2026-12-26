@@ -3,18 +3,25 @@
 //! Each directory is listed by one task on a thread pool owned by this walk
 //! (so concurrent walks never starve each other), and every subdirectory found
 //! becomes a new task. A file's size comes from the directory listing itself:
-//! on Windows the `FindNextFile` data already carries size and attributes, so
+//! on Windows that already carries size, attributes and file number, so
 //! no file is ever opened — that per-file open used to be most of a scan's
 //! cost. The listing of one directory is handed to the caller as a [`Batch`]
 //! while the walk goes on, so building a tree overlaps with the I/O.
+//!
+//! Where links are followed, all that is really there is walked first, without
+//! them. Then the links to folders have their turn, one after the other in the
+//! order of their paths, each only for what no one has been in yet. So what is
+//! counted where does not depend on which thread came first.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 
 use crate::bounds::{Bounds, Leads, NotEntered, Reason};
-use crate::{build_globset, is_excluded, on_disk_size, FileEntry, Options, Progress};
+use crate::names::Known;
+use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
+use system::{Found, Kind, Volume};
 
 /// What one directory contains.
 pub(crate) struct Batch {
@@ -23,10 +30,17 @@ pub(crate) struct Batch {
     /// Last-modified time of each of `files` (nanoseconds since the Unix
     /// epoch, 0 if unknown) — from the same listing, so it costs nothing.
     pub(crate) modified: Vec<u64>,
+    /// Of each of `files`, where it may have another name: which file it is.
+    pub(crate) known: Vec<Option<Known>>,
     /// Subdirectories (also those not descended into because of `max_depth`).
     pub(crate) subdirs: Vec<PathBuf>,
+    /// Links to folders, where links are followed. One that is entered comes as a
+    /// batch of its own later; of the others nothing more is heard: what they
+    /// lead to is listed where it is.
+    pub(crate) links: Vec<PathBuf>,
     /// Entries neither counted nor followed: symlinks and junctions when links
-    /// are not followed, sockets, devices. A delete still has to remove them.
+    /// are not followed, sockets, devices - and, behind a followed link, folders
+    /// that were read already. A delete still has to remove them.
     pub(crate) others: Vec<PathBuf>,
     /// What was not entered by intent: folders that are in `subdirs` too, and
     /// links (then in `others`) of which only their target could say more.
@@ -48,7 +62,9 @@ impl Batch {
             dir,
             files: Vec::new(),
             modified: Vec::new(),
+            known: Vec::new(),
             subdirs: Vec::new(),
+            links: Vec::new(),
             others: Vec::new(),
             not_entered: Vec::new(),
             skipped: 0,
@@ -63,13 +79,13 @@ struct Dir {
     real: Option<PathBuf>,
     depth: usize,
     on_network: bool,
+    volume: Volume,
 }
 
 struct Ctx<'a> {
     root: &'a Path,
     glob: globset::GlobSet,
     max_depth: Option<usize>,
-    follow: bool,
     bounds: &'a Bounds,
     progress: &'a Progress,
     tx: mpsc::Sender<Batch>,
@@ -77,6 +93,8 @@ struct Ctx<'a> {
     /// following links, where a link back up the tree would otherwise loop
     /// forever.
     seen: Mutex<HashSet<PathBuf>>,
+    /// The links to folders met and not followed yet, by path.
+    links: Mutex<BTreeMap<PathBuf, Dir>>,
 }
 
 impl Ctx<'_> {
@@ -84,6 +102,20 @@ impl Ctx<'_> {
         let Some(real) = real else { return true };
         let seen = self.seen.lock();
         seen.map_or(true, |mut s| s.insert(real.clone()))
+    }
+
+    /// The next link to a folder nobody has been in, in the order of their paths.
+    fn next_link(&self) -> Option<Dir> {
+        loop {
+            let (_, dir) = self.links.lock().ok()?.pop_first()?;
+            if self.progress.cancelled() {
+                return None;
+            }
+            if self.first_visit(dir.real.as_ref()) {
+                let volume = Volume::of(&dir.path);
+                return Some(Dir { volume, ..dir });
+            }
+        }
     }
 }
 
@@ -145,28 +177,34 @@ fn walk_in(
         root,
         glob: build_globset(&opts.exclude),
         max_depth: opts.max_depth,
-        follow: opts.follow_symlinks,
         bounds,
         progress,
         tx,
         seen: Mutex::default(),
+        links: Mutex::default(),
     };
     let start = Dir {
         path: root.to_path_buf(),
-        real: ctx.follow.then_some(real),
+        real: opts.follow_symlinks.then_some(real),
         depth: 0,
         on_network: bounds.root_on_network(),
+        volume: Volume::of(root),
     };
     ctx.first_visit(start.real.as_ref());
     std::thread::scope(|ts| {
         ts.spawn(move || {
-            match rayon::ThreadPoolBuilder::new()
+            let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("diskghost-walk-{i}"))
-                .build()
-            {
-                Ok(pool) => pool.scope(|s| visit(s, &ctx, start)),
-                Err(_) => rayon::scope(|s| visit(s, &ctx, start)),
+                .build();
+            let ctx = &ctx;
+            let mut next = Some(start);
+            while let Some(dir) = next {
+                match &pool {
+                    Ok(pool) => pool.scope(|s| visit(s, ctx, dir)),
+                    Err(_) => rayon::scope(|s| visit(s, ctx, dir)),
+                }
+                next = ctx.next_link();
             }
             // `ctx` (and with it the sender) drops here, ending the receiver loop.
         });
@@ -190,7 +228,7 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: Dir) {
     if ctx.progress.cancelled() {
         return;
     }
-    let b = match std::fs::read_dir(&dir.path) {
+    let b = match system::entries(&dir.path) {
         Ok(entries) => list(ctx, dir, entries, &mut |sub| {
             s.spawn(move |s| visit(s, ctx, sub));
         }),
@@ -207,10 +245,11 @@ fn visit<'s, 'c: 's>(s: &rayon::Scope<'s>, ctx: &'c Ctx<'c>, dir: Dir) {
 fn list(
     ctx: &Ctx<'_>,
     dir: Dir,
-    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    entries: impl Iterator<Item = std::io::Result<Found>>,
     enter: &mut dyn FnMut(Dir),
 ) -> Batch {
     let mut b = Batch::new(dir.path);
+    let follow = dir.real.is_some();
     // Entries of this directory sit at `depth + 1`; descend only while the
     // next level is still within `max_depth` (the root is depth 0).
     let child_depth = dir.depth + 1;
@@ -229,90 +268,118 @@ fn list(
         if !ctx.glob.is_empty() && is_excluded(&ctx.glob, ctx.root, &path) {
             continue;
         }
-        let Ok(mut ft) = entry.file_type() else {
+        let Some(kind) = entry.kind() else {
             b.skipped += 1;
             continue;
         };
-        // Metadata straight from the listing (free on Windows), or of the
-        // link target when following a link.
-        let mut meta = None;
-        let mut real = dir.real.as_ref().map(|d| d.join(entry.file_name()));
-        if ft.is_symlink() {
-            // Only where links are followed is there an own path to go by.
-            let Some(link) = &real else {
+        let real = dir
+            .real
+            .as_ref()
+            .and_then(|d| Some(d.join(path.file_name()?)));
+        let measured = match kind {
+            Kind::Link => {
+                // Only where links are followed is there an own path to go by.
+                let Some(link) = real else {
+                    b.others.push(path);
+                    continue;
+                };
+                let (folder, reason) = match ctx.bounds.follow(&link) {
+                    Leads::Nowhere => {
+                        b.skipped += 1;
+                        continue;
+                    }
+                    Leads::Network { folder } => (folder, Some(Reason::Network)),
+                    Leads::To(to, meta) => {
+                        if ctx.bounds.other_device(|| system::device(&meta, &to)) {
+                            (meta.is_dir(), Some(Reason::OtherFileSystem))
+                        } else if meta.is_file() {
+                            (false, None)
+                        } else if !meta.is_dir() {
+                            b.others.push(path);
+                            continue;
+                        } else {
+                            // Entered in its turn, when all that is really there was.
+                            let on_network = ctx.bounds.lies_on_network(&to);
+                            let looped = on_network && ctx.bounds.repeats(ctx.root, &path);
+                            if looped {
+                                (true, Some(Reason::Loop))
+                            } else {
+                                if descend {
+                                    let dir = Dir {
+                                        path: path.clone(),
+                                        real: Some(to),
+                                        depth: child_depth,
+                                        on_network,
+                                        volume: Volume::default(),
+                                    };
+                                    if let Ok(mut links) = ctx.links.lock() {
+                                        links.insert(path.clone(), dir);
+                                    }
+                                    b.links.push(path);
+                                } else {
+                                    b.subdirs.push(path);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if let Some(reason) = reason {
+                    let list = if folder {
+                        &mut b.subdirs
+                    } else {
+                        &mut b.others
+                    };
+                    list.push(path.clone());
+                    b.not_entered.push(NotEntered { path, reason });
+                    continue;
+                }
+                system::measure_target(&link)
+            }
+            Kind::Dir => {
+                let at = real.as_ref().unwrap_or(&path);
+                let on_network = dir.on_network || ctx.bounds.is_network(at);
+                let device = || entry.device();
+                if let Some(reason) = ctx.bounds.stops(ctx.root, &path, on_network, device) {
+                    b.subdirs.push(path.clone());
+                    b.not_entered.push(NotEntered { path, reason });
+                    continue;
+                }
+                if descend {
+                    if !ctx.first_visit(real.as_ref()) {
+                        b.others.push(path);
+                        continue;
+                    }
+                    enter(Dir {
+                        path: path.clone(),
+                        real,
+                        depth: child_depth,
+                        on_network,
+                        volume: dir.volume,
+                    });
+                }
+                b.subdirs.push(path);
+                continue;
+            }
+            Kind::File => entry.measure(dir.volume, follow),
+            Kind::Other => {
                 b.others.push(path);
                 continue;
-            };
-            let (folder, reason) = match ctx.bounds.follow(link) {
-                Leads::To(to, m) => {
-                    if ctx.bounds.other_device(|| device(&m, &to)) {
-                        (m.is_dir(), Some(Reason::OtherFileSystem))
-                    } else {
-                        ft = m.file_type();
-                        real = Some(to);
-                        meta = Some(m);
-                        (false, None)
-                    }
-                }
-                Leads::Network { folder } => (folder, Some(Reason::Network)),
-                Leads::Nowhere => {
-                    b.skipped += 1;
-                    continue;
-                }
-            };
-            if let Some(reason) = reason {
-                let list = if folder {
-                    &mut b.subdirs
-                } else {
-                    &mut b.others
-                };
-                list.push(path.clone());
-                b.not_entered.push(NotEntered { path, reason });
-                continue;
             }
-        }
-        if ft.is_dir() {
-            let on_network =
-                dir.on_network || ctx.bounds.is_network(real.as_ref().unwrap_or(&path));
-            // Where a link leads was held against the devices already.
-            let own = || entry.metadata().ok().and_then(|m| device(&m, &path));
-            let asked = || if meta.is_none() { own() } else { None };
-            if let Some(reason) = ctx.bounds.stops(ctx.root, &path, on_network, asked) {
-                b.subdirs.push(path.clone());
-                b.not_entered.push(NotEntered { path, reason });
-                continue;
-            }
-            if !ctx.first_visit(real.as_ref()) {
-                continue;
-            }
-            if descend {
-                enter(Dir {
-                    path: path.clone(),
-                    real,
-                    depth: child_depth,
-                    on_network,
-                });
-            }
-            b.subdirs.push(path);
-        } else if ft.is_file() {
-            let meta = match meta.map_or_else(|| entry.metadata(), Ok) {
-                Ok(m) => m,
-                Err(_) => {
-                    b.skipped += 1;
-                    continue;
-                }
-            };
-            let size = on_disk_size(&meta, &path);
-            bytes += size;
-            b.modified.push(modified_ns(&meta));
-            b.files.push(FileEntry {
-                path,
-                size,
-                logical_size: meta.len(),
-            });
-        } else {
-            b.others.push(path);
-        }
+        };
+        let Some(m) = measured else {
+            b.skipped += 1;
+            continue;
+        };
+        bytes += m.size;
+        b.modified.push(m.modified);
+        b.known.push(m.known);
+        b.files.push(FileEntry {
+            path,
+            size: m.size,
+            logical_size: m.length,
+            counted: true,
+        });
     }
     ctx.progress
         .files
@@ -321,15 +388,228 @@ fn list(
     b
 }
 
-/// The device a file or folder lies on.
-#[cfg(unix)]
-fn device(meta: &std::fs::Metadata, _path: &Path) -> Option<u64> {
-    crate::bounds::device(meta)
+/// What the listing, or a look, says of a file.
+struct Measured {
+    size: u64,
+    length: u64,
+    modified: u64,
+    known: Option<Known>,
 }
-/// Only a link leads to another volume on Windows, so only that is asked.
+
 #[cfg(windows)]
-fn device(_meta: &std::fs::Metadata, path: &Path) -> Option<u64> {
-    crate::bounds::device_at(path)
+mod system {
+    use super::{modified_ns, Measured};
+    use crate::listing::{opened, unix_ns, Entries, Entry, ATTRIBUTES};
+    use crate::names::{numbered, Known};
+    use crate::{on_disk_size, size_by_attributes};
+    use std::path::{Path, PathBuf};
+
+    pub(super) use crate::listing::Volume;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Kind {
+        File,
+        Dir,
+        Link,
+        /// Nothing is of another kind here.
+        #[allow(dead_code)]
+        Other,
+    }
+
+    pub(super) enum Found {
+        Listed(Entry),
+        /// Of a file system that cannot be listed with the file numbers.
+        Plain(Box<std::fs::DirEntry>),
+    }
+
+    pub(super) fn entries(
+        dir: &Path,
+    ) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<Found>>>> {
+        match Entries::open(dir) {
+            Ok(all) => Ok(Box::new(all.map(|e| e.map(Found::Listed)))),
+            Err(_) => {
+                let all = std::fs::read_dir(dir)?;
+                Ok(Box::new(all.map(|e| e.map(|e| Found::Plain(e.into())))))
+            }
+        }
+    }
+
+    impl Found {
+        pub(super) fn path(&self) -> PathBuf {
+            match self {
+                Found::Listed(e) => e.path.clone(),
+                Found::Plain(e) => e.path(),
+            }
+        }
+
+        pub(super) fn kind(&self) -> Option<Kind> {
+            let (link, dir) = match self {
+                Found::Listed(e) => (e.is_link(), e.is_dir()),
+                Found::Plain(e) => {
+                    let kind = e.file_type().ok()?;
+                    (kind.is_symlink(), kind.is_dir())
+                }
+            };
+            Some(match (link, dir) {
+                (true, _) => Kind::Link,
+                (_, true) => Kind::Dir,
+                _ => Kind::File,
+            })
+        }
+
+        /// Only a link leads to another volume here, so nothing else is asked.
+        pub(super) fn device(&self) -> Option<u64> {
+            None
+        }
+
+        /// The listing does not say whether a file has other names: every one is
+        /// known where that can be.
+        pub(super) fn measure(&self, volume: Volume, follow: bool) -> Option<Measured> {
+            match self {
+                Found::Listed(e) => {
+                    let length = u64::try_from(e.length).unwrap_or(0);
+                    let known = if volume.hard_links || follow {
+                        numbered(volume.serial, e.number)
+                    } else {
+                        None
+                    };
+                    Some(Measured {
+                        size: size_by_attributes(e.attributes, length, &e.path),
+                        length,
+                        modified: unix_ns(e.written),
+                        known: known.map(|id| Known { id, by_link: false }),
+                    })
+                }
+                Found::Plain(e) => {
+                    let meta = e.metadata().ok()?;
+                    Some(Measured {
+                        size: on_disk_size(&meta, &e.path()),
+                        length: meta.len(),
+                        modified: modified_ns(&meta),
+                        known: None,
+                    })
+                }
+            }
+        }
+    }
+
+    /// The file a link leads to.
+    pub(super) fn measure_target(link: &Path) -> Option<Measured> {
+        let file = opened(link, ATTRIBUTES, 0).ok()?;
+        let meta = file.metadata().ok()?;
+        let id = crate::dupes::file_id(&file).and_then(|(volume, n)| numbered(volume, n));
+        Some(Measured {
+            size: on_disk_size(&meta, link),
+            length: meta.len(),
+            modified: modified_ns(&meta),
+            known: id.map(|id| Known { id, by_link: true }),
+        })
+    }
+
+    pub(super) fn device(_meta: &std::fs::Metadata, path: &Path) -> Option<u64> {
+        crate::bounds::device_at(path)
+    }
+}
+
+#[cfg(not(windows))]
+mod system {
+    use super::{modified_ns, Measured};
+    use crate::names::Known;
+    use crate::on_disk_size;
+    use std::fs::{DirEntry, Metadata};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Kind {
+        File,
+        Dir,
+        Link,
+        Other,
+    }
+
+    /// Every file says its own.
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct Volume(());
+    impl Volume {
+        pub(super) fn of(_path: &Path) -> Volume {
+            Volume(())
+        }
+    }
+
+    pub(super) struct Found(DirEntry);
+
+    pub(super) fn entries(
+        dir: &Path,
+    ) -> std::io::Result<impl Iterator<Item = std::io::Result<Found>>> {
+        Ok(std::fs::read_dir(dir)?.map(|e| e.map(Found)))
+    }
+
+    impl Found {
+        pub(super) fn path(&self) -> PathBuf {
+            self.0.path()
+        }
+
+        pub(super) fn kind(&self) -> Option<Kind> {
+            let kind = self.0.file_type().ok()?;
+            Some(if kind.is_symlink() {
+                Kind::Link
+            } else if kind.is_dir() {
+                Kind::Dir
+            } else if kind.is_file() {
+                Kind::File
+            } else {
+                Kind::Other
+            })
+        }
+
+        pub(super) fn device(&self) -> Option<u64> {
+            device(&self.0.metadata().ok()?, Path::new(""))
+        }
+
+        pub(super) fn measure(&self, _volume: Volume, follow: bool) -> Option<Measured> {
+            let meta = self.0.metadata().ok()?;
+            Some(measured(&meta, &self.0.path(), follow, false))
+        }
+    }
+
+    fn measured(meta: &Metadata, path: &Path, follow: bool, by_link: bool) -> Measured {
+        Measured {
+            size: on_disk_size(meta, path),
+            length: meta.len(),
+            modified: modified_ns(meta),
+            known: id(meta, follow).map(|id| Known { id, by_link }),
+        }
+    }
+
+    /// Only a file that can be met twice: it says it has other names, or a
+    /// followed link may lead to it.
+    #[cfg(unix)]
+    fn id(meta: &Metadata, follow: bool) -> Option<crate::names::Id> {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() < 2 && !follow {
+            return None;
+        }
+        crate::names::numbered(meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    fn id(_meta: &Metadata, _follow: bool) -> Option<crate::names::Id> {
+        None
+    }
+
+    /// The file a link leads to.
+    pub(super) fn measure_target(link: &Path) -> Option<Measured> {
+        let meta = std::fs::metadata(link).ok()?;
+        Some(measured(&meta, link, true, true))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn device(meta: &Metadata, _path: &Path) -> Option<u64> {
+        crate::bounds::device(meta)
+    }
+    #[cfg(not(unix))]
+    pub(super) fn device(_meta: &Metadata, _path: &Path) -> Option<u64> {
+        None
+    }
 }
 
 /// Modification time in nanoseconds since the Unix epoch (0 if unknown).
@@ -440,7 +720,8 @@ mod tests {
             [d.join("sub/deep"), d.join("sub/file"), d.join("whole")]
         );
         let (dirs, _) = walked(&d, &opts, &Bounds::with_network(&[&nas], true));
-        assert!(dirs.contains(&"whole".to_string()), "{dirs:?}");
+        // The first of two ways to a folder is the one taken, every time.
+        assert_eq!(dirs, ["", "local", "sub", "sub/deep", "whole"]);
         for d in [d, away] {
             std::fs::remove_dir_all(&d).ok();
         }
@@ -515,20 +796,21 @@ mod tests {
             root: &d,
             glob: build_globset(&[]),
             max_depth: None,
-            follow: false,
             bounds: &bounds,
             progress: &progress,
             tx,
             seen: Mutex::default(),
+            links: Mutex::default(),
         };
         let dir = Dir {
             path: d.clone(),
             real: None,
             depth: 0,
             on_network: false,
+            volume: Volume::default(),
         };
         // Cancelled while the tenth entry is on its way.
-        let entries = std::fs::read_dir(&d).unwrap().enumerate().map(|(i, e)| {
+        let entries = system::entries(&d).unwrap().enumerate().map(|(i, e)| {
             if i == 9 {
                 progress.cancel();
             }

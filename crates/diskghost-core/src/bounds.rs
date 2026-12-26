@@ -107,6 +107,16 @@ impl Bounds {
         !self.network.is_empty() && self.network.contains(at)
     }
 
+    /// Whether `at`, a path of its own, is on a network drive or below one.
+    pub(crate) fn lies_on_network(&self, at: &Path) -> bool {
+        !self.network.is_empty() && at.ancestors().any(|a| self.network.contains(a))
+    }
+
+    /// Whether a network drive shows the same folders over and over at `path`.
+    pub(crate) fn repeats(&self, root: &Path, path: &Path) -> bool {
+        repeats(path.strip_prefix(root).unwrap_or(path))
+    }
+
     /// Why not to go into a folder, if so. `path`: as the walk spells it below
     /// its root; `on_network`: it lies on a network drive; `device`: asked only
     /// where that matters.
@@ -123,7 +133,7 @@ impl Bounds {
         if self.other_device(device) {
             return Some(Reason::OtherFileSystem);
         }
-        (on_network && repeats(path.strip_prefix(root).unwrap_or(path))).then_some(Reason::Loop)
+        (on_network && self.repeats(root, path)).then_some(Reason::Loop)
     }
 
     /// Whether what `device` is asked of lies where the walk is not to go.

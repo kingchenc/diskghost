@@ -331,6 +331,8 @@ struct Cand {
     path: PathBuf,
     size: u64,
     modified: u64,
+    /// A followed link leads to it; removing that would free nothing.
+    by_link: bool,
     known: Option<Known>,
 }
 
@@ -496,12 +498,14 @@ fn find_watched(
     let mut left_out = Vec::new();
     let _ = walk(root, opts, progress, |b| {
         left_out.extend(b.not_entered);
-        for (f, modified) in b.files.into_iter().zip(b.modified) {
+        let known = b.known.into_iter().map(|k| k.is_some_and(|k| k.by_link));
+        for ((f, modified), by_link) in b.files.into_iter().zip(b.modified).zip(known) {
             if f.logical_size >= min_size && f.logical_size > 0 {
                 cands.push(Cand {
                     path: f.path,
                     size: f.logical_size,
                     modified,
+                    by_link,
                     known: None,
                 });
             }
@@ -521,8 +525,9 @@ fn find_watched(
     cands.retain(|c| per_size[&c.size] > 1);
     drop(per_size);
     // Not as the walk's threads came by: the same each time, and on a hard disk
-    // what is close by path is mostly close on the disk.
-    cands.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    // what is close by path is mostly close on the disk. A file's own names come
+    // before links to it: the first stands for all of them.
+    cands.sort_unstable_by(|a, b| (a.by_link, &a.path).cmp(&(b.by_link, &b.path)));
     let threads = crate::disk::readers(opts.threads, root);
 
     // 2. Identity and both ends, file by file in parallel (cache first).

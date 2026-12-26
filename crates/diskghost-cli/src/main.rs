@@ -647,6 +647,12 @@ fn print_diff(d: &DiffReport) {
         human_size(d.new_size),
         d.files_delta
     );
+    if d.each_name_counted {
+        println!(
+            "  one of the two is from before 0.14 and counts a file with several names (hard \
+             links) once for each: compared that way"
+        );
+    }
     if d.is_unchanged() {
         println!("  nothing changed");
         return;
@@ -769,6 +775,12 @@ fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
             pct
         );
     }
+    if r.other_names > 0 {
+        println!(
+            "  names: {} more of files that have several (hard links); each file counts once",
+            r.other_names
+        );
+    }
     if r.skipped > 0 {
         println!("  skipped: {} unreadable entries (permissions?)", r.skipped);
     }
@@ -806,7 +818,12 @@ fn print_scan(r: &ScanReport, max_depth: Option<usize>) {
 
     println!("\nBiggest files:");
     for f in &r.top_files {
-        println!("  {:>10}  {}", human_size(f.size), f.path.display());
+        let note = if f.counted {
+            ""
+        } else {
+            "  (another name of a file counted already)"
+        };
+        println!("  {:>10}  {}{note}", human_size(f.size), f.path.display());
     }
 }
 
@@ -821,6 +838,12 @@ fn print_find(r: &FindReport, skipped: u64) {
         human_size(r.file_bytes),
         r.dirs
     );
+    if r.file_bytes_again > 0 {
+        println!(
+            "  {} of that is there once more: further names of the same files",
+            human_size(r.file_bytes_again)
+        );
+    }
     if !r.files_searched {
         println!("  this snapshot only knows folders: files were not searched");
     }

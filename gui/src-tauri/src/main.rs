@@ -345,7 +345,11 @@ fn build_tree(
         return (ScanTree::build(path, &opts.to_options(), progress), None);
     }
     match mft_helper(app).and_then(|h| h.scan(job, path, opts, progress)) {
-        Ok((tree, snap, _)) => (tree, Some(snap)),
+        Ok((tree, snap, _)) => {
+            // As a scan here ends: with what counts, each file once.
+            progress.set_counts(snap.total_files, snap.total_size);
+            (tree, Some(snap))
+        }
         Err(why) => {
             let walk_opts = Options {
                 mft: false,

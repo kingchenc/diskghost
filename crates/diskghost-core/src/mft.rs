@@ -10,7 +10,7 @@
 //!
 //! What is counted matches the walk: the unnamed data stream of each file
 //! (logical size, or the allocated size for sparse / compressed / cloud files),
-//! one entry per hard link, symbolic links and junctions skipped, NTFS
+//! one entry per hard link (and which are one file), symbolic links and junctions skipped, NTFS
 //! metafiles (`$MFT`, `$Extend`, …) left out.
 
 use std::ffi::OsString;
@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 
 use rayon::prelude::*;
 
+use crate::names::Known;
 use crate::walk::Batch;
 use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
 
@@ -565,9 +566,61 @@ pub(crate) struct Entry<'a> {
     pub(crate) size: u64,
     pub(crate) logical: u64,
     pub(crate) modified: u64,
+    /// The file has more than one name on this volume.
+    pub(crate) several: bool,
 }
 
+impl Entry<'_> {
+    /// Which file it is, where it can be met again.
+    pub(crate) fn known(&self) -> Option<Known> {
+        let id = (0, self.record);
+        (self.several && !self.is_dir).then_some(Known { id, by_link: false })
+    }
+}
+
+/// The files of a folder listed through Windows, numbered as this table numbers
+/// them: a file number is the record's and, above it, how often that was used.
+pub(crate) fn numbered_as_here(b: &mut Batch) {
+    for k in b.known.iter_mut().flatten() {
+        k.id = (0, k.id.1 & 0xFFFF_FFFF_FFFF);
+    }
+}
+
+/// Number, whether a folder, names with the folders they are in, size.
+#[cfg(test)]
+pub(crate) type TestRecord<'a> = (u32, bool, &'a [(u64, &'a str)], u64);
+
 impl Table {
+    /// A table of these records.
+    #[cfg(test)]
+    pub(crate) fn of(records: &[TestRecord<'_>]) -> Table {
+        let last = records.iter().map(|r| r.0).max().unwrap_or(0) as usize;
+        let mut nodes: Vec<Option<Node>> = Vec::new();
+        nodes.resize_with(last + 1, || None);
+        let mut links = Vec::new();
+        for (number, is_dir, names, size) in records {
+            for (k, (parent, _)) in names.iter().enumerate() {
+                links.push((*parent as u32, *number, k as u32));
+            }
+            let names = names.iter().map(|(p, n)| (*p, OsString::from(*n)));
+            nodes[*number as usize] = Some(Node {
+                is_dir: *is_dir,
+                names: names.collect(),
+                modified: 0,
+                surrogate: false,
+                cloud: false,
+                size: (*size, *size),
+            });
+        }
+        links.sort_unstable();
+        Table {
+            nodes,
+            synced: Vec::new(),
+            links,
+            trace: Trace(None),
+        }
+    }
+
     /// Read the MFT of the volume holding `root`.
     pub(crate) fn read(
         root: &Path,
@@ -627,6 +680,7 @@ impl Table {
                 size: n.size.0,
                 logical: n.size.1,
                 modified: n.modified,
+                several: n.names.len() > 1,
             })
         })
     }
@@ -731,8 +785,10 @@ pub(crate) fn walk(
                     path: p,
                     size,
                     logical_size: e.logical,
+                    counted: true,
                 });
                 b.modified.push(e.modified);
+                b.known.push(e.known());
             }
         }
         progress.bytes.store(bytes, Ordering::Relaxed);
@@ -764,6 +820,9 @@ pub(crate) fn walk_cloud(
         if local.max_depth == Some(0) {
             continue;
         }
-        let _ = crate::walk::walk_dyn(dir, &local, progress, sink);
+        let _ = crate::walk::walk_dyn(dir, &local, progress, &mut |mut b| {
+            numbered_as_here(&mut b);
+            sink(b);
+        });
     }
 }

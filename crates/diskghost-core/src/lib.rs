@@ -28,8 +28,11 @@ mod du;
 mod dupes;
 mod find;
 #[cfg(windows)]
+mod listing;
+#[cfg(windows)]
 mod mft;
 mod mounts;
+mod names;
 mod snapshot;
 mod tree;
 mod walk;
@@ -47,7 +50,7 @@ pub use snapshot::{
 };
 pub use tree::ScanTree;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,6 +177,11 @@ pub struct FileEntry {
     /// detection, where byte-identical files must group by content size
     /// regardless of how they are allocated on disk.
     pub logical_size: u64,
+    /// False for a further name of a file that counts under another one: a hard
+    /// link, or a followed link to it. Its sizes are the file's, but no total has
+    /// them a second time. Set in a scan's report; written only when false.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub counted: bool,
 }
 
 /// Aggregated size of a directory.
@@ -201,6 +209,10 @@ fn yes() -> bool {
 
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Bytes and file count of one file extension.
@@ -245,9 +257,16 @@ pub const SIZE_BUCKET_BOUNDS: [u64; 7] = [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub root: PathBuf,
+    /// The space of every file, each once however many names it has. The first
+    /// name by path is the one that counts, and its folder has the file.
     pub total_size: u64,
+    /// Files, each once.
     pub total_files: u64,
     pub total_dirs: u64,
+    /// Further names of files that count under another name: listed and found,
+    /// in no total. Written only where there are some.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_names: u64,
     /// Entries that could not be read (permissions, races) and were skipped.
     pub skipped: u64,
     /// Real sub-folders only, largest first.
@@ -326,7 +345,8 @@ pub struct RemoveReport {
     pub files: u64,
     /// Directories removed (or that would be).
     pub dirs: u64,
-    /// Total bytes freed (or that would be).
+    /// Total bytes freed (or that would be). A file that keeps a name elsewhere
+    /// frees nothing.
     pub bytes: u64,
     pub errors: Vec<String>,
     pub dry_run: bool,
@@ -385,6 +405,12 @@ pub(crate) fn is_excluded(glob: &globset::GlobSet, root: &Path, path: &Path) -> 
 #[cfg(windows)]
 pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
     use std::os::windows::fs::MetadataExt;
+    size_by_attributes(meta.file_attributes(), meta.file_size(), path)
+}
+
+/// [`on_disk_size`] of a file whose attributes and length are known.
+#[cfg(windows)]
+pub(crate) fn size_by_attributes(attributes: u32, length: u64, path: &Path) -> u64 {
     // Only these attributes can make on-disk size diverge from the logical
     // length. For the overwhelmingly common normal file we skip the extra
     // syscall and use the length we already have, keeping the scan hot path
@@ -398,12 +424,12 @@ pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
     const WEIRD: u32 =
         SPARSE | REPARSE_POINT | COMPRESSED | OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS;
 
-    if meta.file_attributes() & WEIRD != 0 {
+    if attributes & WEIRD != 0 {
         if let Some(actual) = compressed_size(path) {
             return actual;
         }
     }
-    meta.file_size()
+    length
 }
 
 /// Actual allocated size via `GetCompressedFileSizeW`. Returns `None` on error
@@ -456,7 +482,8 @@ pub(crate) fn on_disk_size(meta: &std::fs::Metadata, _path: &Path) -> u64 {
     meta.len()
 }
 
-/// Walk `root` recursively and return every file with its size (default options).
+/// Walk `root` recursively and return every file with its size (default options),
+/// under each of its names.
 pub fn walk_files(root: &Path) -> Vec<FileEntry> {
     collect_files(root, &Options::default(), &Progress::default())
 }
@@ -624,9 +651,17 @@ pub fn remove_path(
         };
         dirs.push(path.to_path_buf());
         let mut left_out = Vec::new();
+        // Of files that may have more names: size, names here, one of them.
+        let mut several: HashMap<names::Id, (u64, u64, usize)> = HashMap::new();
         let _ = walk::walk(path, &Options::default(), &listing, |b| {
-            for f in b.files {
-                bytes = bytes.saturating_add(f.size);
+            for (f, known) in b.files.into_iter().zip(b.known) {
+                match known {
+                    None => bytes = bytes.saturating_add(f.size),
+                    Some(k) => {
+                        let file = several.entry(k.id).or_insert((f.size, 0, files.len()));
+                        file.1 += 1;
+                    }
+                }
                 files.push(f.path);
             }
             dirs.extend(b.subdirs);
@@ -634,6 +669,16 @@ pub fn remove_path(
             files.extend(b.others);
             left_out.extend(b.not_entered);
         });
+        // The space comes free with a file's last name.
+        let of = several.into_par_iter().map(|(_, (size, here, one))| {
+            let all = names_of(&files[one]).unwrap_or(1);
+            if all > here {
+                0
+            } else {
+                size
+            }
+        });
+        bytes = bytes.saturating_add(of.sum());
         for n in &left_out {
             errors.push(format!("{}: {}, left alone", n.path.display(), n.reason));
         }
@@ -653,7 +698,9 @@ pub fn remove_path(
     } else {
         // A single file (or a symlink): remove just that entry.
         if let Ok(m) = &top {
-            bytes = on_disk_size(m, path);
+            if names_of(path).unwrap_or(1) < 2 {
+                bytes = on_disk_size(m, path);
+            }
         }
         files.push(path.to_path_buf());
     }
@@ -735,6 +782,21 @@ pub fn remove_path(
         errors,
         dry_run: false,
     }
+}
+
+/// How many names the file at `path` has; a link's own, not of what it leads to.
+#[cfg(unix)]
+fn names_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(std::fs::symlink_metadata(path).ok()?.nlink())
+}
+#[cfg(windows)]
+fn names_of(path: &Path) -> Option<u64> {
+    du::names_of(path)
+}
+#[cfg(not(any(unix, windows)))]
+fn names_of(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Format a byte count as a human-readable string, e.g. `1.5 GB`.
@@ -1064,6 +1126,26 @@ mod tests {
         assert_eq!(rep.dirs, 3); // root + a + a/b
         assert!(rep.errors.is_empty());
         assert!(d.exists()); // nothing was touched
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn removing_a_name_frees_what_has_no_other() {
+        let d = tmpdir("rmnames");
+        write(&d.join("a/1.bin"), &[1u8; 300_000]);
+        write(&d.join("b/own.bin"), &[1u8; 100_000]);
+        std::fs::hard_link(d.join("a/1.bin"), d.join("a/2.bin")).unwrap();
+        std::fs::hard_link(d.join("a/1.bin"), d.join("b/3.bin")).unwrap();
+        let frees = |p: &str| {
+            let p = d.join(p);
+            remove_path(&p, RemoveMode::Delete, true, &Progress::default()).bytes
+        };
+        // Below 100 KB more: on-disk sizes round up to the file system's blocks.
+        let about = |bytes: u64, size: u64| (size..size + 20_000).contains(&bytes);
+        assert_eq!((frees("a/1.bin"), frees("a")), (0, 0));
+        assert!(about(frees("b"), 100_000), "{}", frees("b"));
+        assert!(about(frees("b/own.bin"), 100_000));
+        assert!(about(frees(""), 400_000), "{}", frees(""));
         std::fs::remove_dir_all(&d).ok();
     }
 

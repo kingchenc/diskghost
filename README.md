@@ -10,7 +10,8 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
 - **Parallel scan** — total size, biggest sub-folders and biggest files,
   files-directly-in-root, and a count of unreadable/skipped entries. Also
   reports the drive's **free / total space** and how long the scan took. Sizes
-  come straight from the directory listing (no file is opened), every scan has
+  come straight from the directory listing (no file is opened), a file with
+  several names (hard links) or a followed link to it **counts once**, every scan has
   its own thread pool, and the tree is built while the walk is still running:
   4.9 M files / 1.2 TB on an NVMe SSD in about 6 s.
 - **Correct, fast duplicate detection** — group by size → open every
@@ -160,6 +161,15 @@ system too, as `du -x` does. On Windows a drive mounted in a folder is a link: i
 is only entered with `--follow-symlinks`, and a link to a network path not even
 then without `--network`. `rm` never empties a network drive below its folder.
 
+A file with several names (hard links) takes its space once, so it counts once in
+every total: in the folder of its first name by path, each time the same. The
+other names are listed with the file's size and marked, are found, and add
+nothing. With `--follow-symlinks` a link to a file or folder in the scan adds
+nothing either. So the total is what `du` says, but for the space of the folders
+themselves (and, on Windows, the rounding to blocks). Snapshots of 0.13 and before
+counted every name: compared with one of those, both sides are counted that way,
+and the comparison says so.
+
 `find` lists the largest hits first, 100 unless `--top` says otherwise, and
 counts the rest. It takes the scan's options (`--exclude`, `--threads`, `--mft`
 …); of a snapshot `--exclude` leaves out what the scan had not. A snapshot saved
@@ -184,7 +194,7 @@ folder changes can be reported.
 Add `--json` to any command for machine-readable output:
 
 ```bash
-diskghost scan . --json          # total_size, children, top_files, root_files, skipped, cancelled …
+diskghost scan . --json          # total_size, children, top_files, root_files, skipped, cancelled, other_names …
 diskghost scan . --save last.dgs --json    # ...plus "snapshot_saved": the file written
 diskghost find iso . --json      # files, dirs, file_bytes, hits [{path, kind, size}], not_listed, links; taken_at with --in
 diskghost du . --json        # paths [{allocated, apparent, length, files, dirs, links, odd, skipped, children}], shared
@@ -207,6 +217,15 @@ A scan cut short by `--max-depth` (or cancelled) has `"complete": false` at
 the top and on every folder in `children` that was not fully read; its
 `size` and `file_count` are then lower bounds, 0 for a folder that was not
 read at all. Complete entries carry no `complete` field.
+
+Files with several names: `total_size`, `total_files`, `size` and `file_count` of
+`children`, `root_files_size` and `root_files_count` have each file once, and
+`other_names` says how many further names there are. In `top_files` every name is
+listed; `"counted": false` marks those that no total has. `find` lists every name
+and sums all of them in `file_bytes`; `file_bytes_again` is the part of it that is
+further names of files counted already. A `diff` that had to count every name
+carries `"each_name_counted": true`. Each of these is there only where it says
+something.
 
 Folders left out by intent are in `not_entered` (`scan`, `find` and `dupes`):
 `[{"path": "/mnt/nas", "reason": "network"}]`, the reason being `network`,
@@ -299,7 +318,9 @@ run `node scripts/build-cli.mjs` once before.
   links collapsed, a cheap first-block pre-hash, then BLAKE3 — streamed, so large
   files never load into RAM.
 - Hard links are not counted as duplicates, so the "reclaimable" number is the
-  space you actually get back.
+  space you actually get back - and not counted twice in a scan. Which names are
+  one file is told by the file number, which the listing of a folder has on
+  Windows too, so this opens no file either.
 
 ## Layout
 
