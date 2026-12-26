@@ -9,5 +9,20 @@ if [ $# = 0 ]; then
 fi
 # The machine is thrown away after the job: no need to wait for the disk at every file.
 echo force-unsafe-io | sudo tee /etc/dpkg/dpkg.cfg.d/unsafe-io >/dev/null
-sudo apt-get update
+
+# The lists and the packages, within so many seconds each.
+fetch() {
+  local most=$1; shift
+  sudo timeout -k 5 "$most" apt-get update &&
+    sudo timeout -k 5 "$most" apt-get install -y --download-only "$@"
+}
+# The server beside GitHub's machines gave a hundred kilobytes a second on one day, and the
+# job's time was used up. Then the packages come from Ubuntu's own, and what is there already
+# stays.
+if ! fetch "${PATIENCE:-90}" "$@"; then
+  echo "::notice::The nearest package server is too slow or does not answer: Ubuntu's own is asked."
+  sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' \
+    $(sudo grep -rl 'azure\.archive\.ubuntu\.com' /etc/apt)
+  fetch 300 "$@"
+fi
 sudo apt-get install -y "$@"
