@@ -178,6 +178,9 @@ class Whole(unittest.TestCase):
             "Processor", "one result so far", "⚠",
         ):
             self.assertIn(part, said)
+        dust = [n for n in said.splitlines() if n.startswith("> - dust")]
+        self.assertEqual(len(dust), 1)
+        self.assertIn("on Linux, Windows, macOS (many folders; few folders, many files):", dust[0])
         for r in raws.values():
             r["taken"] = "2030-02-03T04:05:06+00:00"
         write.write(root, DEFINED, self.plan, raws)

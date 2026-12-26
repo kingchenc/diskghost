@@ -403,9 +403,16 @@ def page(root, result, defined, drawn, past):
         out.append(f"> Diskghost {words(now)} is nowhere slower than {words(old)}, and needs nowhere more memory.")
     broken = failures(result, defined)
     if broken or gone:
+        # The same failure over other folders and systems is one line.
+        same = {}
+        for k, v, s, where, why in broken:
+            of = same.setdefault((k, v, why), ([], []))
+            for known, one in zip(of, (SYSTEMS[s], where.lower())):
+                if one not in known:
+                    known.append(one)
         lines = [
-            f"> - {called(k, defined)} {words(v)} on {SYSTEMS[s]} ({where.lower()}): {words(why)}"
-            for k, v, s, where, why in broken
+            f"> - {called(k, defined)} {words(v)} on {', '.join(on)} ({'; '.join(where)}): {words(why)}"
+            for (k, v, why), (on, where) in same.items()
         ]
         lines += [f"> - {s}: no machine of GitHub's was to be had, or it broke off, twice." for s in gone]
         out.append("> [!NOTE]\n> **Needs update** - these did not run, the others went on:\n" + "\n".join(lines))
