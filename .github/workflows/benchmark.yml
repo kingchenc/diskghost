@@ -25,6 +25,10 @@ cache-mode: none
 env:
   # Called from main, `github.ref_name` is main: the branch it is about is this one.
   BRANCH: ${{ github.event_name == 'push' && github.ref_name || 'benchmark' }}
+  # The name git gives a first branch: where none is set, it asks for one at each checkout.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 # One after the other: two results at once would each archive the same one.
 concurrency:
@@ -40,6 +44,7 @@ jobs:
       contents: read
     outputs:
       needed: ${{ steps.look.outputs.needed }}
+      plan: ${{ steps.look.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,12 +58,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AGAIN: ${{ inputs.again || false }}
-        run: python3 bench/need.py plan.json >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.look.outputs.needed == 'true'
-        with:
-          name: plan
-          path: plan.json
+        run: |
+          python3 bench/need.py plan.json >> "$GITHUB_OUTPUT"
+          echo "plan=$(jq -c . plan.json)" >> "$GITHUB_OUTPUT"
 
   # Runs the programs of others: it can read this public repository, and nothing else;
   # the build cache is shut for it too (`cache-mode` above).
@@ -82,11 +84,12 @@ jobs:
         with:
           ref: ${{ env.BRANCH }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: plan
       - name: Measure
-        run: python3 bench/measure.py plan.json ${{ matrix.system }}.json
+        env:
+          PLAN: ${{ needs.look.outputs.plan }}
+        run: |
+          printf '%s' "$PLAN" > plan.json
+          python3 bench/measure.py plan.json ${{ matrix.system }}.json
         shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -101,26 +104,24 @@ jobs:
     if: ${{ !cancelled() && needs.look.outputs.needed == 'true' && needs.measure.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      actions: read # what the jobs above left
     outputs:
       systems: ${{ steps.missing.outputs.systems }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: measured-*
-          path: loaded
       - id: missing
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p loaded
           all='[{"system":"linux","on":"ubuntu-latest"},{"system":"windows","on":"windows-latest"},{"system":"macos","on":"macos-latest"}]'
-          there=$(find loaded -name '*.json' -printf '%f\n' | jq -Rsc 'split("\n")')
-          left=$(jq -c --argjson there "$there" 'map(select(.system + ".json" | IN($there[]) | not))' <<<"$all")
+          there=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[].name]')
+          left=$(jq -c --argjson there "$there" 'map(select("measured-" + .system | IN($there[]) | not))' <<<"$all")
           echo "$left"
           echo "systems=$left" >> "$GITHUB_OUTPUT"
 
   measure-again:
     name: Measure on ${{ matrix.system }}, second try
-    needs: missing
+    needs: [look, missing]
     if: ${{ !cancelled() && needs.missing.result == 'success' && needs.missing.outputs.systems != '[]' }}
     strategy:
       fail-fast: false
@@ -140,18 +141,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read # what the jobs above left
       contents: write # one commit on this branch
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.BRANCH }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: loaded
       - name: Write, archive and commit
         env:
           GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.look.outputs.plan }}
         run: |
-          python3 bench/write.py loaded/plan/plan.json loaded --commit "$BRANCH"
+          printf '%s' "$PLAN" > plan.json
+          gh run download "$GITHUB_RUN_ID" --dir loaded
+          python3 bench/write.py plan.json loaded --commit "$BRANCH"
           cat README.md >> "$GITHUB_STEP_SUMMARY"
