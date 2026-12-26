@@ -38,23 +38,33 @@ pub(crate) fn is_ours(dir: &Path) -> Result<bool, Why> {
 #[cfg(unix)]
 mod system {
     use std::fs::Metadata;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
     pub(super) fn is_ours(dir: &Path, meta: &Metadata) -> bool {
         // SAFETY: only asks who runs this.
-        meta.uid() == unsafe { libc::geteuid() } || own_uid(dir) == Some(meta.uid())
+        meta.uid() == unsafe { libc::geteuid() } || own_uid(dir, meta.dev()) == Some(meta.uid())
     }
 
-    /// Whose a folder is that this user makes beside `dir`: FAT and some servers
-    /// give every file to one user, whoever made it.
-    fn own_uid(dir: &Path) -> Option<u32> {
-        let probe = dir.with_file_name(format!(".diskghost-{}-whose", std::process::id()));
-        let mut how = std::fs::DirBuilder::new();
-        how.mode(0o700).create(&probe).ok()?;
-        let uid = std::fs::symlink_metadata(&probe).map(|m| m.uid());
-        let _ = std::fs::remove_dir(&probe);
-        uid.ok()
+    /// Whose a file is that this user makes beside `dir`, on the same `device`: FAT
+    /// and some servers give every file to one user, whoever made it.
+    ///
+    /// The open file is asked, not its path: who owns the folder above could put
+    /// another one there.
+    fn own_uid(dir: &Path, device: u64) -> Option<u32> {
+        let path = dir.with_file_name(format!(".diskghost-{}-whose", std::process::id()));
+        let mut how = std::fs::OpenOptions::new();
+        how.write(true).create_new(true).mode(0o600);
+        let file = how.open(&path).ok()?;
+        #[cfg(test)]
+        if let Some(between) = super::tests::BEFORE_ASKING.take() {
+            between(&path);
+        }
+        let made = file.metadata();
+        if crate::careful::is_at(&file, &path) {
+            let _ = std::fs::remove_file(&path);
+        }
+        made.ok().filter(|m| m.dev() == device).map(|m| m.uid())
     }
 }
 
@@ -141,6 +151,46 @@ pub(crate) mod tests {
     thread_local! {
         /// Ends of paths that are somebody else's.
         pub(crate) static FOREIGN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(unix)]
+    type Between = Box<dyn FnOnce(&Path)>;
+    #[cfg(unix)]
+    thread_local! {
+        /// What happens between making a file and asking whose it is.
+        pub(super) static BEFORE_ASKING: RefCell<Option<Between>> = const { RefCell::new(None) };
+    }
+
+    /// Its neighbour puts one of their own in the place of the file made to ask.
+    #[cfg(unix)]
+    #[test]
+    fn who_owns_the_folder_above_cannot_answer() {
+        use std::os::unix::fs::chown;
+        let d = tmpdir("owner-swap");
+        let (theirs, other) = (d.join("theirs"), d.join("other"));
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(&other, b"theirs").unwrap();
+        // Only an administrator can give files away, and FAT has no owners.
+        let given = [&theirs, &other].map(|p| chown(p, Some(12_345), None).is_ok());
+        let is_theirs = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 12_345)
+        };
+        if given == [true; 2] && is_theirs(&theirs) && !is_theirs(&d) {
+            let away = d.join("away");
+            BEFORE_ASKING.set(Some(Box::new(move |made| {
+                std::fs::rename(made, &away).unwrap();
+                std::fs::rename(&other, made).unwrap();
+            })));
+            assert_eq!(is_ours(&theirs), Ok(false));
+            assert!(BEFORE_ASKING.take().is_none(), "nobody asked");
+            // Their file is not deleted for it.
+            let all = std::fs::read_dir(&d).unwrap().flatten();
+            assert!(all
+                .into_iter()
+                .any(|e| { e.file_type().unwrap().is_file() && is_theirs(&e.path()) }));
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
