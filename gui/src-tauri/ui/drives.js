@@ -9,8 +9,9 @@ const EVERYWHERE = "find"; // the search's place among the entries on the left
 const ALL_DRIVES = "*"; // stands for a folder where a job goes over all of them
 
 const drivesThere = () => remembered.filter((d) => d.state === "online").length;
-const driveTitle = (d) => (d.label ? `${d.label} (${d.at.replace(/\\$/, "")})` : d.at);
+const driveTitle = (d) => (d.label ? `${d.label} (${d.at.replace(/\\$/, "")})` : d.at || t("unknownDrive"));
 const lastSeen = (d) => (d.state === "two_alike" ? t("twoAlike") : t("lastSeen")(fmtDate(d.last_seen)));
+const stateOf = (d) => (d.unreadable ? t("memoDamaged") : d.state === "online" ? t("isThere") : lastSeen(d));
 
 async function loadRemembered() {
   try { showRemembered(await invoke("drives_remembered")); } catch (e) { status(errText(e), true); }
@@ -25,16 +26,16 @@ function showRemembered(all) {
 function renderRemembered() {
   $("remembered-sec").hidden = !remembered.length;
   $("remembered").replaceChildren(...remembered.map((d) => {
-    const away = d.state !== "online";
+    const away = !d.unreadable && d.state !== "online";
     const row = el("div", { class: `job memo${away ? " away" : ""}` },
-      el("span", { class: "jicon", text: away ? "🔌" : "💽" }),
+      el("span", { class: "jicon", text: d.unreadable ? "⚠" : away ? "🔌" : "💽" }),
       el("span", { class: "jname", text: driveTitle(d) }),
       el("button", { type: "button", class: "jclose", title: t("forgetDrive"), "aria-label": `${t("forgetDrive")}: ${driveTitle(d)}`, onclick: () => forgetDrive(d) }, "✕"),
-      el("span", { class: "jsub", text: away ? lastSeen(d) : `${filesOf(d.files)} · ${t("isThere")}` }));
+      el("span", { class: "jsub", text: d.unreadable ? t("memoBroken") : away ? lastSeen(d) : `${filesOf(d.files)} · ${t("isThere")}` }));
     tip(row, () => [el("b", { text: driveTitle(d) }),
-      tipRow(t("state"), away ? lastSeen(d) : t("isThere")),
-      tipRow(t("colFiles"), num(d.files)),
-      tipRow(t("colSize"), `${human(d.size)} ${d.fs}`),
+      tipRow(t("state"), stateOf(d)),
+      // Of an unknown one that is all there is to say.
+      ...(d.at ? [tipRow(t("colFiles"), num(d.files)), tipRow(t("colSize"), `${human(d.size)} ${d.fs}`)] : []),
       ...d.folders.slice(0, 6).map((f) => tipRow(f.path, `${t("readOn")} ${fmtDate(f.read)}`))]);
     return row;
   }));
@@ -52,7 +53,7 @@ function driveTag(v) {
   if (!v) return null;
   const known = remembered.find((d) => d.id === v.drive);
   const name = v.label || known?.label || v.at.replace(/\\$/, "");
-  return el("span", { class: `dtag${v.away ? " away" : ""}`, title: v.away && known ? lastSeen(known) : v.at },
+  return el("span", { class: `dtag${v.away ? " away" : ""}`, title: v.away && known ? stateOf(known) : v.at },
     v.away ? `🔌 ${name} · ${t("notThere")}` : `💽 ${name}`);
 }
 

@@ -57,7 +57,9 @@ fn forget(data: &Path, which: &str, json: bool) -> Result<(), PlanError> {
     let all = remembered_drives(data);
     let bare = |at: &str| at.trim_end_matches(['/', '\\', ':']).to_lowercase();
     let named = |d: &&Drive| {
-        d.id == which || d.label.eq_ignore_ascii_case(which) || bare(&d.at) == bare(which)
+        // One of which nothing is known has no name to be called by.
+        let label = !d.label.is_empty() && d.label.eq_ignore_ascii_case(which);
+        d.id == which || label || (!d.at.is_empty() && bare(&d.at) == bare(which))
     };
     let mut found = all.iter().filter(named);
     let drive = match (found.next(), found.next()) {
@@ -80,6 +82,9 @@ fn forget(data: &Path, which: &str, json: bool) -> Result<(), PlanError> {
 }
 
 fn state(d: &Drive) -> String {
+    if d.unreadable {
+        return "damaged: what is remembered of it cannot be read".into();
+    }
     match d.state {
         DriveState::Online => "is there".into(),
         DriveState::Offline => format!("not there, last seen {}", format_timestamp(d.last_seen)),
@@ -93,6 +98,21 @@ fn print_drives(all: &[Drive]) {
         return;
     }
     for d in all {
+        if d.unreadable {
+            let known = !d.at.is_empty();
+            let name = if known {
+                d.name()
+            } else {
+                "which drive this is cannot be read".into()
+            };
+            println!("{}  {name}", d.id);
+            println!("  {}", state(d));
+            println!(
+                "  scan the drive again with --remember, or forget it: diskghost drives forget {}",
+                d.id
+            );
+            continue;
+        }
         println!("{}  {}", d.id, d.name());
         println!(
             "  {}; {} file(s), {} {}",

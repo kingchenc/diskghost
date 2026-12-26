@@ -272,7 +272,7 @@ pub(crate) fn get_facts(r: &mut impl BufRead, flags: u8) -> Result<Past> {
     })
 }
 
-fn damaged() -> Error {
+pub(crate) fn damaged() -> Error {
     Error::new(
         ErrorKind::InvalidData,
         "what is remembered of the drive is damaged",
@@ -495,6 +495,26 @@ fn number_of(files: &mut File) -> Result<Vec<u8>> {
     };
     files.read_exact(&mut number)?;
     Ok(number)
+}
+
+/// Whether the files of a drive that has so many are kept in `dir`, as far as that is
+/// seen without reading them.
+pub(crate) fn is_kept(dir: &Path, count: u64) -> Result<bool> {
+    let Some(mut files) = there(File::open(dir.join(FILES)))? else {
+        return Ok(count == 0);
+    };
+    match number_of(&mut files) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether anything is kept in `dir`, readable or not.
+pub(crate) fn is_any(dir: &Path) -> bool {
+    [FILES, MORE].iter().any(|f| dir.join(f).exists())
 }
 
 /// What a piece in `more` is told by: it is whole, and belongs to the `files` with

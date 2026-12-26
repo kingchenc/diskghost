@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -85,6 +85,9 @@ pub struct Drive {
     pub files: u64,
     /// What of it was read.
     pub folders: Vec<ReadFolder>,
+    /// What is remembered of it cannot be read: it is damaged, or a part of it is gone.
+    /// Where that part is the one that says which drive it is, only `id` is known.
+    pub unreadable: bool,
     #[serde(skip)]
     pub(crate) volume: Volume,
     /// Where it is, where it is there.
@@ -104,15 +107,45 @@ impl Drive {
     }
 
     pub(crate) fn memory(&self) -> Result<Memory, PlanError> {
-        Memory::open(&self.dir).map_err(|e| failed(self.name(), e))
+        let open = if self.unreadable {
+            Err(memory::damaged())
+        } else {
+            Memory::open(&self.dir)
+        };
+        open.map_err(|e| failed(self.name(), e))
     }
 
-    /// For people: its own name, and where it is or was.
+    /// For people: its own name, and where it is or was; its number where nobody knows.
     pub fn name(&self) -> String {
-        if self.label.is_empty() {
-            self.at.clone()
-        } else {
-            format!("{} ({})", self.label, self.at)
+        match (self.label.as_str(), self.at.as_str()) {
+            ("", "") => format!("drive {}", self.id),
+            ("", at) => at.into(),
+            (label, at) => format!("{label} ({at})"),
+        }
+    }
+
+    /// One of which nobody can say more than that it is remembered in `dir`.
+    fn unknown(id: String, dir: PathBuf) -> Drive {
+        Drive {
+            id,
+            label: String::new(),
+            fs: String::new(),
+            size: 0,
+            state: DriveState::Offline,
+            at: String::new(),
+            last_seen: 0,
+            files: 0,
+            folders: Vec::new(),
+            unreadable: true,
+            volume: Volume {
+                id: None,
+                fs: String::new(),
+                size: 0,
+                at: String::new(),
+            },
+            root: None,
+            dir,
+            read: Vec::new(),
         }
     }
 }
@@ -137,10 +170,31 @@ struct About {
 }
 
 impl About {
-    fn read(dir: &Path) -> Option<About> {
-        let text = std::fs::read(dir.join(ABOUT)).ok()?;
-        let about: About = serde_json::from_slice(&text).ok()?;
-        (about.diskghost_drive == FORM).then_some(about)
+    /// Nothing where there is none.
+    fn read(dir: &Path) -> std::io::Result<Option<About>> {
+        let text = match std::fs::read(dir.join(ABOUT)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            text => text?,
+        };
+        let about: About = serde_json::from_slice(&text)?;
+        if about.diskghost_drive == FORM {
+            Ok(Some(about))
+        } else {
+            Err(memory::damaged())
+        }
+    }
+
+    /// The same, and whether the files it speaks of are kept. Files alone are an
+    /// error: nobody knows of which drive they are.
+    fn with_files(dir: &Path) -> std::io::Result<Option<(About, bool)>> {
+        match About::read(dir)? {
+            Some(about) => {
+                let kept = memory::is_kept(dir, about.files)?;
+                Ok(Some((about, kept)))
+            }
+            None if memory::is_any(dir) => Err(memory::damaged()),
+            None => Ok(None),
+        }
     }
 
     fn write(&self, dir: &Path) -> std::io::Result<()> {
@@ -188,23 +242,35 @@ fn alone<T>(data: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Res
 }
 
 /// The drives that are remembered: those that are there first, then by when they were
-/// seen last.
+/// seen last. One of which nothing can be read is among them ([`Drive::unreadable`]).
 pub fn remembered_drives(data: &Path) -> Vec<Drive> {
     let mut all = Vec::new();
     for entry in std::fs::read_dir(all_in(data))
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
     {
         let dir = entry.path();
-        let Some(mut about) = About::read(&dir) else {
-            continue;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let mut found = About::with_files(&dir);
+        if !matches!(found, Ok(None | Some((_, true)))) {
+            // Or another program is just writing it: wait until it has.
+            found = alone(data, || Ok(About::with_files(&dir))).unwrap_or(found);
+        }
+        let (mut about, kept) = match found {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(_) => {
+                all.push(Drive::unknown(id, dir));
+                continue;
+            }
         };
         let place = about.volume.locate();
         if let Ok(root) = &place {
             if about.seen(root) {
                 // Of no harm where it fails: it is asked again the next time.
-                let _ = alone(data, || match About::read(&dir) {
+                let _ = alone(data, || match About::read(&dir)? {
                     Some(mut newest) => {
                         newest.seen(root);
                         newest.write(&dir)
@@ -230,7 +296,7 @@ pub fn remembered_drives(data: &Path) -> Vec<Drive> {
             read: f.read,
         };
         all.push(Drive {
-            id: entry.file_name().to_string_lossy().into_owned(),
+            id,
             label: about.label,
             fs: about.volume.fs.clone(),
             size: about.volume.size,
@@ -239,6 +305,7 @@ pub fn remembered_drives(data: &Path) -> Vec<Drive> {
             last_seen: about.last_seen,
             files: about.files,
             folders: about.folders.iter().map(folder).collect(),
+            unreadable: !kept,
             volume: about.volume,
             root,
             dir,
@@ -259,8 +326,12 @@ pub fn forget_drive(data: &Path, id: &str) -> std::io::Result<bool> {
     }
     let dir = all_in(data).join(id);
     alone(data, || {
-        // Without this one it is none any more, whatever comes of the others.
-        std::fs::remove_file(dir.join(ABOUT))?;
+        // This one first: what is stopped in between is damaged, and never older facts
+        // that are taken for the newest.
+        match std::fs::remove_file(dir.join(ABOUT)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         memory::drop_all(&dir)?;
         // Not with all that is in it: what is not ours stays.
         let _ = std::fs::remove_dir(&dir);
@@ -775,8 +846,13 @@ impl<'a> Part<'a> {
     /// other.
     fn write(&self, dir: &Path, rules: &Rules, hide_held: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let about = About::read(dir);
-        // Without it nobody knows of the others.
+        let mut about = match About::with_files(dir) {
+            Ok(Some((about, true))) => Some(about),
+            Err(e) if !is_damage(&e) => return Err(e),
+            _ => None,
+        };
+        // What it says was read is only true with the files, and theirs it is that
+        // nobody knows without it.
         if about.is_none() {
             memory::drop_all(dir)?;
         }
@@ -784,7 +860,7 @@ impl<'a> Part<'a> {
         let news = match self.news(dir, rules, hide_held) {
             Err(e) if is_damage(&e) => {
                 memory::drop_all(dir)?;
-                known = 0;
+                (about, known) = (None, 0);
                 self.news(dir, rules, hide_held)?
             }
             news => news?,
@@ -953,8 +1029,8 @@ pub(crate) fn learn(
         return Ok(());
     }
     alone(data, || {
-        if About::read(&drive.dir).is_none() {
-            // Forgotten in between.
+        if !matches!(About::with_files(&drive.dir), Ok(Some((_, true)))) {
+            // Forgotten in between, or damaged: a search has said that.
             return Ok(());
         }
         let mut old = Memory::open(&drive.dir)?;

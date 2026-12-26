@@ -265,7 +265,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 | `dupes` | `groups` (`hash`, `size`, `files`, `wasted`), with `--reclaim` also `reclaim` |
 | `dupes --everywhere` | `groups` (`hash`, `size`, `saves`, `files` with `path`, `drive`, `offline`), `likely`, `same_size`, `drives` |
 | `find --everywhere` | as `find`, each hit with `drive` and `offline`; `drives` |
-| `drives` | each drive: `id`, `label`, `state`, `at`, `last_seen`, `files`, `folders` |
+| `drives` | each drive: `id`, `label`, `state`, `at`, `last_seen`, `files`, `folders`, `unreadable` (what is remembered of it is damaged) |
 | `plan`, `apply`, `undo`, `held` | how many files and bytes, and `left`: each file that was left, with its reason |
 
 - Notes are fields too: `mft_fallback`, `warnings`.

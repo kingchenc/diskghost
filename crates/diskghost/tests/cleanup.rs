@@ -196,6 +196,33 @@ fn drives_are_remembered_searched_and_forgotten() {
 }
 
 #[test]
+    // Damaged it is still there, and every way to look at it says so.
+    let good = std::fs::read(&about).unwrap();
+    assert_eq!(drive(0)["unreadable"], false);
+    std::fs::write(&about, vec![0; good.len()]).unwrap();
+    assert_eq!(
+        (&drive(0)["unreadable"], &drive(0)["id"]),
+        (&true.into(), &id.into())
+    );
+    let listed = text(&ok(&["drives"]));
+    assert!(
+        listed.contains("cannot be read") && listed.contains(id),
+        "{listed}"
+    );
+    for search in [["find", "on"], ["dupes", "--min-mb=0"]] {
+        let out = run(&d, &[&search[..], &["--everywhere"]].concat());
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains("is damaged; scan it again"),
+            "{}",
+            text(&out)
+        );
+    }
+    // Nothing that names no drive forgets it.
+    for none in ["", "/", ":"] {
+        assert!(!run(&d, &["drives", "forget", none]).status.success());
+    }
+    std::fs::write(&about, good).unwrap();
 fn the_ignore_list_is_kept_and_gone_by() {
     let d = scratch("ignore");
     let ok = |args: &[&str]| {
