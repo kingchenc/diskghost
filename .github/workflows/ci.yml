@@ -62,8 +62,7 @@ jobs:
           workspaces: |
             gui/src-tauri -> target
             . -> target
-      # The setup ships the CLI next to the app (bundle.externalBin); tauri-build
-      # wants that file before it builds anything.
+      # The setup ships the CLI next to the app (bundle.externalBin).
       - name: Build the CLI sidecar
         run: node gui/src-tauri/scripts/build-cli.mjs
       - name: Clippy + build + test GUI
@@ -75,7 +74,7 @@ jobs:
       # The UI's pure helpers (formatting, breadcrumbs, treemap layout, diff
       # indexing) are plain JS with Node unit tests; no npm install needed.
       - name: UI unit tests
-        run: node --test gui/ui/lib.test.js
+        run: node --test gui/src-tauri/ui/lib.test.js
 
   deny:
     name: cargo-deny (supply chain)

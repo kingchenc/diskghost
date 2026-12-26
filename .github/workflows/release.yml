@@ -53,7 +53,7 @@ jobs:
           fi
 
       - name: Build CLI (release)
-        run: cargo build --release -p diskghost-cli --target ${{ matrix.target }}
+        run: cargo build --release -p diskghost --target ${{ matrix.target }}
 
       - name: Package + checksum
         shell: bash

@@ -58,6 +58,11 @@ use std::sync::{Arc, Mutex};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// The example in the README is built and run with the tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// Options controlling how the filesystem is walked (shared by scan + dupes).
 #[derive(Debug, Clone, Default)]
 pub struct Options {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/diskghost-core", "crates/diskghost-cli"]
+members = ["crates/diskghost-core", "crates/diskghost"]
 exclude = ["gui"]
 resolver = "2"
 
@@ -9,7 +9,13 @@ edition = "2021"
 license = "MIT"
 authors = ["kingchenc"]
 repository = "https://github.com/kingchenc/diskghost"
+homepage = "https://github.com/kingchenc/diskghost"
 rust-version = "1.80"
+
+[workspace.dependencies]
+# Exactly this one: the packages are published together, and one left at an old
+# version does not build.
+diskghost-core = { path = "crates/diskghost-core", version = "=0.14.0" }
 
 [profile.release]
 lto = true

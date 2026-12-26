@@ -7,8 +7,32 @@ name = "diskghost-gui"
 version = "0.14.0"
 edition = "2021"
 license = "MIT"
-description = "Diskghost desktop GUI (Tauri) — modern disk usage & duplicate finder."
+authors = ["kingchenc"]
+description = "Diskghost, the desktop app: see what fills a disk, find duplicates, compare scans."
 repository = "https://github.com/kingchenc/diskghost"
+homepage = "https://github.com/kingchenc/diskghost"
+readme = "../../README.md"
+keywords = ["disk-usage", "duplicates", "filesystem", "treemap", "tauri"]
+categories = ["filesystem"]
+# What the app is built from, and nothing that only a setup needs.
+include = [
+    "/LICENSE",
+    "/build.rs",
+    "/capabilities/",
+    "/icons/128x128.png",
+    "/icons/128x128@2x.png",
+    "/icons/32x32.png",
+    "/icons/icon.ico",
+    "/src/",
+    "/tauri.conf.json",
+    "/ui/",
+    "!/ui/*.test.js",
+]
+
+[features]
+default = ["custom-protocol"]
+# A finished app, its page inside of it. `cargo tauri dev` leaves this out.
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -16,7 +40,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-diskghost-core = { path = "../../crates/diskghost-core" }
+diskghost-core = { path = "../../crates/diskghost-core", version = "=0.14.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

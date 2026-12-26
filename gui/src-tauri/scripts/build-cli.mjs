@@ -1,7 +1,7 @@
 // Build the `diskghost` CLI and put it where Tauri looks for the sidecar
 // (`bundle.externalBin`): binaries/diskghost-<target triple>[.exe]. Runs as
-// beforeBuildCommand / beforeDevCommand; run it by hand before a plain
-// `cargo build` here (tauri-build refuses to build without the file).
+// beforeBuildCommand / beforeDevCommand. A plain `cargo build` here does without
+// that file (see build.rs).
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -17,7 +17,7 @@ const triple =
 const debug = process.env.TAURI_ENV_DEBUG === "true";
 const profile = debug ? "debug" : "release";
 
-const args = ["build", "-p", "diskghost-cli", "--target", triple];
+const args = ["build", "-p", "diskghost", "--target", triple];
 if (!debug) args.push("--release");
 execFileSync("cargo", args, { cwd: root, stdio: "inherit" });
 
