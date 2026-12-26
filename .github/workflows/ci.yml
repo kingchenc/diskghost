@@ -8,10 +8,19 @@ on:
 permissions:
   contents: read
 
+# A new push to a request ends the run of the one before: nobody waits for that any
+# more. On main every commit is checked to its end.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Each job has a limit, two times its slowest good run and more: without one a test that
+# hangs holds the machine for six hours.
 jobs:
   workspace:
     name: core+cli • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +65,7 @@ jobs:
   gui:
     name: gui (tauri) • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +110,7 @@ jobs:
   lowest:
     name: lowest Rust • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +147,7 @@ jobs:
   packages:
     name: packages (crates.io, dry run)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -159,6 +171,7 @@ jobs:
   deny:
     name: cargo-deny (supply chain)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
