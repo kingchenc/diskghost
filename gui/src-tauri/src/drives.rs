@@ -20,7 +20,8 @@ pub struct Drive {
     fs: String,
     /// `fixed`, `removable`, `network` or `other`.
     kind: String,
-    /// Both 0 where it does not say: a network drive whose server is gone.
+    /// Both 0 where it does not say: a network drive whose server is gone, a disk
+    /// that could not be mounted when it was asked.
     total: u64,
     free: u64,
 }
@@ -43,8 +44,7 @@ pub fn drives() -> Vec<Drive> {
     let drives = answers.into_iter().filter_map(|(d, answer)| {
         let left = until.saturating_duration_since(std::time::Instant::now());
         let f = answer.and_then(|a| a.recv_timeout(left).ok());
-        // One that answers and holds nothing is an empty card reader.
-        if f.as_ref().is_some_and(|f| f.total == 0) && d.kind != "network" {
+        if f.as_ref().is_some_and(|f| !d.stays(f)) {
             return None;
         }
         let f = f.unwrap_or_default();
@@ -67,6 +67,20 @@ struct Found {
     label: String,
     fs: String,
     kind: &'static str,
+}
+
+impl Found {
+    /// Mounted when somebody first looks into it. To be asked for its figures is
+    /// that; where it has none then, it could not be mounted.
+    fn waits(&self) -> bool {
+        self.fs == "autofs"
+    }
+
+    /// Whether a drive that answers this is listed. One that holds nothing is an
+    /// empty card reader.
+    fn stays(&self, figures: &Figures) -> bool {
+        figures.total > 0 || self.kind == "network" || self.waits()
+    }
 }
 
 /// What only the drive itself can say.
@@ -222,7 +236,7 @@ mod system {
         }
         let mut found = super::choose(&mounts, &user);
         // A container has single files mounted into it.
-        found.retain(|f| f.kind == "network" || f.path.is_dir());
+        found.retain(|f| f.kind == "network" || f.waits() || f.path.is_dir());
         found
     }
 
@@ -383,7 +397,7 @@ mod choice {
             if start.is_some_and(|s| covers(s, m)) || all.iter().enumerate().any(shown_before) {
                 continue;
             }
-            let kind = if m.network || m.fs == "autofs" {
+            let kind = if m.network {
                 "network"
             } else if m.point.starts_with("/media") || m.point.starts_with("/run/media") {
                 "removable"
@@ -463,7 +477,9 @@ mod tests {
             "/                 ext4    8:1  /
              /boot             autofs  0:39 /
              /home/ann/auto    autofs  0:38 /
-             /mnt/nas          autofs  0:40 /
+             /mnt/nas          autofs  0:40 / net
+             /mnt/disk         autofs  0:47 /
+             /media/ann/usb    autofs  0:48 /
              /mnt/auto         autofs  0:41 /
              /mnt/auto/films   nfs4    0:42 / net
              /mnt/nas2/photos  nfs4    0:43 / net
@@ -477,13 +493,33 @@ mod tests {
             [
                 "/ fixed",
                 "/media/ann/a/b network",
+                "/media/ann/usb removable",
                 "/mnt/auto/films network",
                 "/mnt/deep/er/disk other",
+                "/mnt/disk other",
                 "/mnt/nas network",
                 "/mnt/nas2/music network",
                 "/mnt/nas2/photos network"
             ]
         );
+    }
+
+    #[test]
+    fn a_disk_that_waits_is_listed_without_figures() {
+        let found = |fs: &str, kind| Found {
+            path: "/mnt/disk".into(),
+            label: "disk".into(),
+            fs: fs.into(),
+            kind,
+        };
+        let holds = |total| Figures {
+            total,
+            ..Figures::default()
+        };
+        assert!(found("autofs", "other").stays(&holds(0)));
+        assert!(found("nfs4", "network").stays(&holds(0)));
+        assert!(found("vfat", "removable").stays(&holds(1)));
+        assert!(!found("vfat", "removable").stays(&holds(0)));
     }
 
     #[test]
