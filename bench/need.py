@@ -1,8 +1,10 @@
-"""Is a new run needed? Only where a program has a newer release than the last result.
+"""Is a new run needed? Only where a program has a newer release than the last result, or
+where that one has no figures of a system: then of that system alone.
 
 need.py OUT : writes the plan of a run to OUT (which release of each program, its files
-with their checksums) and says on standard output `needed=true` or `needed=false`, as a
-step of a workflow passes it on. Reads only what GitHub says of the releases.
+with their checksums) and says on standard output `needed=true` or `needed=false`, and
+the machines for it, as a step of a workflow passes it on. Reads only what GitHub says of
+the releases.
 """
 
 import datetime
@@ -15,7 +17,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RESULT = HERE.parent / "result" / "result.json"
-SYSTEMS = ("linux", "windows", "macos")
+SYSTEMS = {"linux": "Linux", "windows": "Windows", "macos": "macOS"}
 # A release can be out before all its files are: so long one without them is not counted.
 SETTLED = datetime.timedelta(hours=6)
 
@@ -101,6 +103,11 @@ def reasons(plan, last):
     ]
 
 
+def not_there(last):
+    """The systems the last result has no figures of: GitHub had no machine, say."""
+    return [s for s in SYSTEMS if last and s not in last.get("systems", SYSTEMS)]
+
+
 def carried(plan, last, defined):
     """A program that did not answer now is taken as it was the last time, ours with the
     version before it: without that there is nothing to hold it against."""
@@ -119,6 +126,10 @@ def main():
     why = reasons(plan, last)
     if not why and os.environ.get("AGAIN") == "true":
         why = ["asked for by hand"]
+    plan["completes"] = not why and bool(not_there(last))
+    plan["systems"] = not_there(last) if plan["completes"] else list(SYSTEMS)
+    if plan["completes"]:
+        why = [f"{SYSTEMS[s]} was not measured" for s in plan["systems"]]
     if last:
         carried(plan, last, defined)
     plan["why"] = why
@@ -127,6 +138,7 @@ def main():
         print(f"no answer: {line}", file=sys.stderr)
     print(f"{'; '.join(why) or 'nothing is new'}", file=sys.stderr)
     print(f"needed={'true' if why else 'false'}")
+    print("systems=" + json.dumps([{"system": s, "on": defined["machines"][s]} for s in plan["systems"]]))
 
 
 if __name__ == "__main__":

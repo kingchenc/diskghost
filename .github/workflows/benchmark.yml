@@ -45,6 +45,7 @@ jobs:
     outputs:
       needed: ${{ steps.look.outputs.needed }}
       plan: ${{ steps.look.outputs.plan }}
+      systems: ${{ steps.look.outputs.systems }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,10 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { system: linux, on: ubuntu-latest }
-          - { system: windows, on: windows-latest }
-          - { system: macos, on: macos-latest }
+        include: ${{ fromJSON(needs.look.outputs.systems) }}
     runs-on: ${{ matrix.on }}
     timeout-minutes: 90
     permissions:
@@ -97,7 +95,8 @@ jobs:
           path: ${{ matrix.system }}.json
 
   # GitHub gives a job up when no machine takes it within 15 minutes, which happens with
-  # macOS. What is missing gets a second chance, whatever it was.
+  # macOS. What is missing gets a second chance, whatever it was; and where that fails
+  # too, the timer finds it missing in the result the next day.
   missing:
     name: What is missing?
     needs: [look, measure]
@@ -112,8 +111,8 @@ jobs:
       - id: missing
         env:
           GH_TOKEN: ${{ github.token }}
+          all: ${{ needs.look.outputs.systems }}
         run: |
-          all='[{"system":"linux","on":"ubuntu-latest"},{"system":"windows","on":"windows-latest"},{"system":"macos","on":"macos-latest"}]'
           there=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[].name]')
           left=$(jq -c --argjson there "$there" 'map(select("measured-" + .system | IN($there[]) | not))' <<<"$all")
           echo "$left"

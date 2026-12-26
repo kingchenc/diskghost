@@ -1,5 +1,10 @@
 {
   "method": 1,
+  "machines": {
+    "linux": "ubuntu-latest",
+    "windows": "windows-latest",
+    "macos": "macos-latest"
+  },
   "programs": {
     "diskghost": {
       "name": "Diskghost",

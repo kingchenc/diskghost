@@ -289,6 +289,14 @@ class Need(unittest.TestCase):
         other = {**last, "method": 0}
         self.assertEqual(need.reasons(plan, other), ["it is measured in another way now"])
 
+    def test_a_system_that_is_missing_is_measured_alone(self):
+        """No machine was free for it: nothing is new, and still it is not there."""
+        full = {"systems": dict.fromkeys(("linux", "windows", "macos"), {})}
+        self.assertEqual(need.not_there(full), [])
+        self.assertEqual(need.not_there(None), [])
+        self.assertEqual(need.not_there({"systems": {"linux": {}, "windows": {}}}), ["macos"])
+        self.assertEqual(set(DEFINED["machines"]), set(need.SYSTEMS))
+
     def test_a_release_without_its_files_waits_and_then_counts(self):
         def chosen(days):
             new, old = release("v2.0.0", "other", days=days), release("v1.0.0", NAMES["dundee/gdu"], days=9)
@@ -401,6 +409,33 @@ class Whole(unittest.TestCase):
         said = (root / "README.md").read_text(encoding="utf-8")
         for file in re.findall(r'(?:src|srcset)="([^"]+)"', said):
             self.assertTrue((root / file).exists(), file)
+
+    def test_a_system_that_was_missing_is_put_into_the_same_result(self):
+        root = self.dir / "later"
+        root.mkdir()
+        raws = {s: copy.deepcopy(self.raw) for s in write.SYSTEMS}
+        mac = raws.pop("macos")
+        mac["taken"] = "2030-01-03T01:02:03+00:00"
+        write.write(root, DEFINED, self.plan, raws)
+        file = root / "result/result.json"
+        before = json.loads(file.read_text(encoding="utf-8"))
+        plan = {**self.plan, "completes": True, "systems": ["macos"], "why": ["macOS was not measured"]}
+        with self.assertRaises(SystemExit):
+            write.write(root, DEFINED, plan, {})
+        newer = copy.deepcopy(plan)
+        newer["programs"]["dust"]["version"] = "v7.7.7"
+        with self.assertRaises(SystemExit):
+            write.write(root, DEFINED, newer, {"macos": mac})
+        self.assertEqual(json.loads(file.read_text(encoding="utf-8")), before)
+        write.write(root, DEFINED, plan, {"macos": mac})
+        after = json.loads(file.read_text(encoding="utf-8"))
+        self.assertEqual(list(after["systems"]), list(write.SYSTEMS))
+        self.assertEqual(after["why"], [*self.plan["why"], "macOS was not measured"])
+        self.assertEqual(after["systems"].pop("macos")["taken"], mac["taken"])
+        self.assertEqual({**after, "why": before["why"]}, before, "the rest is as it was")
+        self.assertFalse((root / "archived").exists())
+        self.assertTrue((root / "result/time-macos-dark.svg").exists())
+        self.assertNotIn("no machine of GitHub's was to be had", (root / "README.md").read_text(encoding="utf-8"))
 
     def test_a_machine_that_broke_off_is_said(self):
         root = self.dir / "part"

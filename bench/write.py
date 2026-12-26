@@ -594,7 +594,8 @@ def page(root, result, defined, drawn, past, other):
     out += [
         "## How it is measured",
         "- **When**: once a day it is asked whether any of the programs has a new release, and right after a "
-        "release of Diskghost. Only then everything is measured, and all of it anew.\n"
+        "release of Diskghost. Only then everything is measured, and all of it anew. A system that GitHub had no "
+        "machine for is measured alone, once there is one, and put to the others of that result.\n"
         "- **Where**: on GitHub's own machines for Linux, Windows and macOS. They are small, shared and not the "
         "same each time: compare programs within one result, not numbers of two results.\n"
         "- **What**: folders made up by numbers, the same on every system and in every run. "
@@ -669,6 +670,8 @@ def write(root, defined, plan, raws):
     systems = {s: checked(raws[s], defined) for s in SYSTEMS if s in raws}
     if not systems:
         raise SystemExit("no machine has measured anything: nothing is written")
+    if plan.get("completes"):
+        return complete(root, defined, plan, systems)
     result = {
         "taken": min(one["taken"] for one in systems.values()),
         "why": plan["why"],
@@ -681,6 +684,24 @@ def write(root, defined, plan, raws):
     folder = root / "result"
     folder.mkdir()
     (folder / "result.json").write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8", newline="\n")
+    show(root, defined, result)
+    return result
+
+
+def complete(root, defined, plan, systems):
+    """The last result gets the systems it had no figures of. What it has stays, so it is
+    the same result still, and none for the archive."""
+    file = root / "result/result.json"
+    result = json.loads(file.read_text(encoding="utf-8"))
+    versions = {k: p["version"] for k, p in plan["programs"].items() if not k.endswith("-before")}
+    if (result["method"], result["versions"]) != (plan["method"], versions):
+        raise SystemExit("another result is there by now: nothing is written")
+    all_ = {**systems, **result["systems"]}
+    result["systems"] = {s: all_[s] for s in SYSTEMS if s in all_}
+    result["why"] += plan["why"]
+    shutil.rmtree(root / "result")
+    file.parent.mkdir()
+    file.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8", newline="\n")
     show(root, defined, result)
     return result
 
