@@ -10,18 +10,28 @@
 //!    full with BLAKE3, again in parallel per file (big files additionally
 //!    use several threads each, through a memory map).
 //!
+//! On a hard disk few files are read at once, in the order of their paths, and
+//! each from its start to its end: its head can only be in one place.
+//!
 //! A [`HashCache`] remembers identity and hashes by path, size and
 //! modification time, so searching the same place again reads only files
-//! that changed.
+//! that changed. It learns of each file as soon as that was read, and
+//! [`HashCache::saving_while`] writes it down while the search runs: one that is
+//! broken off, or dies with the program, leaves its work to the next.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rayon::prelude::*;
 
+use crate::bounds::NotEntered;
+use crate::disk::with_threads;
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::walk;
 use crate::{phase, DupGroup, Options, Progress};
@@ -46,6 +56,13 @@ const PARALLEL_HASH_MIN: u64 = 64 << 20;
 
 const CACHE_MAGIC: &[u8; 8] = b"DGHASH01";
 
+/// How often a running search writes down what it has learned - what a crash
+/// can cost at most (see [`HashCache::saving_while`]).
+pub const HASH_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A file half written this long ago is what a killed program left behind.
+const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
+
 /// What is known about one file's content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Known {
@@ -66,7 +83,17 @@ struct Known {
 /// [`HashCache::save`] / [`HashCache::load`].
 #[derive(Default)]
 pub struct HashCache {
-    entries: Mutex<HashMap<PathBuf, Known>>,
+    entries: Mutex<Entries>,
+    /// The state of `entries` last written. Held for as long as a saving takes,
+    /// so two never run at once; always taken before `entries`.
+    saved: Mutex<u64>,
+}
+
+#[derive(Default)]
+struct Entries {
+    files: HashMap<PathBuf, Known>,
+    /// Counts the changes made to `files` since it was loaded.
+    state: u64,
 }
 
 impl HashCache {
@@ -77,7 +104,7 @@ impl HashCache {
 
     /// Number of files the cache knows.
     pub fn len(&self) -> usize {
-        self.entries.lock().map_or(0, |e| e.len())
+        self.entries.lock().map_or(0, |e| e.files.len())
     }
 
     /// Whether the cache knows no file.
@@ -90,17 +117,35 @@ impl HashCache {
             return None; // no reliable time: always look at the file
         }
         let e = self.entries.lock().ok()?;
-        e.get(path)
+        e.files
+            .get(path)
             .filter(|k| k.size == size && k.modified == modified)
             .copied()
     }
 
-    /// Replace everything known below `root` with `fresh` — files that are
-    /// gone or changed drop out, entries elsewhere stay.
-    fn replace_under(&self, root: &Path, fresh: Vec<(PathBuf, Known)>) {
+    /// Remember what was read of one file.
+    fn learn(&self, path: &Path, known: Known) {
         if let Ok(mut e) = self.entries.lock() {
-            e.retain(|p, _| !p.starts_with(root));
-            e.extend(fresh);
+            if e.files.insert(path.to_path_buf(), known) != Some(known) {
+                e.state += 1;
+            }
+        }
+    }
+
+    /// Forget every file below `root` but those in `there` - the others are
+    /// gone or changed. Only for a search that has seen all of `root`; of what is
+    /// in the folders it left out it can say nothing.
+    fn keep_only(&self, root: &Path, there: &HashSet<&Path>, left_out: &[NotEntered]) {
+        if let Ok(mut e) = self.entries.lock() {
+            let before = e.files.len();
+            e.files.retain(|p, _| {
+                there.contains(p.as_path())
+                    || !p.starts_with(root)
+                    || left_out.iter().any(|n| p.starts_with(&n.path))
+            });
+            if e.files.len() != before {
+                e.state += 1;
+            }
         }
     }
 
@@ -110,7 +155,7 @@ impl HashCache {
         let cache = HashCache::new();
         if let Ok(map) = Self::read(path) {
             if let Ok(mut e) = cache.entries.lock() {
-                *e = map;
+                e.files = map;
             }
         }
         cache
@@ -158,14 +203,47 @@ impl HashCache {
         Ok(map)
     }
 
-    /// Write the cache (zstd-compressed), replacing `path` atomically.
+    /// Write the cache (zstd-compressed), replacing `path` in one step: at any
+    /// moment, a crash or a power cut included, the file is the old one or the
+    /// new one, whole.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let entries = self
-            .entries
-            .lock()
-            .map_err(|_| std::io::Error::other("hash cache poisoned"))?;
-        let mut raw = Vec::with_capacity(entries.len() * 96);
+        self.write(path, true).map(|_| ())
+    }
+
+    /// [`HashCache::save`], but only where something is new since the cache was
+    /// loaded or last saved, or no file is there. Says whether it wrote.
+    pub fn save_if_changed(&self, path: &Path) -> std::io::Result<bool> {
+        self.write(path, false)
+    }
+
+    /// Run `job`, and save the cache to `path` each time `every` has passed and
+    /// something is new. Ends with `job`. A saving that fails is tried again the
+    /// next time; the one the caller makes afterwards says what is wrong.
+    pub fn saving_while<T>(&self, path: &Path, every: Duration, job: impl FnOnce() -> T) -> T {
+        let (running, ended) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                // `running` goes with the job, also where that panics.
+                while ended.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                    let _ = self.save_if_changed(path);
+                }
+            });
+            let _running = running;
+            job()
+        })
+    }
+
+    fn write(&self, path: &Path, always: bool) -> std::io::Result<bool> {
+        let poisoned = || std::io::Error::other("hash cache poisoned");
+        let mut saved = self.saved.lock().map_err(|_| poisoned())?;
+        let entries = self.entries.lock().map_err(|_| poisoned())?;
+        let state = entries.state;
+        if !always && state == *saved && path.exists() {
+            return Ok(false);
+        }
+        let mut raw = Vec::with_capacity(entries.files.len() * 96);
         let named: Vec<(&str, &Known)> = entries
+            .files
             .iter()
             .filter_map(|(p, k)| Some((p.to_str()?, k)))
             .collect();
@@ -187,15 +265,64 @@ impl HashCache {
                 raw.extend_from_slice(&f);
             }
         }
+        // The search goes on while this is compressed and written.
         drop(entries);
         let mut out = CACHE_MAGIC.to_vec();
         out.extend(zstd::bulk::compress(&raw, 3)?);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        replace_file(path, &out)?;
+        *saved = state;
+        Ok(true)
+    }
+}
+
+/// Put `bytes` in the place of the file `path` in one step: written beside it
+/// under a name no other saving uses, brought to the disk, then renamed.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not a file name"))?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    sweep(dir, name);
+    let mut own = name.to_os_string();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    own.push(format!(".{}-{count}.tmp", std::process::id()));
+    let tmp = dir.join(own);
+    let done = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        // Without this the new name can be on the disk before what it names.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Remove what savings of `name` left in `dir` when their program was killed.
+fn sweep(dir: &Path, name: &OsStr) {
+    let ours = |found: &OsStr| {
+        let rest = found
+            .as_encoded_bytes()
+            .strip_prefix(name.as_encoded_bytes())
+            .and_then(|r| r.strip_prefix(b"."))
+            .and_then(|r| r.strip_suffix(b".tmp"));
+        rest.is_some_and(|r| {
+            r.contains(&b'-') && r.iter().all(|c| c.is_ascii_digit() || *c == b'-')
+        })
+    };
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = || e.metadata().ok()?.modified().ok()?.elapsed().ok();
+        if ours(&e.file_name()) && age().is_some_and(|a| a > LEFT_BEHIND) {
+            let _ = std::fs::remove_file(e.path());
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::File::create(&tmp)?.write_all(&out)?;
-        std::fs::rename(tmp, path)
     }
 }
 
@@ -204,6 +331,8 @@ struct Cand {
     path: PathBuf,
     size: u64,
     modified: u64,
+    /// A followed link leads to it; removing that would free nothing.
+    by_link: bool,
     known: Option<Known>,
 }
 
@@ -284,30 +413,75 @@ fn sample(c: &Cand) -> Option<Known> {
     })
 }
 
+/// How much of a file is hashed between two looks at whether to go on.
+const HASH_STEP: usize = 64 << 20;
+
 /// BLAKE3 of the whole file: memory-mapped (several threads for big files),
-/// streamed where mapping is not possible.
-fn full_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
+/// streamed where mapping is not possible. Nothing where the search is cancelled.
+/// `gentle`: always streamed, for a hard disk.
+fn full_hash(path: &Path, size: u64, gentle: bool, progress: &Progress) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    let mapped = if size >= PARALLEL_HASH_MIN {
-        h.update_mmap_rayon(path)
-    } else {
-        h.update_mmap(path)
-    };
-    if mapped.is_err() {
-        h = blake3::Hasher::new();
-        let mut f = std::fs::File::open(path).ok()?;
-        std::io::copy(&mut f, &mut h).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
+    if gentle {
+        return streamed(&mut f, h, progress);
     }
-    Some(*h.finalize().as_bytes())
+    // SAFETY: only read. Another program that changes the file meanwhile gets a
+    // wrong hash of it, as it would from any other way of reading; one that cuts
+    // it off is refused by Windows, and elsewhere ends this as blake3's own
+    // mapping would.
+    if let Ok(map) = unsafe { memmap2::Mmap::map(&f) } {
+        for part in map.chunks(HASH_STEP) {
+            if progress.cancelled() {
+                return None;
+            }
+            if size >= PARALLEL_HASH_MIN {
+                h.update_rayon(part);
+            } else {
+                h.update(part);
+            }
+        }
+        Some(*h.finalize().as_bytes())
+    } else {
+        streamed(&mut f, h, progress)
+    }
 }
 
-/// See the module docs. `cache` is read and updated.
+/// Read in pieces so big that a head going to and fro between two files spends
+/// its time reading.
+fn streamed(f: &mut std::fs::File, mut h: blake3::Hasher, progress: &Progress) -> Option<[u8; 32]> {
+    let mut part = vec![0u8; 8 << 20];
+    loop {
+        if progress.cancelled() {
+            return None;
+        }
+        match f.read(&mut part).ok()? {
+            0 => return Some(*h.finalize().as_bytes()),
+            n => h.update(&part[..n]),
+        };
+    }
+}
+
+/// See the module docs. `cache` is read, and learns each file as it is read: a
+/// search broken off leaves everything it knew and what this one added. Only one
+/// that ran to its end drops the files below `root` it no longer found.
 pub(crate) fn find(
     root: &Path,
     min_size: u64,
     opts: &Options,
     progress: &Progress,
     cache: &HashCache,
+) -> Vec<DupGroup> {
+    find_watched(root, min_size, opts, progress, cache, &|_| {})
+}
+
+/// [`find`], telling `read` of every file it has read from the disk.
+fn find_watched(
+    root: &Path,
+    min_size: u64,
+    opts: &Options,
+    progress: &Progress,
+    cache: &HashCache,
+    read: &(dyn Fn(&Path) + Sync),
 ) -> Vec<DupGroup> {
     // 1. Every file big enough; duplicates group by *logical* (content) size.
     // Trash folders hold what was just reclaimed: never duplicates to act on.
@@ -321,18 +495,26 @@ pub(crate) fn find(
         ..opts.clone()
     };
     let mut cands: Vec<Cand> = Vec::new();
+    let mut left_out = Vec::new();
     let _ = walk(root, opts, progress, |b| {
-        for (f, modified) in b.files.into_iter().zip(b.modified) {
+        left_out.extend(b.not_entered);
+        let known = b.known.into_iter().map(|k| k.is_some_and(|k| k.by_link));
+        for ((f, modified), by_link) in b.files.into_iter().zip(b.modified).zip(known) {
             if f.logical_size >= min_size && f.logical_size > 0 {
                 cands.push(Cand {
                     path: f.path,
                     size: f.logical_size,
                     modified,
+                    by_link,
                     known: None,
                 });
             }
         }
     });
+    left_out.sort_by(|a, b| a.path.cmp(&b.path));
+    if let Ok(mut n) = progress.not_entered.lock() {
+        n.clone_from(&left_out);
+    }
     if progress.cancelled() {
         return Vec::new();
     }
@@ -342,20 +524,33 @@ pub(crate) fn find(
     }
     cands.retain(|c| per_size[&c.size] > 1);
     drop(per_size);
+    // Not as the walk's threads came by: the same each time, and on a hard disk
+    // what is close by path is mostly close on the disk. A file's own names come
+    // before links to it: the first stands for all of them.
+    cands.sort_unstable_by(|a, b| (a.by_link, &a.path).cmp(&(b.by_link, &b.path)));
+    let threads = crate::disk::readers(opts.threads, root);
 
     // 2. Identity and both ends, file by file in parallel (cache first).
     let sample_bytes = cands.iter().map(|c| c.size.min(2 * SAMPLE)).sum();
     progress.enter(phase::SAMPLE, cands.len() as u64, sample_bytes);
-    cands.par_iter_mut().for_each(|c| {
+    let look = |c: &mut Cand| {
         if progress.cancelled() {
             return;
         }
-        c.known = cache.get(&c.path, c.size, c.modified).or_else(|| sample(c));
+        c.known = cache.get(&c.path, c.size, c.modified).or_else(|| {
+            let known = sample(c);
+            if let Some(k) = known {
+                cache.learn(&c.path, k);
+                read(&c.path);
+            }
+            known
+        });
         progress.files.fetch_add(1, Ordering::Relaxed);
         progress
             .bytes
             .fetch_add(c.size.min(2 * SAMPLE), Ordering::Relaxed);
-    });
+    };
+    with_threads(threads, || cands.par_iter_mut().for_each(look));
     if progress.cancelled() {
         return Vec::new();
     }
@@ -377,6 +572,7 @@ pub(crate) fn find(
         .flatten()
         .collect();
 
+    alike.sort_unstable();
     // 3. Whole-file hashes for whatever still looks alike, in parallel.
     let need: Vec<usize> = alike
         .iter()
@@ -385,40 +581,38 @@ pub(crate) fn find(
         .collect();
     let need_bytes = need.iter().map(|&i| cands[i].size).sum();
     progress.enter(phase::HASH, need.len() as u64, need_bytes);
-    let fulls: Vec<(usize, Option<[u8; 32]>)> = need
-        .par_iter()
-        .map(|&i| {
-            if progress.cancelled() {
-                return (i, None);
-            }
-            let c = &cands[i];
-            let h = full_hash(&c.path, c.size);
-            progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(c.size, Ordering::Relaxed);
-            (i, h)
-        })
-        .collect();
+    let hash = need.par_iter().map(|&i| {
+        if progress.cancelled() {
+            return (i, None);
+        }
+        let c = &cands[i];
+        let h = full_hash(&c.path, c.size, threads.is_some(), progress);
+        if let (Some(k), Some(_)) = (c.known, h) {
+            cache.learn(&c.path, Known { full: h, ..k });
+            read(&c.path);
+        }
+        progress.files.fetch_add(1, Ordering::Relaxed);
+        progress.bytes.fetch_add(c.size, Ordering::Relaxed);
+        (i, h)
+    });
+    let fulls: Vec<(usize, Option<[u8; 32]>)> = with_threads(threads, || hash.collect());
     for (i, h) in fulls {
         if let Some(k) = cands[i].known.as_mut() {
             k.full = h;
         }
     }
 
-    // Remember what was learned (also for files that turned out unique).
-    cache.replace_under(
-        root,
-        cands
-            .iter()
-            .filter(|c| !progress.cancelled() || c.known.is_some_and(|k| k.full.is_some()))
-            .filter_map(|c| Some((c.path.clone(), c.known?)))
-            .collect(),
-    );
     if progress.cancelled() {
         return Vec::new();
     }
+    let there = cands
+        .iter()
+        .filter(|c| c.known.is_some())
+        .map(|c| c.path.as_path())
+        .collect();
+    cache.keep_only(root, &there, &left_out);
 
     // Group by size and full hash.
-    alike.sort_unstable();
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for i in alike {
         let c = &cands[i];
@@ -449,6 +643,7 @@ pub(crate) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn tmpdir(label: &str) -> PathBuf {
         let mut d = std::env::temp_dir();
@@ -486,6 +681,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_has_one_hash_however_it_is_read() {
+        let d = tmpdir("gentle");
+        // Longer than one piece of either way.
+        let long: Vec<u8> = (0..70_000_000u32).map(|i| (i >> 7) as u8).collect();
+        write(&d.join("long.bin"), &long);
+        let p = Progress::default();
+        let size = long.len() as u64;
+        let want = Some(*blake3::hash(&long).as_bytes());
+        for gentle in [false, true] {
+            assert_eq!(full_hash(&d.join("long.bin"), size, gentle, &p), want);
+        }
+        p.cancel();
+        for gentle in [false, true] {
+            assert_eq!(full_hash(&d.join("long.bin"), size, gentle, &p), None);
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn the_recycle_bin_is_not_searched() {
         // A copy sent to the recycle bin must not reappear as a duplicate of
         // the file that was kept.
@@ -517,6 +731,187 @@ mod tests {
             &HashCache::new(),
         );
         assert_eq!(inside.len(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// `n` pairs of big files, alike within each pair.
+    fn pairs(d: &Path, n: u8) {
+        for i in 0..n {
+            write(&d.join(format!("a/{i}.bin")), &vec![i; 50_000]);
+            write(&d.join(format!("b/{i}.bin")), &vec![i; 50_000]);
+        }
+    }
+
+    /// A search told to stop after it read `reads` files, then a whole one:
+    /// how many files each of the two read.
+    fn broken_off_then_whole(d: &Path, cache: &HashCache, reads: usize) -> (usize, usize) {
+        let (stop, count) = (Progress::default(), AtomicUsize::new(0));
+        let g = find_watched(d, 1, &Options::default(), &stop, cache, &|_| {
+            if count.fetch_add(1, Ordering::SeqCst) + 1 == reads {
+                stop.cancel();
+            }
+        });
+        assert!(g.is_empty(), "a search broken off has no result");
+        let again = AtomicUsize::new(0);
+        let p = Progress::default();
+        let g = find_watched(d, 1, &Options::default(), &p, cache, &|_| {
+            again.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(g.len(), 6);
+        (count.into_inner(), again.into_inner())
+    }
+
+    #[test]
+    fn a_search_broken_off_keeps_what_it_read() {
+        let d = tmpdir("brokenoff");
+        pairs(&d, 6);
+        // 12 files, each read at both ends and then as a whole: 24 reads. The
+        // first one stops while it looks at the ends, the second while it
+        // reads whole files.
+        for reads in [5, 17] {
+            let cache = HashCache::new();
+            let (first, second) = broken_off_then_whole(&d, &cache, reads);
+            assert!(first >= reads, "{first} of {reads}");
+            assert_eq!(first + second, 24, "what was read is read again");
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_search_broken_off_forgets_nothing() {
+        let d = tmpdir("forgets");
+        pairs(&d, 6);
+        let cache = HashCache::new();
+        let whole = find(&d, 1, &Options::default(), &Progress::default(), &cache);
+        assert_eq!((whole.len(), cache.len()), (6, 12));
+        // One more pair, and a search that stops at the first file it reads.
+        write(&d.join("a/new.bin"), &[99; 50_000]);
+        write(&d.join("b/new.bin"), &[99; 50_000]);
+        let stop = Progress::default();
+        find_watched(&d, 1, &Options::default(), &stop, &cache, &|_| {
+            stop.cancel();
+        });
+        assert!(cache.len() > 12, "{} files known", cache.len());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_running_search_is_written_down() {
+        let d = tmpdir("written");
+        pairs(&d, 6);
+        let file = d.join("cache/hashes.bin");
+        let cache = HashCache::new();
+        // The search stands still after its 5th file until all five are on the
+        // disk - as good as killed there.
+        let count = AtomicUsize::new(0);
+        let on_disk = || {
+            (0..3000).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                HashCache::load(&file).len() >= 5
+            })
+        };
+        let stop = Progress::default();
+        cache.saving_while(&file, Duration::from_millis(20), || {
+            find_watched(&d, 1, &Options::default(), &stop, &cache, &|_| {
+                if count.fetch_add(1, Ordering::SeqCst) + 1 == 5 {
+                    assert!(on_disk(), "nothing written while the search ran");
+                    stop.cancel();
+                }
+            })
+        });
+        // What the file knows is not read again.
+        let known = HashCache::load(&file);
+        let again = AtomicUsize::new(0);
+        let p = Progress::default();
+        let g = find_watched(&d, 1, &Options::default(), &p, &known, &|_| {
+            again.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(g.len(), 6);
+        assert!(again.into_inner() <= 24 - 5);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn nothing_new_is_not_written() {
+        let d = tmpdir("nothingnew");
+        pairs(&d, 2);
+        let file = d.join("cache/hashes.bin");
+        let search = |cache: &HashCache| {
+            find(&d, 1, &Options::default(), &Progress::default(), cache);
+        };
+        let cache = HashCache::new();
+        search(&cache);
+        assert!(cache.save_if_changed(&file).unwrap());
+        assert!(!cache.save_if_changed(&file).unwrap());
+        search(&cache);
+        assert!(!cache.save_if_changed(&file).unwrap(), "the same again");
+        let loaded = HashCache::load(&file);
+        search(&loaded);
+        assert!(!loaded.save_if_changed(&file).unwrap(), "all of it known");
+        // A file gone is news, and so is a cache that is not there.
+        std::fs::remove_file(d.join("a/1.bin")).unwrap();
+        search(&loaded);
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.save_if_changed(&file).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        assert!(loaded.save_if_changed(&file).unwrap());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn savings_at_once_leave_a_whole_file() {
+        let d = tmpdir("atonce");
+        pairs(&d, 6);
+        let file = d.join("cache/hashes.bin");
+        // Two caches, as two programs have them, and two threads on each.
+        let caches = [HashCache::new(), HashCache::new()];
+        for c in &caches {
+            find(&d, 1, &Options::default(), &Progress::default(), c);
+        }
+        std::thread::scope(|s| {
+            for c in caches.iter().chain(&caches) {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        // Windows may refuse to replace a file another one is
+                        // replacing: then the older whole one stays.
+                        let _ = c.save(&file);
+                    }
+                });
+            }
+        });
+        assert_eq!(HashCache::load(&file).len(), 12);
+        let left = std::fs::read_dir(file.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "a file half written was left behind");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn what_a_killed_saving_left_is_swept() {
+        let d = tmpdir("swept");
+        let old = std::time::SystemTime::now() - 2 * LEFT_BEHIND;
+        let make = |name: &str, old_one: bool| {
+            let f = std::fs::File::create(d.join(name)).unwrap();
+            if old_one {
+                f.set_modified(old).unwrap();
+            }
+        };
+        make("hashes.bin.4711-0.tmp", true);
+        make("hashes.bin.4712-3.tmp", false); // another program, at it now
+        make("hashes.bin.mine.tmp", true);
+        make("other.bin.4711-0.tmp", true);
+        HashCache::new().save(&d.join("hashes.bin")).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let stay = [
+            "hashes.bin",
+            "hashes.bin.4712-3.tmp",
+            "hashes.bin.mine.tmp",
+            "other.bin.4711-0.tmp",
+        ];
+        assert_eq!(names, stay);
         std::fs::remove_dir_all(&d).ok();
     }
 

@@ -32,6 +32,11 @@ const I18N = {
     excludesNone: "No excludes", excludesOn: "excludes active",
     free: "free", of: "of", used: "used",
     kindFixed: "Local disk", kindRemovable: "Removable", kindNetwork: "Network drive", kindOther: "Volume",
+    noAnswer: "does not answer",
+    otherName: "another name of a file counted already (hard link)",
+    otherNames: (n) => `${n} further names, counted once`,
+    nameOnly: "a further name of a file (hard link), adds nothing here",
+    eachName: "One of the two scans is from before version 0.14 and counts a file with several names once for each. Both are compared that way, so the sizes here can be larger than those of the scan.",
     stQueued: "Queued", stRunning: "Scanning", stSearching: "Searching duplicates", stDone: "Done",
     stCancelled: "Cancelled — partial", stError: "Error", stLoading: "Loading",
     queuedPos: "Waiting in queue — position", queuedWhy: "Scans running at the same time:",
@@ -47,6 +52,7 @@ const I18N = {
     cancelledNotice: "This scan was cancelled — every number covers only the part that was walked.",
     depthNotice: "Max depth: deeper folders were not read. ≥ marks a lower bound, “not measured” a folder that was not read at all — and only a complete scan can be compared.",
     notMeasured: "not measured",
+    notEntered: (n, paths) => `Not measured, on a network or only mounted when used (${n}): ${paths}. To measure one, scan it on its own.`,
     kSize: "Size", kSizeOfUsed: "of the used space on", kSizeOfDisk: "of the disk",
     kFiles: "Files", kAvg: "avg", kPerFile: "per file",
     kFolders: "Folders", kDirect: "files directly in this folder",
@@ -122,8 +128,8 @@ const I18N = {
     phaseHash: "Checking whole contents (BLAKE3)",
     protSkipped: "Program & game files", protSkippedSub: "not searched — click to include them (searches again)",
     setEngine: "Scan engine", engineFast: "Fast — SSD / NVMe (default)", engineGentle: "Gentle — HDD / in the background",
-    engineFastD: "Lists many folders at once (2 threads per CPU core). Fastest on SSDs; on a spinning disk the head jumps around and it can get slower.",
-    engineGentleD: "3 threads. Best for spinning disks and network drives, and keeps the PC responsive while it scans — slower on SSDs.",
+    engineFastD: "Lists many folders at once (2 threads per CPU core), and only a few on a hard disk, whose head would jump around. The right one nearly always.",
+    engineGentleD: "3 threads on every drive. Good for network drives, and keeps the PC responsive while it scans — slower on SSDs.",
     setKeep: "Snapshots kept per folder", setKeepD: "Older ones are deleted automatically. About 8 bytes per file each.",
     setLook: "Window & language", setWin: "Window size at start", setLang: "Language",
     winAuto: "Auto (1440p if it fits, else maximized)", winMax: "Maximized", win1080: "1920 × 1080", win1440: "2560 × 1440", win4k: "3840 × 2160 (4K)",
@@ -143,6 +149,11 @@ const I18N = {
     excludesNone: "Keine Ausschlüsse", excludesOn: "Ausschlüsse aktiv",
     free: "frei", of: "von", used: "belegt",
     kindFixed: "Lokale Festplatte", kindRemovable: "Wechseldatenträger", kindNetwork: "Netzlaufwerk", kindOther: "Volume",
+    noAnswer: "antwortet nicht",
+    otherName: "ein weiterer Name einer schon gezählten Datei (Hardlink)",
+    otherNames: (n) => `${n} weitere Namen, einmal gezählt`,
+    nameOnly: "ein weiterer Name einer Datei (Hardlink), zählt hier nicht mit",
+    eachName: "Einer der beiden Scans stammt aus einer Version vor 0.14 und zählt eine Datei mit mehreren Namen für jeden davon. Beide werden so verglichen, die Größen hier können also über denen des Scans liegen.",
     stQueued: "Wartet", stRunning: "Scannt", stSearching: "Sucht Duplikate", stDone: "Fertig",
     stCancelled: "Abgebrochen — unvollständig", stError: "Fehler", stLoading: "Lädt",
     queuedPos: "Wartet in der Warteschlange — Position", queuedWhy: "Gleichzeitig laufende Scans:",
@@ -158,6 +169,7 @@ const I18N = {
     cancelledNotice: "Dieser Scan wurde abgebrochen — alle Zahlen decken nur den gescannten Teil ab.",
     depthNotice: "Max. Tiefe: Tiefere Ordner wurden nicht gelesen. ≥ markiert eine Untergrenze, „nicht gemessen“ einen Ordner, der gar nicht gelesen wurde — und vergleichen lässt sich nur ein vollständiger Scan.",
     notMeasured: "nicht gemessen",
+    notEntered: (n, paths) => `Nicht gemessen, im Netz oder erst bei Benutzung eingehängt (${n}): ${paths}. Zum Messen einzeln scannen.`,
     kSize: "Größe", kSizeOfUsed: "des belegten Platzes auf", kSizeOfDisk: "der Platte",
     kFiles: "Dateien", kAvg: "Ø", kPerFile: "pro Datei",
     kFolders: "Ordner", kDirect: "Dateien direkt in diesem Ordner",
@@ -231,8 +243,8 @@ const I18N = {
     phaseHash: "Ganze Inhalte prüfen (BLAKE3)",
     protSkipped: "Programm- & Spieldateien", protSkippedSub: "nicht durchsucht — klicken zum Einbeziehen (sucht neu)",
     setEngine: "Scan-Engine", engineFast: "Schnell — SSD / NVMe (Standard)", engineGentle: "Schonend — HDD / im Hintergrund",
-    engineFastD: "Liest viele Ordner gleichzeitig (2 Threads pro CPU-Kern). Am schnellsten auf SSDs; auf einer HDD springt der Lesekopf hin und her und es kann langsamer werden.",
-    engineGentleD: "3 Threads. Am besten für HDDs und Netzlaufwerke, und der PC bleibt beim Scannen flüssig — auf SSDs langsamer.",
+    engineFastD: "Listet viele Ordner gleichzeitig (2 Threads pro CPU-Kern), auf einer Festplatte nur wenige, weil deren Kopf sonst hin und her springt. Fast immer die richtige Wahl.",
+    engineGentleD: "3 Threads auf jedem Laufwerk. Gut für Netzlaufwerke, und der PC bleibt beim Scannen flüssig — auf SSDs langsamer.",
     setKeep: "Snapshots pro Ordner behalten", setKeepD: "Ältere werden automatisch gelöscht. Etwa 8 Byte pro Datei je Snapshot.",
     setLook: "Fenster & Sprache", setWin: "Fenstergröße beim Start", setLang: "Sprache",
     winAuto: "Auto (1440p wenn es passt, sonst maximiert)", winMax: "Maximiert", win1080: "1920 × 1080", win1440: "2560 × 1440", win4k: "3840 × 2160 (4K)",
@@ -513,12 +525,17 @@ const driveIcon = (k) => ({ removable: "🔌", network: "🌐" }[k] || "💽");
 
 function driveButton(d) {
   const used = d.total - d.free;
+  const silent = !d.total; // a drive that did not answer
   const name = d.label ? `${d.path.replace(/\\$/, "")} ${d.label}` : d.path;
   const btn = el("button", { type: "button", class: "drive", onclick: () => enqueue("scan", d.path) },
     el("span", { class: "dicon", text: driveIcon(d.kind) }),
     el("span", { class: "dname", text: name }),
-    el("span", { class: "dsub", text: `${human(d.free)} ${t("free")} ${t("of")} ${human(d.total)}` }),
-    el("span", { class: "meter" }, el("span", { class: used / d.total > 0.9 ? "hot" : "used", style: { width: `${(100 * used) / d.total}%` } })));
+    el("span", { class: "dsub", text: silent ? t("noAnswer") : `${human(d.free)} ${t("free")} ${t("of")} ${human(d.total)}` }),
+    silent ? null : el("span", { class: "meter" }, el("span", { class: used / d.total > 0.9 ? "hot" : "used", style: { width: `${(100 * used) / d.total}%` } })));
+  if (silent) {
+    tip(btn, () => [el("b", { text: name }), tipRow(kindLabel(d.kind), t("noAnswer"))]);
+    return btn;
+  }
   tip(btn, () => [el("b", { text: name }),
     tipRow(kindLabel(d.kind), d.fs || ""),
     tipRow(t("used"), `${human(used)} (${pct(used, d.total)})`),
@@ -614,7 +631,9 @@ async function runJob(j) {
       if (!j.partial) autoCompare(j);
       if (view.mft_fallback) status(`${t("mftFallback")}: ${view.mft_fallback}`, true);
     } else {
-      j.groups = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
+      const found = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
+      j.groups = found.groups;
+      j.notEntered = found.not_entered;
       j.elapsedMs = performance.now() - j.startedAt;
       j.keep = new Map();
       j.tagged = false;
@@ -959,6 +978,12 @@ function driveOf(path) {
     .sort((a, b) => b.path.length - a.path.length)[0] || null;
 }
 
+// Folders left out by intent (network drives), named; nothing where there are none.
+function notEnteredNote(all) {
+  const { count, paths } = notEnteredText(all);
+  return count ? el("div", { class: "notice calm", text: `ⓘ ${t("notEntered")(num(count), paths)}` }) : null;
+}
+
 function scanView(j) {
   const v = j.view;
   const diffMap = j.diff ? changesByPath(j.diff) : null;
@@ -976,7 +1001,8 @@ function scanView(j) {
     el("button", { type: "button", class: "small", onclick: () => rescan(j) }, `↻ ${t("rescan")}`));
   view.append(el("div", { class: "full", style: { display: "flex", flexDirection: "column", gap: "12px" } },
     head, v.cancelled ? el("div", { class: "notice", text: `⚠ ${t("cancelledNotice")}` })
-      : v.complete === false ? el("div", { class: "notice", text: `⚠ ${t("depthNotice")}` }) : null));
+      : cutByDepth(v) ? el("div", { class: "notice", text: `⚠ ${t("depthNotice")}` }) : null,
+    notEnteredNote(v.not_entered)));
 
   view.append(kpiRow(j, v));
 
@@ -1014,7 +1040,7 @@ function kpiRow(j, v) {
   row.append(kpi(t("kSize"), atLeast + human(v.total_size),
     used > 0 ? `${pct(v.total_size, used)} ${t("kSizeOfUsed")} ${d ? d.path : t("kSizeOfDisk")}` : null));
   row.append(kpi(t("kFiles"), atLeast + num(v.total_files),
-    v.total_files ? `${t("kAvg")} ${human(Math.round(v.total_size / v.total_files))} ${t("kPerFile")}` : null));
+    v.total_files ? `${t("kAvg")} ${human(Math.round(v.total_size / v.total_files))} ${t("kPerFile")}${v.other_names ? ` · ${t("otherNames")(num(v.other_names))}` : ""}` : null));
   row.append(kpi(t("kFolders"), atLeast + num(v.total_dirs), `${num(v.root_files_count)} ${t("kDirect")}`));
   const bigDir = v.children[0];
   if (bigDir) {
@@ -1321,10 +1347,10 @@ function filesTab(j, v, body, tools) {
       return el("div", { class: "vrow" },
         el("div", { style: { minWidth: "0" } },
           el("div", { class: "nm", style: { fontWeight: "600", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, text: baseName(x.path) }),
-          el("div", { class: "pth", style: { fontSize: "12px", color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, text: parentPath(x.path) || "" })),
+          el("div", { class: "pth", style: { fontSize: "12px", color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, text: `${parentPath(x.path) || ""}${x.counted === false ? ` · ${t("otherName")}` : ""}` })),
         el("span", {}, ext ? el("span", { class: "ext", text: `.${ext.toLowerCase()}` }) : null),
         el("span", { class: "num", text: human(x.size) }),
-        el("span", { class: "num", text: pct(x.size, v.total_size) }),
+        el("span", { class: "num", text: x.counted === false ? "—" : pct(x.size, v.total_size) }),
         delButton(x.path));
     });
   };
@@ -1476,14 +1502,16 @@ function renderChanges(d, box, j) {
   box.append(el("div", { class: "chead" },
     el("span", { class: `delta-big ${tint.cls}`, text: humanDelta(d.delta) }),
     el("span", { class: "muted", text: `${t("changes")} ${fmtDate(d.old_taken_at)}: ${human(d.old_size)} → ${human(d.new_size)}, ${d.files_delta >= 0 ? "+" : ""}${num(d.files_delta)} ${t("files")}` })));
+  const changedDelta = d.changed_files_delta - (d.changed_files_delta_again || 0);
   if (d.files_compared) {
     box.append(el("div", { class: "kpis", style: { margin: "10px 0" } },
-      kpi(t("newFiles"), num(d.new_files_count), `+${human(d.new_files_bytes)}`, {}, d.new_files_count ? "grow" : ""),
-      kpi(t("removedFiles"), num(d.removed_files_count), `-${human(d.removed_files_bytes)}`, {}, d.removed_files_count ? "shrink" : ""),
-      kpi(t("changedFiles"), num(d.changed_files_count), humanDelta(d.changed_files_delta), {}, deltaTint(d.changed_files_delta, 1).cls)));
+      kpi(t("newFiles"), num(d.new_files_count), `+${human(d.new_files_bytes - (d.new_files_bytes_again || 0))}`, {}, d.new_files_count ? "grow" : ""),
+      kpi(t("removedFiles"), num(d.removed_files_count), `-${human(d.removed_files_bytes - (d.removed_files_bytes_again || 0))}`, {}, d.removed_files_count ? "shrink" : ""),
+      kpi(t("changedFiles"), num(d.changed_files_count), humanDelta(changedDelta), {}, deltaTint(changedDelta, 1).cls)));
   } else {
     box.append(el("div", { class: "muted", text: t("oldSnapshotNoFiles") }));
   }
+  if (d.each_name_counted) box.append(el("div", { class: "muted", text: t("eachName") }));
   const unchanged = !d.grown.length && !d.shrunk.length && !d.added.length && !d.removed.length &&
     !d.new_files_count && !d.removed_files_count && !d.changed_files_count;
   if (unchanged) {
@@ -1496,7 +1524,7 @@ function renderChanges(d, box, j) {
     box.append(el("h3", { text: `${title}${more}`, style: { margin: "14px 0 6px" } }));
     box.append(el("table", { class: "table" }, el("tbody", {}, items.map(cols))));
   };
-  const nameCells = (x) => el("td", { class: "namecell" }, el("div", { class: "nm", text: baseName(x.path) }), el("div", { class: "pth", text: x.path }));
+  const nameCells = (x) => el("td", { class: "namecell" }, el("div", { class: "nm", text: baseName(x.path) }), el("div", { class: "pth", text: `${x.path}${x.counted === false ? ` · ${t("nameOnly")}` : ""}` }));
   const deltaRow = (clickable) => (x) => el("tr", { class: clickable ? "click" : "", onclick: clickable ? () => navigate(j, x.path) : null },
     el("td", { class: "num", style: { width: "120px" } }, el("span", { class: `delta ${x.delta > 0 ? "grow" : "shrink"}`, text: humanDelta(x.delta) })),
     nameCells(x),
@@ -1582,6 +1610,8 @@ function dupesView(j) {
     el("span", { class: "grow" }),
     el("button", { type: "button", class: "small", onclick: () => rescan(j) }, `↻ ${t("rescan")}`)));
   if (j.state === "cancelled") wrap.append(el("div", { class: "notice", text: `⚠ ${t("stCancelled")}` }));
+  const leftOut = notEnteredNote(j.notEntered);
+  if (leftOut) wrap.append(leftOut);
   if (!groups.length) {
     wrap.append(el("div", { class: "card" }, el("div", { class: "ok", style: { fontSize: "18px" }, text: t("noDupes") })));
     return wrap;
@@ -1755,7 +1785,7 @@ $("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.
 $("btn-browse").addEventListener("click", browse);
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-excludes").addEventListener("click", () => openSettings(true));
-$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
+$("btn-scan-all").addEventListener("click", () => drives.filter((d) => d.total).forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
 $("btn-drives-refresh").addEventListener("click", loadDrives);
 $("btn-clear-done").addEventListener("click", () => {
   for (const j of jobs.filter((x) => ["done", "cancelled", "error"].includes(x.state) && !x.loading)) closeJob(j);

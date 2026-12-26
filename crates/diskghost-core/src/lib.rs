@@ -22,18 +22,27 @@
 //! [`Options`] controls the walk: exclude globs, max depth, follow-symlinks.
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
+mod bounds;
+mod disk;
 mod du;
 mod dupes;
 mod find;
 #[cfg(windows)]
+mod listing;
+#[cfg(windows)]
 mod mft;
+mod mounts;
+mod names;
 mod snapshot;
 mod tree;
 mod walk;
 
+pub use bounds::{NotEntered, Reason};
+pub use disk::is_hard_disk;
 pub use du::{du, DuChild, DuPath, DuReport};
-pub use dupes::{HashCache, TRASH_DIRS};
+pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
+pub use mounts::{mounts, Mount};
 
 pub use snapshot::{
     diff, format_timestamp, DiffReport, DirDelta, FileDelta, Snapshot, SnapshotError,
@@ -41,9 +50,10 @@ pub use snapshot::{
 };
 pub use tree::ScanTree;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -60,13 +70,22 @@ pub struct Options {
     /// `node_modules` and `*.tmp` both work).
     pub exclude: Vec<String>,
     /// Threads listing directories (`None` = twice the CPU cores, which keeps
-    /// SSDs busy; a spinning disk is better served by 2-4).
+    /// SSDs busy, or three where the root is on a hard disk). A duplicate search
+    /// reads as many files at once on a hard disk (`None` = two) and takes all
+    /// cores everywhere else.
     pub threads: Option<usize>,
     /// Read the NTFS Master File Table instead of listing directories: a
     /// whole drive in seconds. Needs administrator rights and a local NTFS
     /// volume, and does not follow links; otherwise the directory walk is
     /// used. See [`ScanTree::engine`] for which one ran.
     pub mft: bool,
+    /// Go into network drives (and FUSE ones, which may be) that are mounted
+    /// below the root or reached by a followed link. By default such a folder is
+    /// named as [`NotEntered`] and not read. A root on a network drive is read
+    /// either way.
+    pub network: bool,
+    /// Stay on the file system of the root, as `du -x` does.
+    pub one_file_system: bool,
 }
 
 /// Live progress + cancellation shared with a running scan / duplicate search.
@@ -80,6 +99,7 @@ pub struct Progress {
     phase: Arc<AtomicU64>,
     total_files: Arc<AtomicU64>,
     total_bytes: Arc<AtomicU64>,
+    not_entered: Arc<Mutex<Vec<NotEntered>>>,
 }
 
 /// What a duplicate search is doing (see [`Progress::phase`]).
@@ -112,6 +132,13 @@ impl Progress {
     /// Bytes the current phase will read (0 while walking: unknown).
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes.load(Ordering::Relaxed)
+    }
+    /// The folders a duplicate search left out by intent (see
+    /// [`Options::network`]), by path. A scan says them in its report.
+    pub fn not_entered(&self) -> Vec<NotEntered> {
+        self.not_entered
+            .lock()
+            .map_or_else(|_| Vec::new(), |n| n.clone())
     }
     /// Set the counters from outside — for an operation that runs in another
     /// process and reports its progress back (the elevated MFT helper).
@@ -150,6 +177,11 @@ pub struct FileEntry {
     /// detection, where byte-identical files must group by content size
     /// regardless of how they are allocated on disk.
     pub logical_size: u64,
+    /// False for a further name of a file that counts under another one: a hard
+    /// link, or a followed link to it. Its sizes are the file's, but no total has
+    /// them a second time. Set in a scan's report; written only when false.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub counted: bool,
 }
 
 /// Aggregated size of a directory.
@@ -164,6 +196,11 @@ pub struct DirSize {
     /// only when false.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub complete: bool,
+    /// Why the folder itself was not read, where that was intent: it is on a
+    /// network drive, say. The folders above it are complete without it. Written
+    /// only where set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_measured: Option<Reason>,
 }
 
 fn yes() -> bool {
@@ -172,6 +209,10 @@ fn yes() -> bool {
 
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Bytes and file count of one file extension.
@@ -216,9 +257,16 @@ pub const SIZE_BUCKET_BOUNDS: [u64; 7] = [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub root: PathBuf,
+    /// The space of every file, each once however many names it has. The first
+    /// name by path is the one that counts, and its folder has the file.
     pub total_size: u64,
+    /// Files, each once.
     pub total_files: u64,
     pub total_dirs: u64,
+    /// Further names of files that count under another name: listed and found,
+    /// in no total. Written only where there are some.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_names: u64,
     /// Entries that could not be read (permissions, races) and were skipped.
     pub skipped: u64,
     /// Real sub-folders only, largest first.
@@ -238,9 +286,15 @@ pub struct ScanReport {
     pub cancelled: bool,
     /// False if some folder below was never read (depth limit, or a
     /// cancelled walk): every number above is then a lower bound. Written
-    /// only when false.
+    /// only when false. Folders in `not_entered` do not make it false: they are
+    /// no part of what was to be measured.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub complete: bool,
+    /// Folders that are there and were left out by intent, by path: network
+    /// drives (see [`Options::network`]) and, where asked for, other file
+    /// systems. No number above has anything of them. Written only where some are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_entered: Vec<NotEntered>,
 }
 
 /// A group of byte-identical files (hard links to the same physical file are
@@ -291,7 +345,8 @@ pub struct RemoveReport {
     pub files: u64,
     /// Directories removed (or that would be).
     pub dirs: u64,
-    /// Total bytes freed (or that would be).
+    /// Total bytes freed (or that would be). A file that keeps a name elsewhere
+    /// frees nothing.
     pub bytes: u64,
     pub errors: Vec<String>,
     pub dry_run: bool,
@@ -350,6 +405,12 @@ pub(crate) fn is_excluded(glob: &globset::GlobSet, root: &Path, path: &Path) -> 
 #[cfg(windows)]
 pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
     use std::os::windows::fs::MetadataExt;
+    size_by_attributes(meta.file_attributes(), meta.file_size(), path)
+}
+
+/// [`on_disk_size`] of a file whose attributes and length are known.
+#[cfg(windows)]
+pub(crate) fn size_by_attributes(attributes: u32, length: u64, path: &Path) -> u64 {
     // Only these attributes can make on-disk size diverge from the logical
     // length. For the overwhelmingly common normal file we skip the extra
     // syscall and use the length we already have, keeping the scan hot path
@@ -363,12 +424,12 @@ pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
     const WEIRD: u32 =
         SPARSE | REPARSE_POINT | COMPRESSED | OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS;
 
-    if meta.file_attributes() & WEIRD != 0 {
+    if attributes & WEIRD != 0 {
         if let Some(actual) = compressed_size(path) {
             return actual;
         }
     }
-    meta.file_size()
+    length
 }
 
 /// Actual allocated size via `GetCompressedFileSizeW`. Returns `None` on error
@@ -421,7 +482,8 @@ pub(crate) fn on_disk_size(meta: &std::fs::Metadata, _path: &Path) -> u64 {
     meta.len()
 }
 
-/// Walk `root` recursively and return every file with its size (default options).
+/// Walk `root` recursively and return every file with its size (default options),
+/// under each of its names.
 pub fn walk_files(root: &Path) -> Vec<FileEntry> {
     collect_files(root, &Options::default(), &Progress::default())
 }
@@ -483,8 +545,9 @@ pub fn find_duplicates_with_progress(
 }
 
 /// [`find_duplicates_with_progress`] that takes hashes from `cache` for files
-/// whose size and modification time are unchanged and records what it learns,
-/// so a repeated search only reads files that changed.
+/// whose size and modification time are unchanged and records what it learns
+/// while it goes, so a repeated search only reads files that changed, and one
+/// broken off is not lost. See [`HashCache::saving_while`] for a crash.
 pub fn find_duplicates_cached(
     root: &Path,
     min_size: u64,
@@ -561,7 +624,8 @@ pub fn reclaim(
 /// be removed. Permanent deletion unlinks files in parallel (rayon) for speed on
 /// large trees, then removes the now-empty directories deepest-first. Trash moves
 /// the whole path to the recycle bin in a single OS call (already fast, so it is
-/// not parallelised). Cancellation via [`Progress`] is honoured between files.
+/// not parallelised). A network drive mounted below is never emptied: it stays,
+/// and what holds it, and is said in the errors. Cancellation via [`Progress`] is honoured between files.
 pub fn remove_path(
     path: &Path,
     mode: RemoveMode,
@@ -586,19 +650,57 @@ pub fn remove_path(
             ..Progress::default()
         };
         dirs.push(path.to_path_buf());
+        let mut left_out = Vec::new();
+        // Of files that may have more names: size, names here, one of them.
+        let mut several: HashMap<names::Id, (u64, u64, usize)> = HashMap::new();
         let _ = walk::walk(path, &Options::default(), &listing, |b| {
-            for f in b.files {
-                bytes = bytes.saturating_add(f.size);
+            for (f, known) in b.files.into_iter().zip(b.known) {
+                match known {
+                    None => bytes = bytes.saturating_add(f.size),
+                    Some(k) => {
+                        let file = several.entry(k.id).or_insert((f.size, 0, files.len()));
+                        file.1 += 1;
+                    }
+                }
                 files.push(f.path);
             }
             dirs.extend(b.subdirs);
             // Links and junctions are removed as entries, never followed.
             files.extend(b.others);
+            left_out.extend(b.not_entered);
         });
+        // The space comes free with a file's last name.
+        let of = several.into_par_iter().map(|(_, (size, here, one))| {
+            let all = names_of(&files[one]).unwrap_or(1);
+            if all > here {
+                0
+            } else {
+                size
+            }
+        });
+        bytes = bytes.saturating_add(of.sum());
+        for n in &left_out {
+            errors.push(format!("{}: {}, left alone", n.path.display(), n.reason));
+        }
+        let left_out: HashSet<PathBuf> = left_out.into_iter().map(|n| n.path).collect();
+        dirs.retain(|d| !left_out.contains(d));
+        // In the bin it would be emptied with it.
+        if mode == RemoveMode::Trash && !left_out.is_empty() && !dry_run {
+            return RemoveReport {
+                root: path.to_path_buf(),
+                files: 0,
+                dirs: 0,
+                bytes: 0,
+                errors,
+                dry_run,
+            };
+        }
     } else {
         // A single file (or a symlink): remove just that entry.
         if let Ok(m) = &top {
-            bytes = on_disk_size(m, path);
+            if names_of(path).unwrap_or(1) < 2 {
+                bytes = on_disk_size(m, path);
+            }
         }
         files.push(path.to_path_buf());
     }
@@ -680,6 +782,21 @@ pub fn remove_path(
         errors,
         dry_run: false,
     }
+}
+
+/// How many names the file at `path` has; a link's own, not of what it leads to.
+#[cfg(unix)]
+fn names_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(std::fs::symlink_metadata(path).ok()?.nlink())
+}
+#[cfg(windows)]
+fn names_of(path: &Path) -> Option<u64> {
+    du::names_of(path)
+}
+#[cfg(not(any(unix, windows)))]
+fn names_of(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Format a byte count as a human-readable string, e.g. `1.5 GB`.
@@ -1009,6 +1126,26 @@ mod tests {
         assert_eq!(rep.dirs, 3); // root + a + a/b
         assert!(rep.errors.is_empty());
         assert!(d.exists()); // nothing was touched
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn removing_a_name_frees_what_has_no_other() {
+        let d = tmpdir("rmnames");
+        write(&d.join("a/1.bin"), &[1u8; 300_000]);
+        write(&d.join("b/own.bin"), &[1u8; 100_000]);
+        std::fs::hard_link(d.join("a/1.bin"), d.join("a/2.bin")).unwrap();
+        std::fs::hard_link(d.join("a/1.bin"), d.join("b/3.bin")).unwrap();
+        let frees = |p: &str| {
+            let p = d.join(p);
+            remove_path(&p, RemoveMode::Delete, true, &Progress::default()).bytes
+        };
+        // Below 100 KB more: on-disk sizes round up to the file system's blocks.
+        let about = |bytes: u64, size: u64| (size..size + 20_000).contains(&bytes);
+        assert_eq!((frees("a/1.bin"), frees("a")), (0, 0));
+        assert!(about(frees("b"), 100_000), "{}", frees("b"));
+        assert!(about(frees("b/own.bin"), 100_000));
+        assert!(about(frees(""), 400_000), "{}", frees(""));
         std::fs::remove_dir_all(&d).ok();
     }
 

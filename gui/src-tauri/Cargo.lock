@@ -645,11 +645,13 @@ dependencies = [
 
 [[package]]
 name = "diskghost-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "fs4",
  "globset",
+ "libc",
+ "memmap2",
  "rayon",
  "serde",
  "serde_json",
@@ -659,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "diskghost-gui"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "diskghost-core",
  "serde",

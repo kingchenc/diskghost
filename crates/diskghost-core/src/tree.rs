@@ -8,14 +8,18 @@
 //! would take. A node's totals (`size`, `file_count`, `dir_count`) always
 //! cover its entire subtree; the files sitting directly in a directory are kept
 //! on that node so any sub-folder can produce the same [`ScanReport`] a fresh
-//! scan of it would.
+//! scan of it would - but for files with several names: each file counts once in
+//! the whole tree, in the folder of its first name by path, so the folders always
+//! add up. Every other name is listed there with the file's size and a mark.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::snapshot::{ENTRY_DIR, ENTRY_FILE};
+use crate::bounds::{NotEntered, Reason};
+use crate::names::{Names, Place, Shared};
+use crate::snapshot::{cmp_key, key_of, reason_of, ENTRY_DIR, ENTRY_FILE};
 use crate::walk::{walk, Batch, Engine};
 use crate::{
     disk_space, DirSize, ExtStat, FileEntry, FileStats, Options, Progress, ScanReport, SizeBucket,
@@ -29,6 +33,8 @@ pub(crate) struct FileRec {
     logical_size: u64,
     /// Index into [`ScanTree::exts`].
     ext: u32,
+    /// Whether other names here are the same file, and which of them counts.
+    pub(crate) shared: Shared,
 }
 
 pub(crate) struct Node {
@@ -51,6 +57,8 @@ pub(crate) struct Node {
     /// Whether this directory and everything below it was read, so its totals
     /// are exact — set once the walk is done.
     complete: bool,
+    /// Why it was not read, where that was intent.
+    pub(crate) not_entered: Option<Reason>,
 }
 
 /// Byte order of two names — the order children and files are kept in.
@@ -71,6 +79,10 @@ pub struct ScanTree {
     /// Links, sockets, devices: seen by the directory walk, neither counted nor
     /// followed. The MFT and a snapshot do not say them.
     pub(crate) others: Vec<PathBuf>,
+    /// What was left out by intent, by path once the walk is done.
+    not_entered: Vec<NotEntered>,
+    /// The nodes that hold a name of a file with several, sorted by file.
+    names: Vec<(u32, u32)>,
     cancelled: bool,
     engine: Engine,
     /// Why the MFT was asked for but the directory walk ran.
@@ -86,7 +98,35 @@ struct Builder {
     /// batch can arrive before its parent's, so any missing ancestor is
     /// created on the spot and found here later.
     pending: HashMap<PathBuf, usize>,
+    /// Followed links to folders nothing came of yet, and where they lie.
+    links: HashMap<PathBuf, usize>,
+    /// The names of files that may have others.
+    names: Names,
     ext_ids: HashMap<Box<str>, u32>,
+}
+
+/// An empty tree to be filled.
+fn builder(root: &Path) -> Builder {
+    Builder {
+        tree: ScanTree {
+            root: root.to_path_buf(),
+            nodes: vec![Node::new(OsStr::new(""), None)],
+            exts: Vec::new(),
+            skipped: 0,
+            others: Vec::new(),
+            not_entered: Vec::new(),
+            names: Vec::new(),
+            cancelled: false,
+            engine: Engine::Walk,
+            mft_fallback: None,
+            disk_total: 0,
+            disk_free: 0,
+        },
+        pending: HashMap::new(),
+        links: HashMap::new(),
+        names: Names::default(),
+        ext_ids: HashMap::new(),
+    }
 }
 
 impl Builder {
@@ -107,7 +147,9 @@ impl Builder {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return 0;
         };
-        let parent = self.dir_id(parent);
+        // A link's folder comes after its parent, whose id it knows.
+        let linked = self.links.remove(path);
+        let parent = linked.unwrap_or_else(|| self.dir_id(parent));
         let id = self.push(parent, name);
         self.pending.insert(path.to_path_buf(), id);
         id
@@ -158,13 +200,26 @@ impl Builder {
             let cid = self.push(id, name);
             self.pending.insert(sub, cid);
         }
+        for n in &batch.not_entered {
+            // Nothing will come of it, so it waits for no batch.
+            if let Some(cid) = self.pending.remove(&n.path) {
+                self.tree.nodes[cid].not_entered = Some(n.reason);
+            }
+        }
+        self.tree.not_entered.extend(batch.not_entered);
+
+        self.links.extend(batch.links.into_iter().map(|l| (l, id)));
 
         let mut files = Vec::with_capacity(batch.files.len());
         let mut size = 0u64;
-        for f in batch.files {
+        let before = self.tree.nodes[id].files.len();
+        for (f, known) in batch.files.into_iter().zip(batch.known) {
             let Some(name) = f.path.file_name() else {
                 continue;
             };
+            if let Some(known) = known {
+                self.names.add(known, id, before + files.len());
+            }
             let ext = self.ext_id(name);
             size += f.size;
             files.push(FileRec {
@@ -172,6 +227,7 @@ impl Builder {
                 size: f.size,
                 logical_size: f.logical_size,
                 ext,
+                shared: Shared::default(),
             });
         }
         let node = &mut self.tree.nodes[id];
@@ -183,6 +239,12 @@ impl Builder {
 
     fn finish(mut self, cancelled: bool) -> ScanTree {
         let tree = &mut self.tree;
+        tree.others.extend(self.links.into_keys());
+        let mut file = 0;
+        self.names.several(|places| {
+            tree.count_once(file, places);
+            file += 1;
+        });
         tree.cancelled = cancelled;
         // A cancelled walk may have stopped inside any listing: nothing in
         // it is exact.
@@ -197,7 +259,7 @@ impl Builder {
                 node.size,
                 node.file_count,
                 node.dir_count + 1,
-                node.complete,
+                node.complete || node.not_entered.is_some(),
                 node.parent,
             );
             if let Some(p) = parent {
@@ -218,6 +280,7 @@ impl Builder {
                 .files
                 .sort_by(|a, b| cmp_name(&a.name, &b.name));
         }
+        tree.not_entered.sort_by(|a, b| a.path.cmp(&b.path));
         let (disk_total, disk_free) = disk_space(&tree.root);
         tree.disk_total = disk_total;
         tree.disk_free = disk_free;
@@ -273,11 +336,16 @@ impl Builder {
                         bytes = crate::compressed_size(&path).unwrap_or(bytes);
                     }
                     let ext = self.ext_id(e.name);
+                    if let Some(known) = e.known() {
+                        let place = self.tree.nodes[id].files.len();
+                        self.names.add(known, id, place);
+                    }
                     self.tree.nodes[id].files.push(FileRec {
                         name: e.name.as_os_str().into(),
                         size: bytes,
                         logical_size: e.logical,
                         ext,
+                        shared: Shared::default(),
                     });
                     size += bytes;
                     count += 1;
@@ -304,7 +372,10 @@ impl Builder {
             }
             let path = self.tree.path_of(id);
             self.pending.insert(path.clone(), id);
-            let _ = walk(&path, &local, progress, |b| self.add(b));
+            let _ = walk(&path, &local, progress, |mut b| {
+                crate::mft::numbered_as_here(&mut b);
+                self.add(b);
+            });
         }
         Ok(())
     }
@@ -321,7 +392,7 @@ fn fill(
     progress: &Progress,
 ) -> (Engine, Option<String>) {
     if opts.mft && opts.exclude.is_empty() && !opts.follow_symlinks {
-        let direct = crate::mft::Table::read(root, progress).and_then(|mut table| {
+        let direct = crate::mft::Table::read(root, opts.threads, progress).and_then(|mut table| {
             b.add_mft(&table, opts, progress)?;
             table.mark("build tree");
             Ok(())
@@ -363,6 +434,7 @@ impl Node {
             files: Vec::new(),
             listed: false,
             complete: false,
+            not_entered: None,
         }
     }
 }
@@ -371,27 +443,14 @@ impl ScanTree {
     /// Walk `root` (honouring `opts`, reporting to `progress`) and build the
     /// tree while the walk is still listing directories.
     pub fn build(root: &Path, opts: &Options, progress: &Progress) -> ScanTree {
-        let mut b = Builder {
-            tree: ScanTree {
-                root: root.to_path_buf(),
-                nodes: vec![Node::new(OsStr::new(""), None)],
-                exts: Vec::new(),
-                skipped: 0,
-                others: Vec::new(),
-                cancelled: false,
-                engine: Engine::Walk,
-                mft_fallback: None,
-                disk_total: 0,
-                disk_free: 0,
-            },
-            pending: HashMap::new(),
-            ext_ids: HashMap::new(),
-        };
+        let mut b = builder(root);
         let (engine, fallback) = fill(&mut b, root, opts, progress);
         b.tree.engine = engine;
         b.tree.mft_fallback = fallback;
         let started = std::time::Instant::now();
         let tree = b.finish(progress.cancelled());
+        // While it went on every name was shown; at the end, what counts.
+        progress.set_counts(tree.nodes[0].file_count, tree.nodes[0].size);
         if std::env::var_os("DISKGHOST_TRACE").is_some() {
             eprintln!(
                 "tree: finish {:.0} ms",
@@ -401,31 +460,16 @@ impl ScanTree {
         tree
     }
 
-    /// A tree from snapshot entries: (key, kind, size) in snapshot order,
+    /// A tree from snapshot entries: (key, kind, size, shared) in snapshot order,
     /// where a folder comes before everything inside it. Keys are paths
     /// relative to `root` with `/` between components; kinds are the
     /// snapshot's `ENTRY_*` values.
-    pub(crate) fn from_entries(root: &Path, entries: Vec<(Vec<u8>, u8, u64)>) -> ScanTree {
-        let mut b = Builder {
-            tree: ScanTree {
-                root: root.to_path_buf(),
-                nodes: vec![Node::new(OsStr::new(""), None)],
-                exts: Vec::new(),
-                skipped: 0,
-                others: Vec::new(),
-                cancelled: false,
-                engine: Engine::Walk,
-                mft_fallback: None,
-                disk_total: 0,
-                disk_free: 0,
-            },
-            pending: HashMap::new(),
-            ext_ids: HashMap::new(),
-        };
+    pub(crate) fn from_entries(root: &Path, entries: Vec<(Vec<u8>, u8, u64, Shared)>) -> ScanTree {
+        let mut b = builder(root);
         b.tree.nodes[0].listed = true;
         // Node ids of the folders on the path to the current entry.
         let mut stack: Vec<usize> = vec![0];
-        for (key, kind, size) in entries {
+        for (key, kind, size, shared) in entries {
             let depth = key.iter().filter(|&&c| c == b'/').count() + 1;
             let name_bytes = key.rsplit(|&c| c == b'/').next().unwrap_or(&[]);
             let name = std::ffi::OsString::from(String::from_utf8_lossy(name_bytes).into_owned());
@@ -436,21 +480,133 @@ impl ScanTree {
             if kind != ENTRY_FILE {
                 let id = b.push(parent, &name);
                 b.tree.nodes[id].listed = kind == ENTRY_DIR;
+                if let Some(reason) = reason_of(kind) {
+                    b.tree.nodes[id].not_entered = Some(reason);
+                    let path = b.tree.path_of(id);
+                    b.tree.not_entered.push(NotEntered { path, reason });
+                }
                 stack.push(id);
             } else {
                 let ext = b.ext_id(&name);
+                if let (Some(file), Ok(node)) = (shared.file(), u32::try_from(parent)) {
+                    b.tree.names.push((file, node));
+                }
                 let node = &mut b.tree.nodes[parent];
-                node.size += size;
-                node.file_count += 1;
+                if !shared.again() {
+                    node.size += size;
+                    node.file_count += 1;
+                }
                 node.files.push(FileRec {
                     name: name.into_boxed_os_str(),
                     size,
                     logical_size: size,
                     ext,
+                    shared,
                 });
             }
         }
+        b.tree.names.sort_unstable();
         b.finish(false)
+    }
+
+    /// Mark which of the names at `places` counts - all of them are the file
+    /// numbered `file` - and take the others out of their folders' own figures.
+    fn count_once(&mut self, file: u32, places: &[Place]) {
+        for p in places {
+            let shared = Shared::new(file, p.by_link(), true);
+            self.nodes[p.node as usize].files[p.file()].shared = shared;
+            self.names.push((file, p.node));
+        }
+        let mut all: Vec<(usize, usize)> =
+            places.iter().map(|p| (p.node as usize, p.file())).collect();
+        let first = self.first_name(&all);
+        // A name's listing can be older than what another name of the file says;
+        // then the file itself is asked.
+        #[cfg(windows)]
+        {
+            let sizes = |&(n, f): &(usize, usize)| {
+                let rec = &self.nodes[n].files[f];
+                (rec.size, rec.logical_size)
+            };
+            if all.iter().any(|at| sizes(at) != sizes(&all[0])) {
+                let path = self.path_of(all[first].0);
+                let path = path.join(&*self.nodes[all[first].0].files[all[first].1].name);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let size = crate::on_disk_size(&meta, &path);
+                    for &(n, f) in &all {
+                        let node = &mut self.nodes[n];
+                        node.size = node.size - node.files[f].size + size;
+                        node.files[f].size = size;
+                        node.files[f].logical_size = meta.len();
+                    }
+                }
+            }
+        }
+        let (node, at) = all.swap_remove(first);
+        let rec = &mut self.nodes[node].files[at];
+        rec.shared = rec.shared.counted(true);
+        for (node, at) in all {
+            let node = &mut self.nodes[node];
+            node.size -= node.files[at].size;
+            node.file_count -= 1;
+        }
+    }
+
+    /// Which of these names (node, place among its files) counts: the first by
+    /// path, one of the file itself before a link to it.
+    fn first_name(&self, names: &[(usize, usize)]) -> usize {
+        let key = |&(node, at): &(usize, usize)| {
+            let rec = &self.nodes[node].files[at];
+            let mut key = key_of(&self.root, &self.path_of(node)).unwrap_or_default();
+            if !key.is_empty() {
+                key.push(b'/');
+            }
+            key.extend_from_slice(rec.name.as_encoded_bytes());
+            (rec.shared.by_link(), key)
+        };
+        let keys = names.iter().map(key).enumerate();
+        let first = keys.min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then_with(|| cmp_key(&a.1, &b.1)));
+        first.map_or(0, |(i, _)| i)
+    }
+
+    /// The names left of file `file`, as (node, place among its files).
+    fn names_left(&self, file: u32) -> Vec<(usize, usize)> {
+        let from = self.names.partition_point(|n| n.0 < file);
+        let nodes: BTreeSet<usize> = self.names[from..]
+            .iter()
+            .take_while(|n| n.0 == file)
+            .map(|n| n.1 as usize)
+            .collect();
+        let mut left = Vec::new();
+        for node in nodes {
+            let files = self.nodes[node].files.iter().enumerate();
+            let same = files.filter(|(_, f)| f.shared.file() == Some(file));
+            left.extend(same.map(|(at, _)| (node, at)));
+        }
+        left
+    }
+
+    /// The name that counted is gone: the next one does. Where only links to the
+    /// file are left, it is gone itself, unless it was known by links alone.
+    fn count_next(&mut self, gone: Shared) {
+        let Some(file) = gone.file() else { return };
+        let left = self.names_left(file);
+        if left.is_empty() {
+            return;
+        }
+        let (node, at) = left[self.first_name(&left)];
+        let rec = &mut self.nodes[node].files[at];
+        if rec.shared.by_link() && !gone.by_link() {
+            return;
+        }
+        rec.shared = rec.shared.counted(true);
+        let size = rec.size;
+        let mut up = Some(node);
+        while let Some(n) = up {
+            self.nodes[n].size += size;
+            self.nodes[n].file_count += 1;
+            up = self.nodes[n].parent;
+        }
     }
 
     /// The directory this tree was built from.
@@ -524,9 +680,10 @@ impl ScanTree {
         }
     }
 
-    /// True if every directory was read: no depth limit cut the walk short
-    /// and it was not cancelled. Only then are the totals exact — and only
-    /// then is the tree worth a snapshot to compare against.
+    /// True if every directory that was to be read was: no depth limit cut the
+    /// walk short and it was not cancelled. Only then are the totals exact — and
+    /// only then is the tree worth a snapshot to compare against. A network drive
+    /// left out by intent ([`ScanReport::not_entered`]) is no gap in that.
     pub fn complete(&self) -> bool {
         self.nodes[0].complete
     }
@@ -550,7 +707,9 @@ impl ScanTree {
     }
 
     /// Report for `path` — the root or any directory below it — as if that
-    /// directory had been scanned on its own. `None` if it is not in the tree.
+    /// directory had been scanned on its own, except that a file which counts
+    /// under a name elsewhere in the tree does not count here. `None` if it is not
+    /// in the tree.
     pub fn report(&self, path: &Path, top_n: usize) -> Option<ScanReport> {
         Some(self.report_of(self.find(path)?, top_n))
     }
@@ -575,6 +734,7 @@ impl ScanTree {
                     size: n.size,
                     file_count: n.file_count,
                     complete: n.complete,
+                    not_measured: n.not_entered,
                 }
             })
             .collect()
@@ -606,7 +766,7 @@ impl ScanTree {
             })
             .collect();
         for i in self.subtree(id) {
-            for f in &self.nodes[i].files {
+            for f in self.nodes[i].files.iter().filter(|f| !f.shared.again()) {
                 let e = &mut by_ext[f.ext as usize];
                 e.0 += f.size;
                 e.1 += 1;
@@ -637,45 +797,66 @@ impl ScanTree {
         let base = self.path_of(id);
         let children = self.children_of(id, &base, top_n);
 
-        let root_files_size = node.files.iter().map(|f| f.size).sum();
-        let root_files_count = node.files.len() as u64;
+        let own = || node.files.iter().filter(|f| !f.shared.again());
+        let root_files_size = own().map(|f| f.size).sum();
+        let root_files_count = own().count() as u64;
+        // Few trees have any, and most reports need no count of them.
+        let other_names = if self.names.is_empty() {
+            0
+        } else {
+            let files = self.subtree(id).flat_map(|i| &self.nodes[i].files);
+            files.filter(|f| f.shared.again()).count() as u64
+        };
 
         // Biggest files anywhere below `id`: a min-heap holding the best
         // `top_n` seen so far, so the subtree is scanned once without
-        // collecting it.
-        let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> = BinaryHeap::new();
+        // collecting it. Of equal sizes a name that counts is better than one that
+        // does not, then the earlier one: they come in the order of their paths.
+        let mut heap: BinaryHeap<Reverse<(u64, bool, Reverse<usize>)>> = BinaryHeap::new();
+        let mut places: HashMap<usize, (usize, usize)> = HashMap::new();
         if top_n > 0 {
-            for i in self.subtree(id) {
-                for (j, f) in self.nodes[i].files.iter().enumerate() {
-                    if heap.len() < top_n {
-                        heap.push(Reverse((f.size, i, j)));
-                    } else if heap.peek().is_some_and(|Reverse(min)| f.size > min.0) {
-                        heap.pop();
-                        heap.push(Reverse((f.size, i, j)));
+            let mut nth = 0;
+            self.files_by_path(id, &mut |i, j, f| {
+                let this = (f.size, !f.shared.again());
+                if heap.len() >= top_n {
+                    match heap.peek() {
+                        Some(Reverse(least)) if this > (least.0, least.1) => {
+                            let out = heap.pop();
+                            out.map(|Reverse((.., Reverse(n)))| places.remove(&n));
+                        }
+                        _ => return,
                     }
                 }
-            }
+                heap.push(Reverse((this.0, this.1, Reverse(nth))));
+                places.insert(nth, (i, j));
+                nth += 1;
+            });
         }
-        let top: Vec<(u64, usize, usize)> = heap.into_iter().map(|Reverse(x)| x).collect();
-        let mut top_files: Vec<FileEntry> = top
-            .into_iter()
-            .map(|(_, i, j)| {
+        let mut top_files: Vec<FileEntry> = places
+            .into_values()
+            .map(|(i, j)| {
                 let f = &self.nodes[i].files[j];
                 FileEntry {
                     path: self.path_of(i).join(&*f.name),
                     size: f.size,
                     logical_size: f.logical_size,
+                    counted: !f.shared.again(),
                 }
             })
             .collect();
-        // Biggest first; equal sizes by path, so the list never reshuffles.
-        top_files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        // Biggest first; equal sizes in that same order, so the list never reshuffles.
+        top_files.sort_by(|a, b| {
+            let by_size = (b.size, b.counted).cmp(&(a.size, a.counted));
+            by_size.then_with(|| a.path.cmp(&b.path))
+        });
 
         ScanReport {
+            not_entered: self.not_entered(&base),
             root: base,
             total_size: node.size,
             total_files: node.file_count,
             total_dirs: node.dir_count,
+            other_names,
             skipped: self.skipped,
             children,
             root_files_size,
@@ -686,6 +867,39 @@ impl ScanTree {
             cancelled: self.cancelled,
             complete: node.complete,
         }
+    }
+
+    /// Every file at or below `id`, in the order of their paths, with its node and
+    /// its place there.
+    fn files_by_path(&self, id: usize, each: &mut dyn FnMut(usize, usize, &FileRec)) {
+        // (node, how many of its folders and of its files were passed)
+        let mut todo = vec![(id, 0, 0)];
+        while let Some((at, mut dirs, mut files)) = todo.pop() {
+            let node = &self.nodes[at];
+            loop {
+                let dir = node.children.get(dirs).copied();
+                let file = node.files.get(files);
+                let dir_first = match (dir, file) {
+                    (Some(d), Some(f)) => cmp_name(&self.nodes[d].name, &f.name).is_le(),
+                    (dir, _) => dir.is_some(),
+                };
+                if let Some(d) = dir.filter(|_| dir_first) {
+                    dirs += 1;
+                    todo.push((at, dirs, files));
+                    todo.push((d, 0, 0));
+                    break;
+                }
+                let Some(f) = file else { break };
+                each(at, files, f);
+                files += 1;
+            }
+        }
+    }
+
+    /// What was left out by intent at or below `base`.
+    pub(crate) fn not_entered(&self, base: &Path) -> Vec<NotEntered> {
+        let below = self.not_entered.iter().filter(|n| n.path.starts_with(base));
+        below.cloned().collect()
     }
 
     /// Every directory below the root with its subtree totals, sorted by path.
@@ -708,6 +922,7 @@ impl ScanTree {
                 size: n.size,
                 file_count: n.file_count,
                 complete: n.complete,
+                not_measured: n.not_entered,
             });
         }
         out
@@ -727,11 +942,18 @@ impl ScanTree {
             self.nodes[parent].children.retain(|&c| c != id);
             self.subtract(parent, size, files, dirs);
             self.recheck_complete(parent);
+            self.not_entered.retain(|n| !n.path.starts_with(path));
             // The subtree is unreachable now; give its memory back.
             let mut stack = vec![id];
+            let mut counted = Vec::new();
             while let Some(i) = stack.pop() {
-                self.nodes[i].files = Vec::new();
+                let files = std::mem::take(&mut self.nodes[i].files);
+                let shared = files.iter().map(|f| f.shared);
+                counted.extend(shared.filter(|s| s.file().is_some() && !s.again()));
                 stack.extend(std::mem::take(&mut self.nodes[i].children));
+            }
+            for gone in counted {
+                self.count_next(gone);
             }
             return true;
         }
@@ -746,7 +968,10 @@ impl ScanTree {
             return false;
         };
         let file = files.remove(pos);
-        self.subtract(pid, file.size, 1, 0);
+        if !file.shared.again() {
+            self.subtract(pid, file.size, 1, 0);
+            self.count_next(file.shared);
+        }
         true
     }
 
@@ -755,8 +980,9 @@ impl ScanTree {
     fn recheck_complete(&mut self, mut id: usize) {
         loop {
             let n = &self.nodes[id];
+            let whole = |c: &Node| c.complete || c.not_entered.is_some();
             let complete =
-                n.listed && !self.cancelled && n.children.iter().all(|&c| self.nodes[c].complete);
+                n.listed && !self.cancelled && n.children.iter().all(|&c| whole(&self.nodes[c]));
             self.nodes[id].complete = complete;
             match self.nodes[id].parent {
                 Some(p) => id = p,
@@ -1061,6 +1287,548 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// A folder with one file under several names, in this order of paths:
+    /// `a/big.bin`, `b/again.bin`, `b/x/third.bin`, and one of its own in `b`.
+    fn with_names(label: &str) -> (PathBuf, u64, u64) {
+        let d = tmpdir(label);
+        write(&d.join("a/big.bin"), &[7u8; 300_000]);
+        write(&d.join("b/own.txt"), &[7u8; 100_000]);
+        std::fs::create_dir_all(d.join("b/x")).unwrap();
+        std::fs::hard_link(d.join("a/big.bin"), d.join("b/again.bin")).unwrap();
+        std::fs::hard_link(d.join("a/big.bin"), d.join("b/x/third.bin")).unwrap();
+        let on_disk = |p: &str| {
+            let m = std::fs::metadata(d.join(p)).unwrap();
+            crate::on_disk_size(&m, &d.join(p))
+        };
+        let (big, own) = (on_disk("a/big.bin"), on_disk("b/own.txt"));
+        (d, big, own)
+    }
+
+    /// As before 0.14: every name counts, and none knows of the others.
+    fn count_each_name(tree: &mut ScanTree) {
+        for at in 0..tree.nodes.len() {
+            let again = tree.nodes[at].files.iter().filter(|f| f.shared.again());
+            let (size, files) = again.fold((0, 0), |(s, n), f| (s + f.size, n + 1));
+            for f in &mut tree.nodes[at].files {
+                f.shared = Shared::default();
+            }
+            let mut up = Some(at);
+            while let Some(n) = up {
+                tree.nodes[n].size += size;
+                tree.nodes[n].file_count += files;
+                up = tree.nodes[n].parent;
+            }
+        }
+        tree.names.clear();
+    }
+
+    fn scanned(d: &Path) -> ScanTree {
+        ScanTree::build(d, &Options::default(), &Progress::default())
+    }
+
+    #[test]
+    fn a_file_with_several_names_counts_once() {
+        let (d, big, own) = with_names("names");
+        // The threads come by in another order each time; the count does not.
+        for _ in 0..20 {
+            let p = Progress::default();
+            let tree = ScanTree::build(&d, &Options::default(), &p);
+            let r = tree.root_report(10);
+            assert_eq!((r.total_size, r.total_files), (big + own, 2));
+            assert_eq!(
+                (p.bytes(), p.files()),
+                (big + own, 2),
+                "what was shown live"
+            );
+            let figures = |c: &DirSize| (c.size, c.file_count);
+            assert_eq!(r.children[0].path, d.join("a"), "the first by path counts");
+            assert_eq!(figures(&r.children[0]), (big, 1));
+            assert_eq!(figures(&r.children[1]), (own, 1));
+            // Every name is there, and says which one counts.
+            let names: Vec<_> = r.top_files.iter().map(|f| (&f.path, f.counted)).collect();
+            let (a, b, c) = (
+                d.join("a/big.bin"),
+                d.join("b/again.bin"),
+                d.join("b/x/third.bin"),
+            );
+            let e = d.join("b/own.txt");
+            assert_eq!(names, [(&a, true), (&b, false), (&c, false), (&e, true)]);
+            for top in 1..4 {
+                let fewer = tree.root_report(top).top_files;
+                assert_eq!(fewer, r.top_files[..top], "the same, only shorter");
+            }
+            assert_eq!(r.other_names, 2);
+            // The types and the folder's own files alike.
+            let s = tree.file_stats(&d).unwrap();
+            assert_eq!(s.extensions.iter().map(|e| e.count).sum::<u64>(), 2);
+            assert_eq!(
+                s.size_buckets.iter().map(|b| b.size).sum::<u64>(),
+                big + own
+            );
+            let b = tree.report(&d.join("b"), 10).unwrap();
+            assert_eq!((b.root_files_size, b.root_files_count), (own, 1));
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The file table says which names are one record; what comes of it is what the
+    /// walk makes of the same folder.
+    #[cfg(windows)]
+    #[test]
+    fn the_file_table_counts_as_the_walk_does() {
+        let (d, big, own) = with_names("mft");
+        let walked = scanned(&d);
+        // `d` as a folder "r" of drive C, its records in no order.
+        let table = crate::mft::Table::of(&[
+            (40, true, &[(5, "r")], 0),
+            (44, true, &[(40, "a")], 0),
+            (41, true, &[(40, "b")], 0),
+            (50, true, &[(41, "x")], 0),
+            (
+                45,
+                false,
+                &[(50, "third.bin"), (41, "again.bin"), (44, "big.bin")],
+                big,
+            ),
+            (43, false, &[(41, "own.txt")], own),
+        ]);
+        let root = Path::new(r"C:\r");
+        let mut b = builder(root);
+        let p = Progress::default();
+        b.add_mft(&table, &Options::default(), &p).unwrap();
+        let tree = b.finish(false);
+        let shown = |t: &ScanTree, root: &Path| {
+            let r = t.root_report(9);
+            let below = |p: &Path| p.strip_prefix(root).unwrap().to_path_buf();
+            let files = r.top_files.iter();
+            let files: Vec<_> = files.map(|f| (below(&f.path), f.size, f.counted)).collect();
+            let dirs = r.children.iter();
+            let dirs: Vec<_> = dirs
+                .map(|c| (below(&c.path), c.size, c.file_count))
+                .collect();
+            (r.total_size, r.total_files, r.other_names, files, dirs)
+        };
+        assert_eq!(shown(&tree, root), shown(&walked, &d));
+        assert_eq!(tree.root_report(0).total_size, big + own);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_biggest_files_show_the_name_that_counts() {
+        // Read in this order, the counting name is the last to come, and among
+        // files of one size the first by path is.
+        let root = PathBuf::from("/r");
+        let file = |p: &str| FileEntry {
+            path: root.join(p),
+            size: 9,
+            logical_size: 9,
+            counted: true,
+        };
+        let known = |by_link| crate::names::Known {
+            id: (1, 7),
+            by_link,
+        };
+        let mut b = builder(&root);
+        b.add(Batch {
+            subdirs: ["z", "m", "a"].map(|d| root.join(d)).into(),
+            files: vec![file("n.bin")],
+            known: vec![None],
+            ..Batch::new(root.clone())
+        });
+        for (dir, name, known) in [
+            ("z", "z/3.bin", Some(known(false))),
+            ("m", "m/2.bin", Some(known(false))),
+            ("a", "a/1.bin", Some(known(true))),
+        ] {
+            b.add(Batch {
+                files: vec![file(name)],
+                known: vec![known],
+                ..Batch::new(root.join(dir))
+            });
+        }
+        let tree = b.finish(false);
+        let listed = |top| -> Vec<(PathBuf, bool)> {
+            let files = tree.root_report(top).top_files.into_iter();
+            files.map(|f| (f.path, f.counted)).collect()
+        };
+        let all = [
+            ("m/2.bin", true),
+            ("n.bin", true),
+            ("a/1.bin", false),
+            ("z/3.bin", false),
+        ];
+        let all = all.map(|(p, c)| (root.join(p), c));
+        for top in 1..=4 {
+            assert_eq!(listed(top), all[..top]);
+        }
+    }
+
+    #[test]
+    fn a_name_removed_leaves_the_file_to_the_next() {
+        let (d, big, own) = with_names("namegone");
+        let total = |t: &ScanTree| {
+            let r = t.root_report(0);
+            (r.total_size, r.total_files)
+        };
+        // Each time as a scan after it would have it.
+        let check = |t: &ScanTree| {
+            let new = scanned(&d);
+            assert_eq!(total(t), total(&new));
+            for dir in ["a", "b", "b/x"] {
+                let figures = |t: &ScanTree| {
+                    t.report(&d.join(dir), 9)
+                        .map(|r| (r.total_size, r.total_files, r.top_files))
+                };
+                assert_eq!(figures(t), figures(&new), "{dir}");
+            }
+        };
+        let mut tree = scanned(&d);
+        let mut remove = |path: &str, dir: bool| {
+            let p = d.join(path);
+            if dir {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else {
+                std::fs::remove_file(&p).unwrap();
+            }
+            assert!(tree.remove(&p));
+            check(&tree);
+            total(&tree)
+        };
+        // A further name, then the folder of the one that counts, then the last.
+        assert_eq!(remove("b/again.bin", false), (big + own, 2));
+        assert_eq!(remove("a", true), (big + own, 2));
+        assert_eq!(remove("b/x", true), (own, 1));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_folder_removed_with_two_names_leaves_the_third() {
+        let (d, big, own) = with_names("twogone");
+        let mut tree = scanned(&d);
+        std::fs::hard_link(d.join("a/big.bin"), d.join("c.bin")).unwrap();
+        let mut with_c = scanned(&d);
+        std::fs::remove_dir_all(d.join("b")).unwrap();
+        assert!(tree.remove(&d.join("b")) && with_c.remove(&d.join("b")));
+        assert_eq!(tree.root_report(0).total_size, big);
+        std::fs::remove_dir_all(d.join("a")).unwrap();
+        assert!(tree.remove(&d.join("a")) && with_c.remove(&d.join("a")));
+        assert_eq!(tree.root_report(0).total_size, 0);
+        let r = with_c.root_report(9);
+        assert_eq!((r.total_size, r.root_files_count), (big, 1));
+        assert!(r.top_files[0].counted && own > 0);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_link_counts_what_it_leads_to_once() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("followed");
+        let away = tmpdir("followed-away");
+        write(&d.join("z/real/big.bin"), &[7u8; 300_000]);
+        write(&away.join("dir/sub/far.bin"), &[7u8; 100_000]);
+        // Before what they lead to, by path: a folder, a file, the root itself.
+        symlink(d.join("z/real"), d.join("a-dir")).unwrap();
+        symlink(d.join("z/real/big.bin"), d.join("a-file.bin")).unwrap();
+        symlink(&d, d.join("a-root")).unwrap();
+        // Two ways to a folder outside, one of them to a part of it.
+        symlink(away.join("dir"), d.join("m-whole")).unwrap();
+        symlink(away.join("dir/sub"), d.join("k-part")).unwrap();
+        symlink(away.join("dir/sub/far.bin"), d.join("n-far.bin")).unwrap();
+        let opts = Options {
+            follow_symlinks: true,
+            ..Options::default()
+        };
+        let first = ScanTree::build(&d, &opts, &Progress::default());
+        let r = first.root_report(20);
+        assert_eq!(r.total_files, 2, "{:?}", r.top_files);
+        let folder = |n: &str| r.children.iter().find(|c| c.path == d.join(n));
+        let count = |n: &str| folder(n).map(|c| c.file_count);
+        // What is really there counts where it is; behind links the first counts.
+        assert_eq!((count("z"), count("a-dir")), (Some(1), None));
+        assert_eq!((count("k-part"), count("m-whole")), (Some(1), Some(0)));
+        assert_eq!((r.root_files_count, r.other_names), (0, 2));
+        for link in ["a-dir", "a-root", "m-whole/sub"] {
+            assert!(first.others.contains(&d.join(link)), "{link} is listed");
+        }
+        for _ in 0..20 {
+            let again = ScanTree::build(&d, &opts, &Progress::default());
+            assert_eq!(again.root_report(20).children, r.children);
+            assert_eq!(again.root_report(20).top_files, r.top_files);
+        }
+        // The file gone, a link to it counts nothing.
+        let mut tree = first;
+        assert!(tree.remove(&d.join("z")));
+        assert_eq!(tree.root_report(0).total_files, 1);
+        for d in [d, away] {
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_keeps_which_name_counts() {
+        let (d, big, own) = with_names("snapnames");
+        let tree = scanned(&d);
+        let file = d.join("kept.dgs");
+        crate::Snapshot::capture(&tree).save(&file).unwrap();
+        let snap = crate::Snapshot::load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((snap.total_size, snap.total_files), (big + own, 2));
+        let mut back = snap.to_tree().unwrap();
+        assert_eq!(back.root_report(9).children, tree.root_report(9).children);
+        let names = |t: &ScanTree| -> Vec<(PathBuf, bool)> {
+            let files = t.root_report(9).top_files.into_iter();
+            files.map(|f| (f.path, f.counted)).collect()
+        };
+        assert_eq!(names(&back), names(&tree));
+        // It still knows which names are one file.
+        assert!(back.remove(&d.join("a")));
+        assert_eq!(back.root_report(0).total_size, big + own);
+        // An unchanged folder has not changed.
+        let again = crate::Snapshot::capture(&scanned(&d));
+        assert!(crate::diff(&snap, &again, &d).unwrap().is_unchanged());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_snapshot_from_before_shows_no_change_by_the_counting() {
+        let (d, big, own) = with_names("before");
+        let new = crate::Snapshot::capture(&scanned(&d));
+        // As 0.13 wrote it: each name counted, no mark.
+        let old = {
+            let mut t = scanned(&d);
+            count_each_name(&mut t);
+            crate::Snapshot::capture(&t).without_names()
+        };
+        assert_eq!((old.total_size, old.total_files), (3 * big + own, 4));
+        for (a, b) in [(&old, &new), (&new, &old)] {
+            for at in ["", "a", "b", "b/x"] {
+                let at = if at.is_empty() { d.clone() } else { d.join(at) };
+                let r = crate::diff(a, b, &at).unwrap();
+                assert!(r.is_unchanged(), "{r:?}");
+                assert!(r.each_name_counted);
+            }
+            let r = crate::diff(a, b, &d).unwrap();
+            assert_eq!((r.old_size, r.new_size), (3 * big + own, 3 * big + own));
+        }
+        assert!(!crate::diff(&new, &new, &d).unwrap().each_name_counted);
+        // What did change is still seen, and nothing else.
+        std::fs::remove_file(d.join("b/again.bin")).unwrap();
+        write(&d.join("b/new.bin"), &[1u8; 50_000]);
+        let later = crate::Snapshot::capture(&scanned(&d));
+        let r = crate::diff(&old, &later, &d).unwrap();
+        assert_eq!((r.new_files_count, r.removed_files_count), (1, 1));
+        assert_eq!(r.changed_files_count, 0);
+        assert_eq!(r.removed_files_list[0].path, d.join("b/again.bin"));
+        // Of the new counting alone: that name is gone, and took no space with it.
+        let r = crate::diff(&new, &later, &d).unwrap();
+        assert_eq!((r.new_files_count, r.removed_files_count), (1, 1));
+        assert_eq!(
+            (r.removed_files_bytes, r.removed_files_bytes_again),
+            (big, big)
+        );
+        assert!(!r.removed_files_list[0].counted && r.new_files_list[0].counted);
+        assert_eq!(r.delta as u64, r.new_files_bytes);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The file lies where it lay, whatever other names it gets or loses.
+    #[test]
+    fn a_name_more_or_less_is_no_file_gone() {
+        let d = tmpdir("nameless");
+        write(&d.join("m/film.bin"), &[7u8; 300_000]);
+        write(&d.join("m/own.bin"), &[7u8; 50_000]);
+        std::fs::create_dir_all(d.join("z")).unwrap();
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        let take = || crate::Snapshot::capture(&scanned(&d));
+        let alone = take();
+        std::fs::hard_link(d.join("m/film.bin"), d.join("z/film2.bin")).unwrap();
+        let two = take();
+        // One that comes first by path, and counts from now on.
+        std::fs::hard_link(d.join("m/film.bin"), d.join("a/link.bin")).unwrap();
+        let three = take();
+        // The one that counted at first goes.
+        std::fs::remove_file(d.join("m/film.bin")).unwrap();
+        let moved = take();
+        let names = |list: &[crate::FileDelta]| -> Vec<(PathBuf, bool)> {
+            list.iter().map(|f| (f.path.clone(), f.counted)).collect()
+        };
+        let (film, film2, link) = ("m/film.bin", "z/film2.bin", "a/link.bin");
+        for (old, new, added, gone) in [
+            (&alone, &two, vec![film2], vec![]),
+            (&two, &three, vec![link], vec![]),
+            (&alone, &three, vec![link, film2], vec![]),
+            (&three, &moved, vec![], vec![film]),
+            (&two, &moved, vec![link], vec![film]),
+        ] {
+            for (old, new, added, gone) in [(old, new, &added, &gone), (new, old, &gone, &added)] {
+                for at in ["", "a", "m", "z"] {
+                    let at = if at.is_empty() { d.clone() } else { d.join(at) };
+                    let r = crate::diff(old, new, &at).unwrap();
+                    let said = format!("{added:?} {gone:?} at {}: {r:?}", at.display());
+                    // No space came or went, in no folder.
+                    assert_eq!((r.delta, r.files_delta), (0, 0), "{said}");
+                    assert!(r.grown.is_empty() && r.shrunk.is_empty(), "{said}");
+                    assert_eq!(r.changed_files_count, 0, "{said}");
+                    // The names alone, each where it is, and said to be only that.
+                    let here = |all: &[&str]| -> Vec<(PathBuf, bool)> {
+                        let all = all.iter().map(|p| d.join(p));
+                        all.filter(|p| p.starts_with(&at))
+                            .map(|p| (p, false))
+                            .collect()
+                    };
+                    assert_eq!(names(&r.new_files_list), here(added), "{said}");
+                    assert_eq!(names(&r.removed_files_list), here(gone), "{said}");
+                    assert_eq!(r.new_files_bytes, r.new_files_bytes_again, "{said}");
+                    assert_eq!(r.removed_files_bytes, r.removed_files_bytes_again, "{said}");
+                }
+            }
+        }
+        // The last names gone, the file is.
+        std::fs::remove_file(d.join("a/link.bin")).unwrap();
+        std::fs::remove_file(d.join("z/film2.bin")).unwrap();
+        let r = crate::diff(&moved, &take(), &d).unwrap();
+        assert_eq!(
+            names(&r.removed_files_list),
+            [(d.join(link), true), (d.join(film2), false)]
+        );
+        assert_eq!(
+            r.delta,
+            -((r.removed_files_bytes - r.removed_files_bytes_again) as i64)
+        );
+        assert_eq!(r.files_delta, -1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A file that grew did so once, however many names say so.
+    #[test]
+    fn a_file_with_several_names_grows_once() {
+        let d = tmpdir("grows");
+        write(&d.join("m/film.bin"), &[7u8; 300_000]);
+        write(&d.join("z/own.bin"), &[7u8; 50_000]);
+        std::fs::hard_link(d.join("m/film.bin"), d.join("z/film2.bin")).unwrap();
+        let take = || crate::Snapshot::capture(&scanned(&d));
+        let before = take();
+        write(&d.join("m/film.bin"), &[7u8; 700_000]);
+        write(&d.join("z/own.bin"), &[7u8; 150_000]);
+        let after = take();
+        // The same with one more name, first by path: compared where both have it.
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::hard_link(d.join("m/film.bin"), d.join("a/link.bin")).unwrap();
+        let linked = take();
+        for new in [&after, &linked] {
+            for (old, new) in [(&before, new), (new, &before)] {
+                for (at, names) in [("", 3), ("m", 1), ("z", 2)] {
+                    let at = if at.is_empty() { d.clone() } else { d.join(at) };
+                    let r = crate::diff(old, new, &at).unwrap();
+                    let said = format!("at {}: {r:?}", at.display());
+                    assert_eq!(r.changed_files_count, names, "{said}");
+                    for f in &r.changed_files_list {
+                        let only_a_name = f.path == d.join("z/film2.bin");
+                        assert_eq!(f.counted, !only_a_name, "{said}");
+                    }
+                    // What the files say is what the folder says.
+                    let once = r.changed_files_delta - r.changed_files_delta_again;
+                    assert_eq!(once, r.delta, "{said}");
+                    assert!(r.delta != 0, "{said}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_empty_snapshot_of_format_1_against_a_new_one() {
+        let (d, big, own) = with_names("format1");
+        let new = crate::Snapshot::capture(&scanned(&d));
+        let file = d.join("empty.json");
+        let root = serde_json::to_string(&d).unwrap();
+        let text = format!(
+            r#"{{"format":1,"taken_at":0,"root":{root},"total_size":0,"total_files":0,"total_dirs":0,"dirs":[]}}"#
+        );
+        std::fs::write(&file, text).unwrap();
+        let old = crate::Snapshot::load(&file).unwrap();
+        let r = crate::diff(&old, &new, &d).unwrap();
+        assert_eq!((r.old_size, r.old_files, r.files_compared), (0, 0, false));
+        // It has no file that could be counted one way or the other.
+        assert_eq!((r.new_size, r.new_files), (big + own, 2));
+        assert_eq!(r.added.len(), 2);
+        assert!(!r.each_name_counted && r.removed.is_empty() && r.shrunk.is_empty());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_folder_left_out_is_named_and_no_gap() {
+        // As the walk hands it over: a network drive in a folder of its own.
+        let root = PathBuf::from("/r");
+        let nas = root.join("mnt/nas");
+        let reason = Reason::Network;
+        let file = FileEntry {
+            path: root.join("a.bin"),
+            size: 5,
+            logical_size: 5,
+            counted: true,
+        };
+        let build = |entered: bool| {
+            let mut b = builder(&root);
+            b.add(Batch {
+                files: vec![file.clone()],
+                known: vec![None],
+                subdirs: vec![root.join("mnt")],
+                ..Batch::new(root.clone())
+            });
+            let not_entered = NotEntered {
+                path: nas.clone(),
+                reason,
+            };
+            b.add(Batch {
+                subdirs: vec![nas.clone()],
+                not_entered: if entered { vec![] } else { vec![not_entered] },
+                ..Batch::new(root.join("mnt"))
+            });
+            if entered {
+                b.add(Batch {
+                    files: vec![FileEntry {
+                        path: nas.join("big.iso"),
+                        size: 1000,
+                        logical_size: 1000,
+                        counted: true,
+                    }],
+                    known: vec![None],
+                    ..Batch::new(nas.clone())
+                });
+            }
+            b.finish(false)
+        };
+        let mut tree = build(false);
+        let snap = crate::Snapshot::capture(&tree);
+        let back = snap.to_tree().unwrap();
+        for t in [&tree, &back] {
+            let r = t.root_report(10);
+            assert!(r.complete && t.complete(), "it is no gap in the scan");
+            assert_eq!((r.total_size, r.total_dirs), (5, 2));
+            assert_eq!(r.not_entered.len(), 1);
+            let mnt = t.report(&root.join("mnt"), 10).unwrap();
+            let shown = &mnt.children[0];
+            assert!(!shown.complete, "never shown as empty");
+            assert_eq!(shown.not_measured, Some(reason));
+            assert_eq!(mnt.not_entered[0].path, nas);
+        }
+
+        // Against a scan that did go in: the drive is left out of both.
+        let old = crate::Snapshot::capture(&build(true));
+        for (a, b) in [(&old, &snap), (&snap, &old), (&snap, &snap)] {
+            for at in [&root, &root.join("mnt")] {
+                let d = crate::diff(a, b, at).unwrap();
+                assert!(d.is_unchanged(), "{d:?}");
+                assert_eq!(d.old_size, if *at == root { 5 } else { 0 });
+            }
+        }
+
+        assert!(tree.remove(&root.join("mnt")));
+        assert!(tree.complete() && tree.root_report(1).not_entered.is_empty());
+    }
+
     #[test]
     fn cancelled_walk_is_flagged() {
         let d = tmpdir("cancel");
@@ -1095,29 +1863,15 @@ mod tests {
                     path: PathBuf::from(p),
                     size,
                     logical_size: size,
+                    counted: true,
                 })
                 .collect(),
             modified: vec![0; files.len()],
+            known: vec![None; files.len()],
             subdirs: subdirs.iter().map(PathBuf::from).collect(),
-            others: Vec::new(),
-            skipped: 0,
+            ..Batch::new(PathBuf::new())
         };
-        let mut b = Builder {
-            tree: ScanTree {
-                root: root.clone(),
-                nodes: vec![Node::new(OsStr::new(""), None)],
-                exts: Vec::new(),
-                skipped: 0,
-                others: Vec::new(),
-                cancelled: false,
-                engine: Engine::Walk,
-                mft_fallback: None,
-                disk_total: 0,
-                disk_free: 0,
-            },
-            pending: HashMap::new(),
-            ext_ids: HashMap::new(),
-        };
+        let mut b = builder(&root);
         b.add(batch("/r/p/q", &[], &[("/r/p/q/a.TXT", 5)]));
         b.add(batch("/r", &["/r/p", "/r/z"], &[("/r/top.bin", 1)]));
         b.add(batch("/r/p", &["/r/p/q"], &[("/r/p/b.txt", 2)]));

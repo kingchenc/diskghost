@@ -8,11 +8,13 @@
 //! for finding, not for telling two files apart.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bounds::NotEntered;
+use crate::names::Shared;
 use crate::snapshot::{key_of, path_of_key, Cursor};
 use crate::{build_globset, is_excluded, ScanTree, Snapshot, SnapshotError};
 
@@ -55,9 +57,10 @@ pub enum Kind {
 pub struct Hit {
     pub path: PathBuf,
     pub kind: Kind,
-    /// A file's size, or everything below a folder.
+    /// A file's size, or everything below a folder as the scan counts it: a file
+    /// with several names once, where its first one is.
     pub size: u64,
-    /// Files below a folder; not set for a file.
+    /// Files below a folder, counted the same way; not set for a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_count: Option<u64>,
 }
@@ -74,8 +77,13 @@ pub struct FindReport {
     /// How many files and folders match — all of them, however many are listed.
     pub files: u64,
     pub dirs: u64,
-    /// Size of all matching files together.
+    /// Size of all matching files together, one with several matching names once
+    /// for each of them.
     pub file_bytes: u64,
+    /// How much of `file_bytes` is there again: further names of files counted
+    /// already. Written only where there are some.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub file_bytes_again: u64,
     /// The largest hits first.
     pub hits: Vec<Hit>,
     /// Hits that are counted above but not listed.
@@ -93,6 +101,11 @@ pub struct FindReport {
     /// `false` where some folder was never read, so more may match.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub complete: bool,
+    /// Folders left out by intent, by path: network drives below the searched one
+    /// ([`crate::Options::network`]). Nothing in them was searched. Written only
+    /// where some are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_entered: Vec<NotEntered>,
 }
 
 fn yes() -> bool {
@@ -102,6 +115,11 @@ fn yes() -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde asks for
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Why a search cannot run.
@@ -392,6 +410,9 @@ struct Search<'a> {
     files: u64,
     dirs: u64,
     bytes: u64,
+    /// The files with several names that matched, and what the further ones add.
+    shared: HashSet<u32>,
+    bytes_again: u64,
     listed: BinaryHeap<Listed>,
 }
 
@@ -407,6 +428,8 @@ impl<'a> Search<'a> {
             files: 0,
             dirs: 0,
             bytes: 0,
+            shared: HashSet::new(),
+            bytes_again: 0,
             listed: BinaryHeap::new(),
         })
     }
@@ -419,7 +442,7 @@ impl<'a> Search<'a> {
                 || !is_excluded(&self.exclude, self.scan_root, &path_of_key(self.root, key)))
     }
 
-    fn see(&mut self, key: &[u8], dir: bool, size: u64, files: u64) {
+    fn see(&mut self, key: &[u8], dir: bool, size: u64, files: u64, shared: Shared) {
         let wanted = match self.q.only {
             Some(Kind::File) => !dir,
             Some(Kind::Dir) => dir,
@@ -433,6 +456,9 @@ impl<'a> Search<'a> {
         } else {
             self.files += 1;
             self.bytes += size;
+            if shared.file().is_some_and(|f| !self.shared.insert(f)) {
+                self.bytes_again += size;
+            }
         }
         if self.listed.len() >= self.q.top {
             match self.listed.peek() {
@@ -468,11 +494,13 @@ impl<'a> Search<'a> {
             files: self.files,
             dirs: self.dirs,
             file_bytes: self.bytes,
+            file_bytes_again: self.bytes_again,
             hits,
             not_listed,
             links: Vec::new(),
             files_searched,
             complete,
+            not_entered: Vec::new(),
         }
     }
 }
@@ -493,7 +521,7 @@ impl ScanTree {
                     key.push(b'/');
                 }
                 key.extend_from_slice(node.name.as_encoded_bytes());
-                search.see(&key, true, node.size, node.file_count);
+                search.see(&key, true, node.size, node.file_count, Shared::default());
             }
             let own = key.len();
             for f in &node.files {
@@ -501,7 +529,7 @@ impl ScanTree {
                     key.push(b'/');
                 }
                 key.extend_from_slice(f.name.as_encoded_bytes());
-                search.see(&key, false, f.size, 0);
+                search.see(&key, false, f.size, 0, f.shared);
                 key.truncate(own);
             }
             // The last one pushed is read next, so what stands before `own` in the
@@ -522,6 +550,7 @@ impl ScanTree {
         }
         let mut found = search.finish(None, true, self.complete());
         found.links = links;
+        found.not_entered = self.not_entered(self.root());
         Ok(found)
     }
 }
@@ -539,11 +568,14 @@ impl Snapshot {
         c.advance()?;
         while !c.done {
             if below.is_empty() {
-                search.see(&c.key, c.dir, c.size, c.files);
+                search.see(&c.key, c.dir, c.size, c.files, c.shared);
             } else if c.key.starts_with(&below) {
                 match c.key.get(below.len()) {
                     None if c.dir => seen = true,
-                    Some(b'/') => search.see(&c.key[below.len() + 1..], c.dir, c.size, c.files),
+                    Some(b'/') => {
+                        let key = &c.key[below.len() + 1..];
+                        search.see(key, c.dir, c.size, c.files, c.shared);
+                    }
                     _ => {}
                 }
             }
@@ -552,7 +584,10 @@ impl Snapshot {
         if !seen {
             return Err(missing());
         }
-        Ok(search.finish(Some(self.taken_at), self.has_files, self.complete))
+        let mut found = search.finish(Some(self.taken_at), self.has_files, self.complete);
+        found.not_entered = self.not_entered()?;
+        found.not_entered.retain(|n| n.path.starts_with(at));
+        Ok(found)
     }
 }
 
@@ -610,6 +645,44 @@ mod tests {
         assert!(kept.taken_at.take().unwrap() > 1_600_000_000);
         assert_eq!(live, kept, "{:?}", q.pattern);
         live
+    }
+
+    /// Other programs read these three: a change of what they mean is one for them.
+    #[test]
+    fn what_a_search_says_of_files_with_several_names() {
+        let d = tmpdir("several");
+        write(&d.join("a/film.mkv"), 300_000);
+        write(&d.join("b/own.mkv"), 100_000);
+        std::fs::hard_link(d.join("a/film.mkv"), d.join("b/film-again.mkv")).unwrap();
+        let t = tree(&d);
+        let size = |p: &str| {
+            let r = t.root_report(9);
+            let of = |f: &&crate::FileEntry| f.path == d.join(p);
+            r.top_files.iter().find(of).unwrap().size
+        };
+        let (film, own) = (size("a/film.mkv"), size("b/own.mkv"));
+        // Every name is found, each with the file's size, and all are summed.
+        let r = both(&d, &query("*.mkv"));
+        assert_eq!((r.files, r.file_bytes), (3, 2 * film + own));
+        assert_eq!(r.file_bytes_again, film);
+        assert_eq!(r.hits.iter().filter(|h| h.size == film).count(), 2);
+        // A further name alone is there for the first time.
+        let r = both(&d, &query("again"));
+        assert_eq!((r.files, r.file_bytes, r.file_bytes_again), (1, film, 0));
+        assert!(serde_json::to_value(&r)
+            .unwrap()
+            .get("file_bytes_again")
+            .is_none());
+        // A folder has what the scan says it has.
+        let r = both(&d, &query("b"));
+        let scan = t.report(&d.join("b"), 1).unwrap();
+        let hit = r.hits.iter().find(|h| h.kind == Kind::Dir).unwrap();
+        assert_eq!((hit.size, hit.file_count), (own, Some(1)));
+        assert_eq!(
+            (hit.size, hit.file_count),
+            (scan.total_size, Some(scan.total_files))
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

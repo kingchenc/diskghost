@@ -10,7 +10,7 @@
 //!
 //! What is counted matches the walk: the unnamed data stream of each file
 //! (logical size, or the allocated size for sparse / compressed / cloud files),
-//! one entry per hard link, symbolic links and junctions skipped, NTFS
+//! one entry per hard link (and which are one file), symbolic links and junctions skipped, NTFS
 //! metafiles (`$MFT`, `$Extend`, …) left out.
 
 use std::ffi::OsString;
@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 
 use rayon::prelude::*;
 
+use crate::names::Known;
 use crate::walk::Batch;
 use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
 
@@ -237,6 +238,9 @@ struct Rec {
     is_dir: bool,
     /// (parent record, name) per non-DOS file name — several for hard links.
     names: Vec<(u64, OsString)>,
+    /// The short aliases (8.3) of those, only where this record has no other
+    /// name: the long one can stand in another record of the same file.
+    short: Vec<(u64, OsString)>,
     attributes: u32,
     modified: u64,
     /// A symbolic link, junction or other name surrogate: never followed.
@@ -322,7 +326,7 @@ fn parse(index: u64, rec: &[u8]) -> Option<Rec> {
         }
     }
     if r.names.is_empty() {
-        r.names = dos_names; // a name that only exists in 8.3 form
+        r.short = dos_names;
     }
     Some(r)
 }
@@ -384,6 +388,7 @@ const HANDLES: usize = 4;
 /// indexed by record number.
 fn read_table(
     root: &Path,
+    threads: Option<usize>,
     progress: &Progress,
     trace: &mut Trace,
 ) -> Result<Vec<Option<Node>>, MftError> {
@@ -452,7 +457,7 @@ fn read_table(
     trace.mark("boot sector + other handles");
 
     let record = g.record as usize;
-    let parsed: Vec<Vec<(u64, Rec)>> = chunks
+    let chunk = chunks
         .par_iter()
         .enumerate()
         .map(|(c, &(off, n, first_no))| {
@@ -485,15 +490,28 @@ fn read_table(
             // Records are not files: progress counts files once the tree is
             // built from them.
             Ok(out)
-        })
-        .collect::<Result<_, std::io::Error>>()?;
+        });
+    let threads = crate::disk::readers(threads, root);
+    let parsed: Vec<Vec<(u64, Rec)>> =
+        crate::disk::with_threads(threads, || chunk.collect::<Result<_, std::io::Error>>())?;
     trace.mark(&format!("read + parse {} MB", table_size >> 20));
 
-    // Merge extension records into their base records.
+    let nodes = merge(parsed.into_iter().flatten(), record_no as usize);
+    trace.mark("merge records");
+    Ok(nodes)
+}
+
+/// One node for each file and folder, by record number, from the records - several
+/// where one was too small for all of its names or pieces.
+fn merge(records: impl Iterator<Item = (u64, Rec)>, count: usize) -> Vec<Option<Node>> {
     let mut nodes: Vec<Option<Node>> = Vec::new();
-    nodes.resize_with(record_no as usize, || None);
+    nodes.resize_with(count, || None);
     let mut extensions = Vec::new();
-    for (index, r) in parsed.into_iter().flatten() {
+    let mut short = Vec::new();
+    for (index, mut r) in records {
+        if !r.short.is_empty() {
+            short.push((r.base, std::mem::take(&mut r.short)));
+        }
         if r.base != index {
             extensions.push(r);
             continue;
@@ -520,8 +538,15 @@ fn read_table(
             n.cloud |= r.reparse && !r.surrogate;
         }
     }
-    trace.mark("merge records");
-    Ok(nodes)
+    // A short name is one of its own only where no record has a long one.
+    for (base, names) in short {
+        if let Some(Some(n)) = nodes.get_mut(base as usize) {
+            if n.names.is_empty() {
+                n.names = names;
+            }
+        }
+    }
+    nodes
 }
 
 /// (on-disk, logical) size like the walk reports it: the logical length,
@@ -562,13 +587,69 @@ pub(crate) struct Entry<'a> {
     pub(crate) size: u64,
     pub(crate) logical: u64,
     pub(crate) modified: u64,
+    /// The file has more than one name on this volume.
+    pub(crate) several: bool,
 }
 
+impl Entry<'_> {
+    /// Which file it is, where it can be met again.
+    pub(crate) fn known(&self) -> Option<Known> {
+        let id = (0, self.record);
+        (self.several && !self.is_dir).then_some(Known { id, by_link: false })
+    }
+}
+
+/// The files of a folder listed through Windows, numbered as this table numbers
+/// them: a file number is the record's and, above it, how often that was used.
+pub(crate) fn numbered_as_here(b: &mut Batch) {
+    for k in b.known.iter_mut().flatten() {
+        k.id = (0, k.id.1 & 0xFFFF_FFFF_FFFF);
+    }
+}
+
+/// Number, whether a folder, names with the folders they are in, size.
+#[cfg(test)]
+pub(crate) type TestRecord<'a> = (u32, bool, &'a [(u64, &'a str)], u64);
+
 impl Table {
+    /// A table of these records.
+    #[cfg(test)]
+    pub(crate) fn of(records: &[TestRecord<'_>]) -> Table {
+        let last = records.iter().map(|r| r.0).max().unwrap_or(0) as usize;
+        let mut nodes: Vec<Option<Node>> = Vec::new();
+        nodes.resize_with(last + 1, || None);
+        let mut links = Vec::new();
+        for (number, is_dir, names, size) in records {
+            for (k, (parent, _)) in names.iter().enumerate() {
+                links.push((*parent as u32, *number, k as u32));
+            }
+            let names = names.iter().map(|(p, n)| (*p, OsString::from(*n)));
+            nodes[*number as usize] = Some(Node {
+                is_dir: *is_dir,
+                names: names.collect(),
+                modified: 0,
+                surrogate: false,
+                cloud: false,
+                size: (*size, *size),
+            });
+        }
+        links.sort_unstable();
+        Table {
+            nodes,
+            synced: Vec::new(),
+            links,
+            trace: Trace(None),
+        }
+    }
+
     /// Read the MFT of the volume holding `root`.
-    pub(crate) fn read(root: &Path, progress: &Progress) -> Result<Table, MftError> {
+    pub(crate) fn read(
+        root: &Path,
+        threads: Option<usize>,
+        progress: &Progress,
+    ) -> Result<Table, MftError> {
         let mut trace = Trace::new();
-        let nodes = read_table(root, progress, &mut trace)?;
+        let nodes = read_table(root, threads, progress, &mut trace)?;
         let mut links: Vec<Link> = Vec::new();
         for (index, n) in nodes.iter().enumerate() {
             let Some(n) = n else { continue };
@@ -620,6 +701,7 @@ impl Table {
                 size: n.size.0,
                 logical: n.size.1,
                 modified: n.modified,
+                several: n.names.len() > 1,
             })
         })
     }
@@ -671,7 +753,7 @@ pub(crate) fn walk(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) -> Result<(), MftError> {
-    let mut table = Table::read(root, progress)?;
+    let mut table = Table::read(root, opts.threads, progress)?;
     if progress.cancelled() {
         return Ok(());
     }
@@ -690,14 +772,7 @@ pub(crate) fn walk(
         if progress.cancelled() {
             return Ok(());
         }
-        let mut b = Batch {
-            dir: path.clone(),
-            files: Vec::new(),
-            modified: Vec::new(),
-            subdirs: Vec::new(),
-            others: Vec::new(),
-            skipped: 0,
-        };
+        let mut b = Batch::new(path.clone());
         let child_depth = depth + 1;
         if opts.max_depth.is_some_and(|m| child_depth > m) {
             sink(b);
@@ -731,8 +806,10 @@ pub(crate) fn walk(
                     path: p,
                     size,
                     logical_size: e.logical,
+                    counted: true,
                 });
                 b.modified.push(e.modified);
+                b.known.push(e.known());
             }
         }
         progress.bytes.store(bytes, Ordering::Relaxed);
@@ -764,6 +841,74 @@ pub(crate) fn walk_cloud(
         if local.max_depth == Some(0) {
             continue;
         }
-        let _ = crate::walk::walk_dyn(dir, &local, progress, sink);
+        let _ = crate::walk::walk_dyn(dir, &local, progress, &mut |mut b| {
+            numbered_as_here(&mut b);
+            sink(b);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record as it lies in the table, with these names: (parent, kind, name) -
+    /// kind 1 a long name, 2 its short alias, 3 one that is both.
+    fn record(base: u64, dir: bool, names: &[(u64, u8, &str)]) -> Vec<u8> {
+        let mut rec = vec![0u8; 1024];
+        rec[..4].copy_from_slice(b"FILE");
+        rec[0x14] = 0x38; // the first attribute
+        rec[0x16] = if dir { 3 } else { 1 }; // in use, a folder
+        rec[0x20..0x28].copy_from_slice(&base.to_le_bytes());
+        let mut at = 0x38;
+        for (parent, kind, name) in names {
+            let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let value = 0x42 + units.len();
+            let len = (0x18 + value).next_multiple_of(8);
+            rec[at..at + 4].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+            rec[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            rec[at + 0x10..at + 0x14].copy_from_slice(&(value as u32).to_le_bytes());
+            rec[at + 0x14] = 0x18;
+            let v = at + 0x18;
+            rec[v..v + 8].copy_from_slice(&parent.to_le_bytes());
+            rec[v + 0x40] = (units.len() / 2) as u8;
+            rec[v + 0x41] = *kind;
+            rec[v + 0x42..v + 0x42 + units.len()].copy_from_slice(&units);
+            at += len;
+        }
+        rec[at..at + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        rec[0x18..0x1C].copy_from_slice(&(at as u32 + 8).to_le_bytes());
+        rec
+    }
+
+    #[test]
+    fn a_short_alias_is_no_name_of_its_own() {
+        let names = |records: &[(u64, Vec<u8>)]| {
+            let parsed = records.iter().map(|(i, r)| (*i, parse(*i, r).unwrap()));
+            let node = merge(parsed, 64).swap_remove(40).unwrap();
+            let names = node.names.into_iter();
+            names
+                .map(|(p, n)| (p, n.into_string().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let long = vec![(5, "a long name.txt".to_string())];
+        // Both in one record; and in two, as where a file has many names or pieces,
+        // in either order.
+        let one = record(
+            0,
+            false,
+            &[(5, 2, "ALONGN~1.TXT"), (5, 1, "a long name.txt")],
+        );
+        assert_eq!(names(&[(40, one)]), long);
+        let (alias, own) = ([(5, 2, "ALONGN~1.TXT")], [(5, 1, "a long name.txt")]);
+        for (base, more) in [(alias, own), (own, alias)] {
+            for dir in [false, true] {
+                let records = [(40, record(0, dir, &base)), (50, record(40, dir, &more))];
+                assert_eq!(names(&records), long);
+            }
+        }
+        // One that has no other keeps it.
+        let only = record(0, false, &alias);
+        assert_eq!(names(&[(40, only)]), [(5, "ALONGN~1.TXT".to_string())]);
     }
 }
