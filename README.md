@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> · <a href="#what-it-does">What it does</a> · <a href="#using-the-app-gui">GUI</a> · <a href="#using-the-command-line-cli">CLI</a> · <a href="#for-scripts-and-ai-agents">For scripts and AI agents</a> · <a href="#how-it-works">How it works</a>
+  <a href="#install">Install</a> · <a href="#what-it-does">What it does</a> · <a href="#using-the-app-gui">GUI</a> · <a href="#using-the-command-line-cli">CLI</a> · <a href="#ask-an-ai-assistant">AI assistants</a> · <a href="#for-scripts-and-ai-agents">For scripts and AI agents</a> · <a href="#how-it-works">How it works</a>
 </p>
 
 ---
