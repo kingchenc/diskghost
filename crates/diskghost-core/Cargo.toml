@@ -13,14 +13,13 @@ categories = ["filesystem"]
 
 [dependencies]
 rayon = "1"
-blake3 = { version = "1", features = ["mmap", "rayon"] }
+blake3 = { version = "1", features = ["rayon"] }
 globset = "0.4"
 trash = "5.4.2"
 fs4 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zstd = "0.14"
-memmap2 = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
