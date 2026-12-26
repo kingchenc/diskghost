@@ -43,6 +43,9 @@ test("a folder left out by intent is no depth cut, and is named", () => {
   assert.equal(lib.cutByDepth({ root: "/", complete: false }), true);
   assert.deepEqual(lib.notEnteredText(undefined), { count: 0, paths: "" });
   assert.deepEqual(lib.notEnteredText([nas]), { count: 1, paths: "/mnt/nas" });
+  // Measured, only at another place: nothing the user has to know.
+  const data = { path: "/System/Volumes/Data/Users", reason: "shown_elsewhere" };
+  assert.deepEqual(lib.notEnteredText([data, nas]), { count: 1, paths: "/mnt/nas" });
   const many = ["/a", "/b", "/c"].map((path) => ({ path, reason: "network" }));
   assert.deepEqual(lib.notEnteredText(many, 2), { count: 3, paths: "/a, /b, …" });
 });

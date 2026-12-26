@@ -32,6 +32,15 @@ jobs:
         run: cargo bench --workspace --no-run
       - name: Build (release)
         run: cargo build --workspace --release
+      # A Mac shows its data volume at two places: a scan of the whole disk that
+      # goes both ways has about twice of what is there.
+      - name: Scan the whole disk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ./target/release/diskghost scan / --json --top 5 > scan.json
+          used=$(df -k / /System/Volumes/Data | awk 'NR > 1 { kb += $3 } END { print kb * 1024 }')
+          jq --argjson used "$used" '{total_size, $used, total_files, skipped, not_entered}' scan.json
+          jq -e --argjson used "$used" '.total_size > $used / 2 and .total_size < $used * 1.5' scan.json
 
   gui:
     name: gui (tauri) • ${{ matrix.os }}

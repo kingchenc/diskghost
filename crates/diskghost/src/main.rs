@@ -745,6 +745,16 @@ fn dir_size_text(size: u64, complete: bool) -> String {
 /// Names what was left out by intent, and how to have it.
 fn print_not_entered(all: &[NotEntered]) {
     const SHOWN: usize = 5;
+    let (twice, all): (Vec<_>, Vec<_>) = all
+        .iter()
+        .partition(|n| matches!(n.reason, Reason::ShownElsewhere));
+    if let Some(one) = twice.first() {
+        println!(
+            "  {} folder(s) are shown at two places, like {}, and count at the other one",
+            twice.len(),
+            one.path.display()
+        );
+    }
     for n in all.iter().take(SHOWN) {
         println!("  not entered: {} ({})", n.path.display(), n.reason);
     }

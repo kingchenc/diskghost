@@ -830,6 +830,51 @@ mod tests {
         assert!(walk(false).0.contains(&"shm".to_string()));
     }
 
+    /// `/Users` and `/System/Volumes/Data/Users` are one folder there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_is_walked_once() {
+        use std::os::unix::fs::MetadataExt;
+        let root = Path::new("/");
+        for follow_symlinks in [false, true] {
+            let opts = Options {
+                max_depth: Some(5),
+                follow_symlinks,
+                ..Options::default()
+            };
+            let (dirs, left_out) = walked(root, &opts, &Bounds::new(root, root, &opts));
+            let has = |d: &str| dirs.iter().any(|x| x == d);
+            assert!(has("Users") && has("System/Volumes/Data"));
+            assert!(!has("System/Volumes/Data/Users"));
+            assert!(left_out.contains(&NotEntered {
+                path: "/System/Volumes/Data/Users".into(),
+                reason: Reason::ShownElsewhere
+            }));
+            // Nothing of that volume twice, by the file numbers.
+            let data = std::fs::metadata("/System/Volumes/Data").unwrap().dev();
+            let mut seen = std::collections::HashMap::new();
+            for d in &dirs {
+                let Ok(m) = std::fs::metadata(root.join(d)) else {
+                    continue;
+                };
+                if m.dev() == data {
+                    if let Some(other) = seen.insert(m.ino(), d) {
+                        panic!("{other} and {d} are one folder");
+                    }
+                }
+            }
+            assert!(seen.len() > 100, "{} folders", seen.len());
+        }
+        // Where the walk begins inside, there is only the one way.
+        let data = Path::new("/System/Volumes/Data");
+        let opts = Options {
+            max_depth: Some(2),
+            ..Options::default()
+        };
+        let (dirs, _) = walked(data, &opts, &Bounds::new(data, data, &opts));
+        assert!(dirs.iter().any(|d| d == "Users"));
+    }
+
     #[test]
     fn cancel_is_asked_at_every_entry() {
         let d = tmpdir("cancel");
