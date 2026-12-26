@@ -2,14 +2,17 @@
 //!
 //! It lies in the folder itself, so that a drive takes it along, and says all that
 //! is needed without the plan: of each group the files that stay, of each copy its
-//! old place. One JSON object a line, only ever added to.
+//! old place. One JSON object a line, only ever added to. Each has a sum of its own
+//! content, and files and groups are named by numbers that are written down: so a
+//! line that was damaged is known as such, and leaves the others what they are. What
+//! lies in the folder and no line knows is named, never deleted.
 //!
 //! Before anything is moved, brought back or deleted the intent is written and
 //! brought to the disk, some hundred at once; after it, what came of them. When a
 //! run ends in between, the next one looks at both places of each file whose
 //! intent has no outcome: the disk says what happened, not the journal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -21,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::careful;
 use crate::careful::{is_at, look, Facts, Why};
 use crate::owner::trusted;
-use crate::plan::{failed, PlanError, PlanFile};
+use crate::plan::{failed, Place, PlanError, PlanFile};
 
 /// Of a holding folder of one plan.
 pub(crate) const JOURNAL: &str = "journal.jsonl";
@@ -33,7 +36,7 @@ const ASIDE: &str = "aside";
 /// deleted, nor brought back, on a drive that is full.
 const ROOM: &str = "room";
 /// So much is taken, or less where that is too much. A line for 256 files in a row
-/// takes some twenty bytes.
+/// takes some forty bytes.
 const ROOM_SIZES: [usize; 4] = [256 << 10, 64 << 10, 16 << 10, 4 << 10];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,7 +49,7 @@ pub(crate) enum Record {
         made: u64,
     },
     Group(GroupRecord),
-    /// A copy is to be moved here. The files count from 0 in the order of these.
+    /// A copy is to be moved here.
     Move(MoveRecord),
     /// They are here - also what could not be brought back or deleted.
     Here(#[serde(with = "runs")] Vec<u32>),
@@ -123,6 +126,8 @@ mod runs {
 /// The files that stay while a group's copies are here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GroupRecord {
+    /// Its number, from 0 on.
+    pub(crate) n: u32,
     pub(crate) size: u64,
     pub(crate) hash: String,
     pub(crate) keep: Vec<PlanFile>,
@@ -130,6 +135,8 @@ pub(crate) struct GroupRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MoveRecord {
+    /// The file's number, from 0 on: [`Held::intend`] gives it.
+    pub(crate) n: u32,
     pub(crate) group: u32,
     /// The space that comes free with it.
     pub(crate) disk: u64,
@@ -149,6 +156,38 @@ pub(crate) enum State {
     Home,
     Dropped,
     Lost,
+    /// Its line in the journal is damaged: only its number is known.
+    Missing,
+}
+
+/// What a line begins with: the sum of what comes after it.
+const SUM: &[u8] = b"{\"sum\":\"";
+
+fn sum(rest: &[u8]) -> String {
+    blake3::hash(rest).to_hex()[..8].to_string()
+}
+
+/// Put `record` as a line at the end of `out`.
+fn put_line(out: &mut Vec<u8>, record: &Record) -> serde_json::Result<()> {
+    let text = serde_json::to_vec(record)?;
+    let rest = &text[1..];
+    out.extend_from_slice(SUM);
+    out.extend_from_slice(sum(rest).as_bytes());
+    out.extend_from_slice(b"\",");
+    out.extend_from_slice(rest);
+    out.push(b'\n');
+    Ok(())
+}
+
+/// The record of a line; nothing where it is not as it was written.
+fn read_line(line: &[u8]) -> Option<Record> {
+    let line = line.strip_suffix(b"\n")?.strip_prefix(SUM)?;
+    let (own, rest) = line.split_at_checked(8)?;
+    let rest = rest.strip_prefix(b"\",")?;
+    if own != sum(rest).as_bytes() {
+        return None;
+    }
+    serde_json::from_slice(&[b"{", rest].concat()).ok()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,10 +203,11 @@ pub(crate) struct Contents {
     pub(crate) plan: String,
     pub(crate) made: u64,
     pub(crate) files: Vec<Entry>,
-    groups: Vec<u64>,
-    /// Lines that cannot be read, with others after them.
+    /// Where each one's record is; nothing where that is damaged.
+    groups: Vec<Option<u64>>,
+    /// Lines that are not as they were written.
     pub(crate) damaged: u64,
-    /// The end of the last line that can.
+    /// The end of the last whole line.
     end: u64,
 }
 
@@ -176,25 +216,19 @@ impl Contents {
         let mut c = Contents::default();
         let mut lines = BufReader::with_capacity(1 << 16, journal);
         lines.seek(SeekFrom::Start(0))?;
-        let (mut at, mut line, mut bad) = (0u64, Vec::new(), 0);
+        let mut line = Vec::new();
         loop {
             line.clear();
-            let n = lines.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
+            lines.read_until(b'\n', &mut line)?;
+            if line.last() != Some(&b'\n') {
+                return Ok(c);
             }
-            let whole = line.last() == Some(&b'\n');
-            match serde_json::from_slice::<Record>(&line) {
-                Ok(record) if whole => {
-                    c.add(at, &record);
-                    c.damaged += std::mem::take(&mut bad);
-                    c.end = at + n as u64;
-                }
-                _ => bad += 1,
+            match read_line(&line).filter(|r| r.fits(c.end)) {
+                Some(record) => c.add(c.end, &record),
+                None => c.damaged += 1,
             }
-            at += n as u64;
+            c.end += line.len() as u64;
         }
-        Ok(c)
     }
 
     fn add(&mut self, at: u64, record: &Record) {
@@ -203,10 +237,16 @@ impl Contents {
                 (self.plan, self.made) = (plan.clone(), *made);
                 return;
             }
-            Record::Group(_) => return self.groups.push(at),
-            Record::Move(_) => {
+            Record::Group(g) => {
+                self.know(None, Some(g.n));
+                self.groups[g.n as usize] = Some(at);
+                return;
+            }
+            Record::Move(m) => {
+                self.know(Some(m.n), Some(m.group));
                 let state = State::Moving;
-                return self.files.push(Entry { at, state });
+                self.files[m.n as usize] = Entry { at, state };
+                return;
             }
             Record::Here(all) => (all, State::Held),
             Record::Home(all) => (all, State::Home),
@@ -215,11 +255,33 @@ impl Contents {
             Record::Dropped(all) => (all, State::Dropped),
             Record::Lost(all) => (all, State::Lost),
         };
+        self.know(all.iter().max().copied(), None);
         for n in all {
-            if let Some(f) = self.files.get_mut(*n as usize) {
-                f.state = state;
+            let file = &mut self.files[*n as usize];
+            if file.state != State::Missing {
+                file.state = state;
             }
         }
+    }
+
+    /// There are files and groups up to these numbers, whether their own lines can
+    /// be read or not: none of them is given to another one.
+    fn know(&mut self, file: Option<u32>, group: Option<u32>) {
+        let missing = Entry {
+            at: 0,
+            state: State::Missing,
+        };
+        let files = file.map_or(0, |n| n as usize + 1);
+        self.files.resize(files.max(self.files.len()), missing);
+        let groups = group.map_or(0, |n| n as usize + 1);
+        self.groups.resize(groups.max(self.groups.len()), None);
+    }
+
+    /// Whether the file `n` may be in the folder.
+    fn waits(&self, n: u32) -> bool {
+        let gone = [State::Home, State::Dropped, State::Missing];
+        let file = self.files.get(n as usize);
+        file.is_some_and(|f| !gone.contains(&f.state))
     }
 
     pub(crate) fn any(&self, state: State) -> bool {
@@ -232,7 +294,27 @@ fn record_at(mut journal: &File, at: u64) -> std::io::Result<Record> {
     journal.seek(SeekFrom::Start(at))?;
     let mut line = Vec::new();
     BufReader::with_capacity(2048, journal).read_until(b'\n', &mut line)?;
-    Ok(serde_json::from_slice(&line)?)
+    read_line(&line).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
+impl Record {
+    /// Whether its numbers can be true for a line that begins at `at`: each file
+    /// and group before took one, of more bytes than this.
+    fn fits(&self, at: u64) -> bool {
+        const LEAST: u64 = 16;
+        let most = match self {
+            Record::Held { .. } => None,
+            Record::Group(g) => Some(g.n),
+            Record::Move(m) => Some(m.n.max(m.group)),
+            Record::Here(all)
+            | Record::Home(all)
+            | Record::Back(all)
+            | Record::Drop(all)
+            | Record::Dropped(all)
+            | Record::Lost(all) => all.iter().max().copied(),
+        };
+        most.is_none_or(|n| u64::from(n) * LEAST <= at)
+    }
 }
 
 pub(crate) fn move_at(journal: &File, entry: &Entry) -> std::io::Result<MoveRecord> {
@@ -315,7 +397,7 @@ impl Held {
         }
         let contents = Contents::read(&journal).map_err(bad)?;
         // A line that was only half written is cut off: nothing was done on the
-        // ground of it. One with others after it is left, and passed over.
+        // ground of it. A whole one that is damaged is left, and passed over.
         journal.set_len(contents.end).map_err(bad)?;
         let mut held = Held {
             dir: dir.to_path_buf(),
@@ -327,7 +409,8 @@ impl Held {
             by_place: HashMap::new(),
             lock,
         };
-        if held.contents.end == 0 {
+        // A new one, or its first line is damaged.
+        if held.contents.plan.is_empty() {
             let head = Record::Held {
                 form: 1,
                 plan: plan.to_string(),
@@ -343,7 +426,7 @@ impl Held {
         for n in 0..held.contents.files.len() {
             let state = held.contents.files[n].state;
             if state == State::Held || is_open(state) {
-                let key = key(&held.record(n as u32)?.file);
+                let key = key(&held.record(n as u32)?.file.place);
                 held.by_place.insert(key, n as u32);
             }
         }
@@ -357,8 +440,7 @@ impl Held {
     /// Put a line at the end; [`Held::sync`] or [`Held::flush`] writes it.
     pub(crate) fn write(&mut self, record: &Record) -> Result<(), PlanError> {
         let at = self.contents.end + self.pending.len() as u64;
-        serde_json::to_writer(&mut self.pending, record).map_err(|e| self.bad(e))?;
-        self.pending.push(b'\n');
+        put_line(&mut self.pending, record).map_err(|e| self.bad(e))?;
         self.contents.add(at, record);
         Ok(())
     }
@@ -442,15 +524,22 @@ impl Held {
     }
 
     /// Say that a copy is to come here, and get its number.
-    pub(crate) fn intend(&mut self, m: MoveRecord) -> Result<u32, PlanError> {
-        let key = key(&m.file);
+    pub(crate) fn intend(&mut self, mut m: MoveRecord) -> Result<u32, PlanError> {
+        let key = key(&m.file.place);
         // It was here before and is at its old place again, if the disk says so.
         if let Some(before) = self.by_place.get(&key).copied() {
             if self.record(before)?.file.place.path == m.file.place.path {
                 self.write(&Record::Home(vec![before]))?;
             }
         }
-        let n = self.contents.files.len() as u32;
+        let mut n = self.contents.files.len() as u32;
+        // A file whose line is damaged can lie at the place of this number.
+        let old = self.places(&m.file).map(|p| p.0);
+        let taken = |p: PathBuf| std::fs::symlink_metadata(p).is_ok();
+        while taken(self.inside(n)) || old.as_ref().is_some_and(|o| taken(self.outside(o, n))) {
+            n += 1;
+        }
+        m.n = n;
         self.write(&Record::Move(m))?;
         self.by_place.insert(key, n);
         Ok(n)
@@ -468,14 +557,28 @@ impl Held {
         move_at(&self.journal, &entry).map_err(|e| self.bad(e))
     }
 
-    pub(crate) fn group(&self, nth: u32) -> Result<GroupRecord, PlanError> {
-        let at = self.contents.groups.get(nth as usize);
-        let at = *at.ok_or_else(|| self.bad("a group is missing"))?;
-        match record_at(&self.journal, at) {
-            Ok(Record::Group(g)) => Ok(g),
+    /// Nothing where its line is damaged.
+    pub(crate) fn group(&self, nth: u32) -> Result<Option<GroupRecord>, PlanError> {
+        let Some(Some(at)) = self.contents.groups.get(nth as usize) else {
+            return Ok(None);
+        };
+        match record_at(&self.journal, *at) {
+            Ok(Record::Group(g)) => Ok(Some(g)),
             Ok(_) => Err(self.bad("a group is missing")),
             Err(e) => Err(self.bad(e)),
         }
+    }
+
+    /// What is in the folder and not known to the journal.
+    pub(crate) fn unknown(&self) -> Vec<(PathBuf, Why)> {
+        unknown(
+            &self.dir,
+            |key| {
+                let n = self.by_place.get(&key);
+                n.is_some_and(|n| self.contents.waits(*n))
+            },
+            |n| self.contents.waits(n),
+        )
     }
 
     /// The old place of a file, and the one it has here. Nothing where the journal
@@ -487,9 +590,18 @@ impl Held {
         Some((self.root.join(below), here))
     }
 
+    /// Whether something the journal does not know lies where the file would come.
+    /// Moved there it would be taken for this one.
+    pub(crate) fn is_taken(&self, file: &PlanFile) -> bool {
+        let known = self.by_place.get(&key(&file.place));
+        let there = |new: PathBuf| std::fs::symlink_metadata(new).is_ok();
+        !known.is_some_and(|n| self.contents.waits(*n))
+            && self.places(file).is_some_and(|p| there(p.1))
+    }
+
     /// Whether the file is here already, moved by a run before.
     pub(crate) fn has(&mut self, file: &PlanFile) -> bool {
-        let Some(n) = self.by_place.get(&key(file)).copied() else {
+        let Some(n) = self.by_place.get(&key(&file.place)).copied() else {
             return false;
         };
         let state = self.contents.files[n as usize].state;
@@ -548,12 +660,12 @@ impl Held {
 
     fn whereabouts(&mut self, n: u32, was: State) -> Result<State, PlanError> {
         let m = self.record(n)?;
-        let size = self.group(m.group)?.size;
+        let size = self.group(m.group)?.map(|g| g.size);
         let Some((old, new)) = self.places(&m.file) else {
             return Ok(State::Lost);
         };
         let time = Some(m.file.modified).filter(|t| *t != 0);
-        let ours = |now: &Facts| now.as_found(size, time);
+        let ours = |now: &Facts| now.as_found(size.unwrap_or(now.length), time);
         let aside = self.inside(n);
         let found = look(&aside);
         if let Ok(facts) = found {
@@ -612,7 +724,8 @@ impl Held {
         self.sync()?;
         let files = self.dir.join(FILES);
         prune(&files);
-        let done = |f: &Entry| matches!(f.state, State::Home | State::Dropped);
+        let away = [State::Home, State::Dropped, State::Missing];
+        let done = |f: &Entry| away.contains(&f.state);
         // Something the journal does not name keeps it all.
         let empty = std::fs::symlink_metadata(&files)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -686,16 +799,113 @@ fn prune(dir: &Path) {
 }
 
 /// A number for a place, the same for the same one.
-fn key(file: &PlanFile) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((&file.place.path, &file.place.bytes))
+fn key(place: &Place) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one((&place.path, &place.bytes))
+}
+
+/// What is in the holding folder `dir` and neither at a place that is known, by its
+/// [`key`], nor aside under a number that is. A folder that cannot be read is named
+/// too, with the reason: nobody knows what is in it.
+fn unknown(
+    dir: &Path,
+    place: impl Fn(u64) -> bool,
+    number: impl Fn(u32) -> bool,
+) -> Vec<(PathBuf, Why)> {
+    let mut out = Vec::new();
+    let files = dir.join(FILES);
+    let mut folders = vec![files.clone(), dir.join(ASIDE)];
+    while let Some(folder) = folders.pop() {
+        let all = match std::fs::read_dir(&folder) {
+            Ok(all) => all,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                out.push((folder, e.into()));
+                continue;
+            }
+        };
+        for e in all {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    out.push((folder.clone(), e.into()));
+                    break;
+                }
+            };
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(path);
+                continue;
+            }
+            let known = match path.strip_prefix(&files) {
+                Ok(below) => place(key(&Place::new(0, below, String::new()))),
+                Err(_) => {
+                    let name = e.file_name();
+                    let n = name.to_str().and_then(|n| n.parse().ok());
+                    n.is_some_and(&number)
+                }
+            };
+            if !known {
+                out.push((path, Why::NotInTheJournal));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// Read a journal without taking the folder: somebody may be at work in it.
 pub(crate) fn peek(dir: &Path) -> Result<(File, Contents), Why> {
     trusted(dir)?;
     let journal = File::open(dir.join(JOURNAL))?;
-    let contents = Contents::read(&journal)?;
+    let mut contents = Contents::read(&journal)?;
+    if contents.plan.is_empty() {
+        // Its first line is damaged. The folder has the plan's name.
+        let name = dir.file_name().unwrap_or_default();
+        contents.plan = name.to_string_lossy().into_owned();
+        contents.made = crate::walk::modified_ns(&journal.metadata()?) / 1_000_000_000;
+    }
     Ok((journal, contents))
+}
+
+/// The same with the files that wait in the folder, and what is in it and not known
+/// to the journal.
+pub(crate) fn peek_all(dir: &Path) -> Result<Peeked, Why> {
+    let read = || -> Result<_, Why> {
+        let (journal, contents) = peek(dir)?;
+        let (mut files, mut places) = (Vec::new(), HashSet::new());
+        for (n, f) in (0..).zip(&contents.files) {
+            if contents.waits(n) {
+                let m = move_at(&journal, f)?;
+                places.insert(key(&m.file.place));
+                files.push((f.state, m.file.place.path, m.disk));
+            }
+        }
+        let unknown = unknown(dir, |key| places.contains(&key), |n| contents.waits(n));
+        Ok(Peeked {
+            damaged: contents.damaged > 0,
+            files,
+            unknown,
+        })
+    };
+    let first = read()?;
+    if first.unknown.is_empty() {
+        return Ok(first);
+    }
+    // Another run can have moved them meanwhile, in or out: the journal had them
+    // before that, or they are not there any more.
+    let mut again = read()?;
+    again
+        .unknown
+        .retain(|u| first.unknown.contains(u) && std::fs::symlink_metadata(&u.0).is_ok());
+    Ok(again)
+}
+
+/// What [`peek_all`] sees.
+pub(crate) struct Peeked {
+    pub(crate) damaged: bool,
+    /// Each with its place below the volume, and the space it takes.
+    pub(crate) files: Vec<(State, String, u64)>,
+    pub(crate) unknown: Vec<(PathBuf, Why)>,
 }
 
 /// Not more than this is read of a small file of ours.
@@ -740,6 +950,27 @@ pub(crate) mod tests {
             let line = format!("{{\"here\":\"{bad}\"}}");
             assert!(serde_json::from_str::<Record>(&line).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_line_is_as_it_was_written_or_none() {
+        let mut line = Vec::new();
+        put_line(&mut line, &Record::Here(vec![0, 1, 2, 7])).unwrap();
+        let text = String::from_utf8(line.clone()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["here"], "0-2,7");
+        assert!(matches!(read_line(&line), Some(Record::Here(all)) if all == [0, 1, 2, 7]));
+        for nth in 0..line.len() {
+            for flip in [1, 2, 0x20, 0x80] {
+                let mut other = line.clone();
+                other[nth] ^= flip;
+                assert!(read_line(&other).is_none(), "byte {nth}");
+            }
+            assert!(read_line(&line[..nth]).is_none(), "cut at {nth}");
+        }
+        // A number that no journal of that length can have costs no memory.
+        assert!(!Record::Home(vec![0, u32::MAX]).fits(1 << 20));
+        assert!(Record::Home(vec![0, 40]).fits(1 << 20));
     }
 
     #[test]

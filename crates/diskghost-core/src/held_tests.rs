@@ -732,16 +732,200 @@ fn a_torn_journal_is_read_as_far_as_it_goes() {
     // A line in the middle is no reason to forget those after it: what is in there
     // is not deleted, and its file is still found.
     let lines: Vec<&[u8]> = whole.split_inclusive(|b| *b == b'\n').collect();
-    let nth = lines
-        .iter()
-        .position(|l| l.starts_with(b"{\"here\""))
-        .unwrap();
+    let nth = lines.iter().position(|l| kind_of(l) == "here").unwrap();
     let mut broken = lines.concat();
     let start: usize = lines[..nth].iter().map(|l| l.len()).sum();
     broken[start + 2] = b'x';
     std::fs::write(&journal, &broken).unwrap();
-    assert_eq!(c.undo(&unwatched).unwrap().returned, 4);
+    let back = c.undo(&unwatched).unwrap();
+    assert_eq!((back.returned, back.left.len()), (4, 0));
+    assert_eq!(back.damaged.len(), 1);
     assert_eq!(tree(&c.root()), c.before);
+    c.done();
+}
+
+/// What a line of the journal is on.
+fn kind_of(line: &[u8]) -> String {
+    let json: serde_json::Value = serde_json::from_slice(line).unwrap();
+    let mut names = json.as_object().unwrap().keys();
+    names.find(|k| *k != "sum").unwrap().clone()
+}
+
+/// A plan that is carried out, then the line `nth` of its journal is damaged; which
+/// it was. Nothing where there is no such line.
+fn damaged(label: &str, nth: usize, newline: bool) -> Option<(Case, PathBuf, String)> {
+    let c = Case::new(label);
+    c.apply(&unwatched).unwrap();
+    let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let journal = folder.join(JOURNAL);
+    let text = std::fs::read(&journal).unwrap();
+    let mut lines: Vec<Vec<u8>> = text
+        .split_inclusive(|b| *b == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect();
+    // Two lines that became one, or a letter in one of them.
+    if nth + usize::from(newline) >= lines.len() {
+        c.done();
+        return None;
+    }
+    let kind = kind_of(&lines[nth]);
+    let at = if newline {
+        lines[nth].len() - 1
+    } else {
+        lines[nth].len() - 4
+    };
+    lines[nth][at] ^= 1;
+    std::fs::write(&journal, lines.concat()).unwrap();
+    Some((c, folder, kind))
+}
+
+/// The files in a holding folder, by their old places below the root.
+fn in_there(folder: &Path) -> Vec<String> {
+    let files = folder.join("files");
+    if !files.exists() {
+        return Vec::new();
+    }
+    let all = tree(&files);
+    let own = |k: &String| k.rsplit("root/").next().unwrap().to_string();
+    all.keys().map(own).collect()
+}
+
+/// What is in the folder is named in `left`.
+fn all_named(left: &[Left], folder: &Path, at: &str) {
+    let mut names: Vec<String> = whys(left).into_iter().map(|w| w.0).collect();
+    names.sort();
+    names.dedup();
+    for f in in_there(folder) {
+        assert!(names.contains(&f), "{at}: {f} is not named: {left:?}");
+    }
+}
+
+/// `run` for each line of a journal that is damaged, a letter in it and its end.
+fn each_damage(label: &str, mut run: impl FnMut(&Case, &Path, &str, bool)) {
+    for newline in [false, true] {
+        for nth in 0.. {
+            let Some((c, folder, kind)) = damaged(label, nth, newline) else {
+                assert!(nth > 5);
+                break;
+            };
+            let at = format!("line {nth}, {kind}, its end: {newline}");
+            let held = &held_plans(&c.opts.data)[0];
+            assert!(held.damaged && held.state == HeldState::Here, "{at}");
+            assert_eq!(held.files as usize + held.unknown.len(), 4, "{at}");
+            c.nothing_is_lost(&at);
+            run(&c, &folder, &kind, newline);
+            c.done();
+        }
+    }
+}
+
+/// Whichever line it is: no file takes another's place, what is in the folder then
+/// is named, and nothing is deleted that the journal does not know.
+#[test]
+fn a_damaged_line_hides_no_file() {
+    let mut kinds = std::collections::BTreeSet::new();
+    each_damage("damaged-undo", |c, folder, kind, newline| {
+        kinds.insert(kind.to_string());
+        let back = c.undo(&unwatched).unwrap();
+        assert_eq!(back.damaged.len(), 1, "{kind}");
+        all_named(&back.left, folder, kind);
+        c.nothing_is_lost(kind);
+        let now = tree(&c.root());
+        for (name, was) in &now {
+            assert_eq!(was, &c.before[name], "{kind}: {name}");
+        }
+        let stays = in_there(folder);
+        assert_eq!(now.len() + stays.len(), c.before.len(), "{kind}");
+        assert_eq!(back.returned as usize + stays.len(), 4, "{kind}");
+        if !newline {
+            assert_eq!(stays.len(), usize::from(kind == "move"), "{kind}");
+        }
+        // The rest is said each time, and never deleted.
+        for _ in 0..2 {
+            if !stays.is_empty() {
+                assert_eq!(c.held(), 0);
+                let done = c.empty(&unwatched).unwrap();
+                assert_eq!((done.deleted, done.left.len()), (0, stays.len()));
+                all_named(&done.left, folder, kind);
+            }
+        }
+        assert_eq!(in_there(folder), stays);
+    });
+    let kinds: Vec<_> = kinds.iter().map(String::as_str).collect();
+    assert_eq!(kinds, ["group", "held", "here", "move"]);
+}
+
+/// The same where it is carried out again, then emptied.
+#[test]
+fn what_no_line_knows_is_never_deleted() {
+    each_damage("damaged-empty", |c, folder, kind, newline| {
+        let dry = empty_held(None, &c.opts.data, true, &Progress::default()).unwrap();
+        let done = c.apply(&unwatched).unwrap();
+        assert_eq!((done.moved, done.damaged.len()), (0, 1), "{kind}");
+        let stray = |left: &[Left]| {
+            let all = left.iter().filter(|l| l.why.contains("not known"));
+            all.count()
+        };
+        assert_eq!(stray(&done.left), stray(&dry.left), "{kind}");
+        assert_eq!(done.before as usize + stray(&done.left), 4, "{kind}");
+        let gone = c.empty(&unwatched).unwrap();
+        all_named(&gone.left, folder, kind);
+        let stays = in_there(folder);
+        assert_eq!(gone.deleted as usize + stays.len(), 4, "{kind}");
+        if !newline {
+            let without = usize::from(kind == "move" || kind == "group");
+            assert!(stays.len() >= without, "{kind}");
+            assert!(without == 1 || stays.is_empty(), "{kind}");
+        }
+    });
+}
+
+/// One file or folder is asked for: only what came from there is told of.
+#[test]
+fn a_file_no_line_knows_is_named_where_it_is_asked_for() {
+    let nth = (0..).find(|n| damaged("asked", *n, false).is_some_and(|d| d.2 == "move"));
+    let (c, folder, _) = damaged("asked", nth.unwrap(), false).unwrap();
+    let held = &held_plans(&c.opts.data)[0];
+    let path = PathBuf::from(&held.unknown[0].path);
+    assert!(path.starts_with(&folder) && path.exists(), "{path:?}");
+    let own = whys(&held.unknown)[0].0.clone();
+    let was = readable(&c.root().join(&own)).replace('\\', "/");
+    assert!(held.unknown[0].why.replace('\\', "/").ends_with(&was));
+    let ask = |name: &str| {
+        let at = c.root().join(name);
+        undo(None, Some(&at), &c.opts.data, &Progress::default())
+    };
+    let back = ask(&own).unwrap();
+    assert_eq!((back.returned, back.left.len()), (0, 1));
+    // The copy is at its old place again, as it was: it does not make the one in the
+    // folder a known one, that could be deleted.
+    let (content, time, _) = &c.before[&own];
+    let again = c.root().join(&own);
+    std::fs::create_dir_all(again.parent().unwrap()).unwrap();
+    std::fs::write(&again, content).unwrap();
+    let file = std::fs::File::options().write(true).open(&again).unwrap();
+    let time = UNIX_EPOCH + std::time::Duration::from_nanos(*time);
+    file.set_modified(time).unwrap();
+    drop(file);
+    let done = c.apply(&unwatched).unwrap();
+    assert_eq!((done.moved, done.before), (0, 3));
+    let taken = done.left.iter().any(|l| l.why.contains("in its place"));
+    assert!(taken, "{:?}", done.left);
+    assert!(again.exists() && path.exists());
+    assert_eq!(held_plans(&c.opts.data)[0].unknown.len(), 1);
+    let other = in_there(&folder).into_iter().find(|f| *f != own).unwrap();
+    let back = ask(&other).unwrap();
+    assert_eq!((back.returned, back.left.len()), (1, 0), "{:?}", back.left);
+    // Without its first line too the folder says all that is needed.
+    c.done();
+    let (c, folder, kind) = damaged("asked", 0, false).unwrap();
+    assert_eq!(kind, "held");
+    std::fs::remove_dir_all(&c.opts.data).unwrap();
+    let which = folder.to_str().unwrap().to_string();
+    let back = undo(Some(&which), None, &c.opts.data, &Progress::default()).unwrap();
+    assert_eq!((back.returned, back.left.len()), (4, 0));
+    assert_eq!(tree(&c.root()), c.before);
+    assert!(!folder.exists());
     c.done();
 }
 
@@ -803,9 +987,12 @@ fn what_somebody_else_put_there_stays() {
     let c = Case::new("strange");
     c.apply(&unwatched).unwrap();
     let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
-    let strange = folder.join("files/mine");
+    let strange = folder.join("files").join("mine");
     std::fs::write(&strange, b"mine").unwrap();
-    assert_eq!(c.empty(&unwatched).unwrap().deleted, 4);
+    let done = c.empty(&unwatched).unwrap();
+    assert_eq!((done.deleted, done.left.len()), (4, 1));
+    assert_eq!(done.left[0].path, readable(&strange));
+    assert!(done.damaged.is_empty());
     assert_eq!(std::fs::read(&strange).unwrap(), b"mine");
     c.done();
 }

@@ -80,6 +80,10 @@ pub enum Why {
     NotOurHoldingFolder,
     /// What the plan names is no path of a file.
     NoPath,
+    /// It is in a holding folder whose journal does not know it.
+    NotInTheJournal,
+    /// The journal's line on the files that stayed is damaged.
+    NoKeptKnown,
     /// What the system says.
     System(String),
     /// The program was stopped here: only a test does that.
@@ -118,6 +122,8 @@ impl std::fmt::Display for Why {
                 "the holding folder on its drive is a link or somebody else's"
             }
             Why::NoPath => "is not a path of a file",
+            Why::NotInTheJournal => "is not known to the journal of the holding folder",
+            Why::NoKeptKnown => "the journal is damaged: nothing says which file stayed for it",
             Why::System(e) => return f.write_str(e),
             Why::Stopped => "stopped",
         })

@@ -26,7 +26,7 @@ use crate::careful::{
 use crate::dupes::{replace_file, thrown_away};
 use crate::ignore::{IgnoreList, Ignoring};
 use crate::journal::{
-    has_journal, move_at, peek, read_small, GroupRecord, Held, MoveRecord, Record, State,
+    has_journal, peek, peek_all, read_small, GroupRecord, Held, MoveRecord, Record, State, FILES,
 };
 use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
@@ -96,6 +96,10 @@ pub struct ApplyReport {
     pub left: Vec<Left>,
     /// The holding folders.
     pub held: Vec<String>,
+    /// Those whose journal is damaged. What is in them and not known to it is in
+    /// `left`, by its place there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<String>,
     pub cancelled: bool,
 }
 
@@ -107,6 +111,10 @@ pub struct UndoReport {
     pub returned: u64,
     /// What stays in the holding folder.
     pub left: Vec<Left>,
+    /// The holding folders whose journal is damaged. What is in them and not known
+    /// to it is in `left`, by its place there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<String>,
     pub cancelled: bool,
 }
 
@@ -121,6 +129,10 @@ pub struct EmptyReport {
     pub bytes: u64,
     /// What stays in the holding folder.
     pub left: Vec<Left>,
+    /// The holding folders whose journal is damaged. What is in them and not known
+    /// to it is in `left`, by its place there: it is never deleted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<String>,
     pub cancelled: bool,
 }
 
@@ -149,6 +161,13 @@ pub struct HeldPlan {
     pub files: u64,
     /// Their size on the disk.
     pub bytes: u64,
+    /// Whether its journal is damaged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub damaged: bool,
+    /// What is in it and not known to the journal: it is not among `files`, and no
+    /// command moves or deletes it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<Left>,
 }
 
 fn now() -> u64 {
@@ -169,6 +188,24 @@ fn left(path: impl Into<String>, why: &Why) -> Left {
         path: path.into(),
         why: why.to_string(),
     }
+}
+
+/// What is in the holding folder `dir` and not known to its journal: where it is,
+/// and where it came from by its place. `below`: only what came from there.
+fn strangers(root: &Path, dir: &Path, all: Vec<(PathBuf, Why)>, below: Option<&Path>) -> Vec<Left> {
+    let files = dir.join(FILES);
+    let all = all.into_iter().filter_map(|(path, why)| {
+        let from = path.strip_prefix(&files).ok();
+        if below.is_some_and(|b| from.is_some_and(|f| !f.starts_with(b))) {
+            return None;
+        }
+        let mut left = left(readable(&path), &why);
+        if let (Some(from), Why::NotInTheJournal) = (from, &why) {
+            left.why += &format!("; by its place it was {}", readable(&root.join(from)));
+        }
+        Some(left)
+    });
+    all.collect()
 }
 
 // ------------------------------- where they are -------------------------------
@@ -304,13 +341,17 @@ pub fn held_plans(data: &Path) -> Vec<HeldPlan> {
             state: HeldState::DriveAway,
             files: 0,
             bytes: 0,
+            damaged: false,
+            unknown: Vec::new(),
         };
-        if let Ok((_, dir)) = n.locate() {
+        if let Ok((root, dir)) = n.locate() {
             plan.folder = readable(&dir);
-            plan.state = match (has_journal(&dir), sums(&dir)) {
+            plan.state = match (has_journal(&dir), peek_all(&dir)) {
                 (Ok(false), _) => HeldState::Gone,
-                (Ok(true), Ok((files, bytes))) => {
-                    (plan.files, plan.bytes) = (files, bytes);
+                (Ok(true), Ok(all)) => {
+                    (plan.files, plan.bytes) = sums(&all.files);
+                    plan.damaged = all.damaged;
+                    plan.unknown = strangers(&root, &dir, all.unknown, None);
                     HeldState::Here
                 }
                 _ => HeldState::Unreadable,
@@ -341,20 +382,11 @@ pub fn held_left_out(left_out: &[NotEntered]) -> Option<HeldLeftOut> {
     Some(HeldLeftOut { folders, size })
 }
 
-/// How many files wait in a folder, and their size.
-fn sums(dir: &Path) -> Result<(u64, u64), Why> {
-    let (journal, contents) = peek(dir)?;
-    let (mut files, mut bytes) = (0, 0u64);
-    for f in contents.files.iter().filter(|f| waits(f.state)) {
-        files += 1;
-        bytes = bytes.saturating_add(move_at(&journal, f)?.disk);
-    }
-    Ok((files, bytes))
-}
-
-/// Here, or perhaps here: a run was broken off.
-fn waits(state: State) -> bool {
-    !matches!(state, State::Home | State::Dropped | State::Lost)
+/// How many files wait in a folder, or perhaps do where a run was broken off, and
+/// their size.
+fn sums(files: &[(State, String, u64)]) -> (u64, u64) {
+    let waiting = files.iter().filter(|f| f.0 != State::Lost);
+    waiting.fold((0, 0), |(n, bytes), f| (n + 1, bytes.saturating_add(f.2)))
 }
 
 // ------------------------------- the folder itself -------------------------------
@@ -614,13 +646,14 @@ impl Applying<'_> {
                 continue;
             }
             if self.opts.dry_run {
-                let bad = |e: std::io::Error| failed(readable(&dir), e);
-                let read = peek(&dir).map_err(|why| failed(readable(&dir), why));
-                let (journal, contents) = read?;
-                for f in contents.files.iter().filter(|f| f.state == State::Held) {
-                    let place = move_at(&journal, f).map_err(bad)?.file.place;
-                    self.already.insert(place.path);
+                let all = peek_all(&dir).map_err(|why| failed(readable(&dir), why))?;
+                let held = all.files.into_iter().filter(|f| f.0 == State::Held);
+                self.already.extend(held.map(|f| f.1));
+                if all.damaged {
+                    self.report.damaged.push(readable(&dir));
                 }
+                let unknown = strangers(&root, &dir, all.unknown, None);
+                self.report.left.extend(unknown);
             } else {
                 let held = Held::take(&dir, &root, &self.head.id, note.made)?;
                 if unknown {
@@ -705,8 +738,13 @@ impl Applying<'_> {
                     continue;
                 }
             };
+            if self.holds[hold].is_taken(&job.file) {
+                self.leave(&job.file.place.shown, &Why::PlaceTaken);
+                continue;
+            }
             let group = self.group_in(hold, &job)?;
             let n = self.holds[hold].intend(MoveRecord {
+                n: 0,
                 group,
                 disk,
                 file: job.file.clone(),
@@ -800,6 +838,7 @@ impl Applying<'_> {
         let held = &mut self.holds[hold];
         let nth = held.groups();
         held.write(&Record::Group(GroupRecord {
+            n: nth,
             size: job.group.size,
             hash: job.group.hash.clone(),
             keep: job.group.keep.iter().map(|k| k.0.clone()).collect(),
@@ -868,6 +907,11 @@ impl Applying<'_> {
     fn finish(mut self) -> Result<ApplyReport, PlanError> {
         for held in std::mem::take(&mut self.holds) {
             let dir = held.dir.clone();
+            if held.contents.damaged > 0 {
+                self.report.damaged.push(readable(&dir));
+            }
+            let unknown = strangers(&held.root, &dir, held.unknown(), None);
+            self.report.left.extend(unknown);
             // Where nothing came into it, it goes.
             let gone = || forget(&dir, &self.head.id, &self.opts.data, false);
             if !held.close(gone)? {
@@ -1003,6 +1047,17 @@ pub(crate) fn undo_watched(
             let done = part.len() as u64;
             progress.files.fetch_add(done, Ordering::Relaxed);
         }
+        let below = only
+            .as_ref()
+            .map(|(own, below)| (*own == held.root, &**below));
+        if below.is_none_or(|b| b.0) {
+            let unknown = strangers(&root, &dir, held.unknown(), below.map(|b| b.1));
+            met += unknown.len();
+            report.left.extend(unknown);
+        }
+        if held.contents.damaged > 0 {
+            report.damaged.push(readable(&dir));
+        }
         let emptied = held.contents.any(State::Dropped);
         held.close(|| forget(&dir, &note.plan, data, emptied))?;
     }
@@ -1127,11 +1182,11 @@ pub(crate) fn empty_watched(
             }
         };
         let there = has_journal(&dir).and_then(|there| match there {
-            true => sums(&dir),
+            true => peek_all(&dir),
             false => Err(Why::Gone),
         });
-        let (files, bytes) = match there {
-            Ok(sums) => sums,
+        let all = match there {
+            Ok(all) => all,
             Err(why) => {
                 // Somebody deleted it, if it is surely not there.
                 if why == Why::Gone && !dry_run {
@@ -1141,8 +1196,14 @@ pub(crate) fn empty_watched(
                 continue;
             }
         };
+        let (files, bytes) = sums(&all.files);
         report.plans.push(note.plan.clone());
+        if all.damaged {
+            report.damaged.push(readable(&dir));
+        }
         if dry_run {
+            let unknown = strangers(&root, &dir, all.unknown, None);
+            report.left.extend(unknown);
             report.deleted += files;
             report.bytes = report.bytes.saturating_add(bytes);
             continue;
@@ -1150,6 +1211,8 @@ pub(crate) fn empty_watched(
         progress.enter(phase::HELD, files, 0);
         let mut held = Held::take(&dir, &root, &note.plan, note.made)?;
         delete(&mut held, &mut report, progress, watch)?;
+        let unknown = strangers(&root, &dir, held.unknown(), None);
+        report.left.extend(unknown);
         held.close(|| forget(&dir, &note.plan, data, true))?;
     }
     Ok(report)
@@ -1190,8 +1253,11 @@ fn delete(
         for &n in part {
             let m = held.record(n)?;
             if witness.as_ref().is_none_or(|w| w.0 != m.group) {
-                let group = held.group(m.group)?;
-                witness = Some((m.group, still_there(&held.root, &group, progress)));
+                let kept = match held.group(m.group)? {
+                    Some(group) => still_there(&held.root, &group, progress),
+                    None => Err(Why::NoKeptKnown),
+                };
+                witness = Some((m.group, kept));
             }
             let kept = witness.as_ref().map(|w| &w.1);
             let done = match (kept, held.places(&m.file)) {

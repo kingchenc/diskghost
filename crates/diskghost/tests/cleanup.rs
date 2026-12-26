@@ -159,6 +159,40 @@ fn the_ignore_list_is_kept_and_gone_by() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// The journal of the one holding folder in `d/hold`.
+fn journal(d: &Path) -> PathBuf {
+    let mut all = std::fs::read_dir(d.join("hold/.diskghost-held")).unwrap();
+    all.next().unwrap().unwrap().path().join("journal.jsonl")
+}
+
+#[test]
+fn a_damaged_journal_is_said_and_no_file_forgotten() {
+    for kind in ["move", "group", "held"] {
+        let d = scratch(&format!("damaged-{kind}"));
+        std::fs::create_dir_all(d.join("hold")).unwrap();
+        run(&d, &["plan", "root", "-o", "p.jsonl", "--min-mb", "0"]);
+        let apply = ["apply", "p.jsonl", "--apply", "--held-in", "hold"];
+        assert!(run(&d, &apply).status.success());
+        let journal = journal(&d);
+        let mut whole = std::fs::read(&journal).unwrap();
+        let line = format!("\"{kind}\":");
+        let at = whole.windows(line.len()).position(|w| w == line.as_bytes());
+        whole[at.unwrap() + 1] ^= 1;
+        std::fs::write(&journal, whole).unwrap();
+        // Each command says it, and none calls it a success.
+        for args in [&["held"][..], &["held", "empty"], &apply, &["undo"]] {
+            let out = run(&d, args);
+            let text = text(&out);
+            assert!(!out.status.success(), "{kind} {args:?}: {text}");
+            assert!(text.contains("is damaged"), "{kind} {args:?}: {text}");
+            assert_eq!(text.contains("is not known"), kind == "move", "{text}");
+        }
+        let back = std::fs::read_dir(d.join("root/copies")).unwrap().count();
+        assert_eq!(back, if kind == "move" { 1 } else { 2 }, "{kind}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+}
+
 #[test]
 fn a_plan_is_carried_out_undone_and_emptied() {
     let d = scratch("whole");

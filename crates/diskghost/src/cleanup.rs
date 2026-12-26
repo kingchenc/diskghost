@@ -207,12 +207,13 @@ pub fn data() -> Result<PathBuf, PlanError> {
 }
 
 /// Print what came of it, as JSON or in words. A file left as it was is a failure,
-/// as with the other commands.
+/// as with the other commands, and so is a damaged journal.
 fn say<T: Serialize>(
     done: Result<T, PlanError>,
     json: bool,
     words: impl FnOnce(&T),
     left: impl Fn(&T) -> &[Left],
+    damaged: impl Fn(&T) -> &[String],
 ) -> ExitCode {
     let done = match done {
         Ok(done) => done,
@@ -229,7 +230,7 @@ fn say<T: Serialize>(
         }
         words(&done);
     }
-    if left(&done).is_empty() {
+    if left(&done).is_empty() && damaged(&done).is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -249,7 +250,16 @@ pub fn apply(args: ApplyArgs, json: bool) -> ExitCode {
         };
         with_progress(|p| apply_plan(&args.plan, &opts, p))
     });
-    say(done, json, print_apply, |r| &r.left)
+    say(done, json, print_apply, |r| &r.left, |r| &r.damaged)
+}
+
+/// Said of a holding folder whose journal is damaged.
+const DAMAGED: &str = "is damaged: files in there that it does not know are named, and stay";
+
+fn print_damaged(folders: &[String]) {
+    for folder in folders {
+        println!("  the journal in {folder} {DAMAGED}");
+    }
 }
 
 fn print_apply(r: &ApplyReport) {
@@ -273,6 +283,7 @@ fn print_apply(r: &ApplyReport) {
     if !r.left.is_empty() {
         println!("  {} file(s) left as they are", r.left.len());
     }
+    print_damaged(&r.damaged);
     if r.dry_run {
         println!("  pass --apply to actually move them");
     } else if !r.held.is_empty() {
@@ -293,8 +304,9 @@ pub fn undo(args: UndoArgs, json: bool) -> ExitCode {
         if !r.left.is_empty() {
             println!("  {} file(s) stay in the holding folder", r.left.len());
         }
+        print_damaged(&r.damaged);
     };
-    say(done, json, words, |r| &r.left)
+    say(done, json, words, |r| &r.left, |r| &r.damaged)
 }
 
 pub fn held(args: HeldArgs, json: bool) -> ExitCode {
@@ -312,12 +324,16 @@ pub fn held(args: HeldArgs, json: bool) -> ExitCode {
             } else {
                 print_held(&all);
             }
-            ExitCode::SUCCESS
+            if all.iter().all(|h| !h.damaged && h.unknown.is_empty()) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Some(HeldCommand::Empty { plan, apply }) => {
             let done = data()
                 .and_then(|data| with_progress(|p| empty_held(plan.as_deref(), &data, !apply, p)));
-            say(done, json, print_empty, |r| &r.left)
+            say(done, json, print_empty, |r| &r.left, |r| &r.damaged)
         }
     }
 }
@@ -343,6 +359,12 @@ fn print_held(all: &[HeldPlan]) {
                 h.folder
             ),
         }
+        if h.damaged {
+            println!("  its journal {DAMAGED}");
+        }
+        for u in &h.unknown {
+            println!("  ! {}: {}", u.path, u.why);
+        }
     }
     println!("`diskghost undo` brings files back, `diskghost held empty` deletes them for good.");
 }
@@ -358,4 +380,5 @@ fn print_empty(r: &EmptyReport) {
     if !r.left.is_empty() {
         println!("  {} left", r.left.len());
     }
+    print_damaged(&r.damaged);
 }
