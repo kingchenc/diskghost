@@ -1530,29 +1530,35 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_real_file_table_says_what_is_there_now() {
-        // Of two drives the one with the smaller table: it is read whole, four times.
         let here = std::env::current_dir().unwrap();
-        let places = [std::env::temp_dir(), here];
-        let known = places
-            .iter()
-            .filter_map(|p| Some((crate::mft::records_of(p)?, p)));
-        let Some((_, place)) = known.min_by_key(|(records, _)| *records) else {
+        let mut places = vec![std::env::temp_dir(), here];
+        places.dedup_by_key(|p| p.components().next().unwrap().as_os_str().to_owned());
+        places.retain(|p| crate::mft::records_of(p).is_some());
+        places.sort_by_key(|p| crate::mft::records_of(p));
+        if places.is_empty() {
             eprintln!("not run: this needs the rights of an administrator, and NTFS");
-            return;
-        };
+        }
+        // Each reading is of the whole table: of the larger one it is a single one.
+        for (nth, place) in places.iter().enumerate() {
+            a_real_file_table(place, if nth == 0 { 3 } else { 0 });
+        }
+    }
+
+    #[cfg(windows)]
+    fn a_real_file_table(place: &Path, rounds: usize) {
         let d = place.join(format!("diskghost-real-table-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        let output = |program: &str, args: &[&str]| {
+            let mut run = std::process::Command::new(program);
+            run.args(args).current_dir(&d).output().unwrap()
+        };
         let run = |program: &str, args: &[&str]| {
-            let made = std::process::Command::new(program)
-                .args(args)
-                .current_dir(&d)
-                .output()
-                .unwrap();
+            let made = output(program, args);
             assert!(made.status.success(), "{program} {args:?}: {made:?}");
         };
         let text: Vec<u8> = (0..300_000u32).map(|i| (i / 999) as u8).collect();
-        let names = ["plain.bin", "compressed.txt", "packed.exe", "sparse.bin"];
+        let names = ["plain.bin", "compressed.txt", "sparse.bin", "packed.exe"];
         for name in names.into_iter().chain(["a/first.bin"]) {
             write(&d.join(name), &text);
         }
@@ -1561,7 +1567,11 @@ mod tests {
         std::fs::hard_link(d.join("a/first.bin"), d.join("second.bin")).unwrap();
         run("cmd", &["/d", "/c", "mklink", "/j", "link", "a"]);
         run("compact", &["/c", "compressed.txt"]);
-        run("compact", &["/c", "/exe:xpress4k", "packed.exe"]);
+        // Not every drive can keep a file so. That of Windows can: it is made for it.
+        let packed = output("compact", &["/c", "/exe:xpress4k", "packed.exe"]);
+        let can = packed.status.success();
+        let system = std::env::var_os("SystemDrive").unwrap();
+        assert!(can || !place.starts_with(system), "{packed:?}");
         run("fsutil", &["sparse", "setflag", "sparse.bin"]);
         run(
             "fsutil",
@@ -1588,11 +1598,11 @@ mod tests {
         assert_eq!((first.1, first.3.len()), (7, 8));
         assert_eq!(first.4, [d.join("link")]);
         let size = |name: &str| first.3.iter().find(|f| f.0 == d.join(name)).unwrap().1;
-        for less in &names[1..] {
+        for less in &names[1..if can { 4 } else { 3 }] {
             assert!(size(less) < size("plain.bin"), "{less}");
         }
         // Each time the table is read right after the change, before anybody looks there.
-        for round in 0..3 {
+        for round in 0..rounds {
             for i in 0..40 {
                 write(&d.join(format!("new/{round}/{i}.bin")), &text[..1000 * i]);
             }
