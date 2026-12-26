@@ -288,8 +288,12 @@ class Said(unittest.TestCase):
         self.assertIsNone(measure.dua("\x1b[32m 40 b\x1b[39m a\n 1260 b total\n", known))
 
     def test_labels_keep_apart_and_scales_are_round(self):
-        at = charts.spread([10, 11, 12, 80], 14)
-        self.assertTrue(all(b - a > 13.9 for a, b in zip(at, at[1:])))
+        for marks in ([10, 11, 12, 80], [170, 169, 168, 167, 170, 20, 170], [0, 0, 1]):
+            at = charts.spread(marks, 14, 0, 170)
+            self.assertEqual(sorted(range(len(at)), key=lambda i: at[i]), sorted(range(len(at)), key=lambda i: marks[i]))
+            self.assertTrue(0 <= min(at) and max(at) <= 170, at)
+            at.sort()
+            self.assertTrue(all(b - a > 13.9 for a, b in zip(at, at[1:])), at)
         for most in (0.0003, 0.9, 37, 1200):
             self.assertGreaterEqual(charts.ticks(most)[-1], most)
             self.assertLessEqual(len(charts.ticks(most)), 6)

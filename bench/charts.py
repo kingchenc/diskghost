@@ -91,8 +91,9 @@ def bars(theme, title, about, panels, say):
     return d.done(y - 14)
 
 
-def spread(marks, gap):
-    """Heights for labels that keep `gap` between them, as near to their marks as goes."""
+def spread(marks, gap, top, foot):
+    """Heights for labels that keep `gap` between them, as near to their marks as goes,
+    and none above `top` or below `foot`, as long as they have room there."""
     order = sorted(range(len(marks)), key=lambda i: marks[i])
     at = [marks[i] for i in order]
     for _ in range(200):
@@ -105,6 +106,10 @@ def spread(marks, gap):
                 moved = True
         if not moved:
             break
+    for i in range(len(at)):
+        at[i] = max(at[i], top + i * gap)
+    for i in range(len(at)):
+        at[-1 - i] = min(at[-1 - i], foot - i * gap)
     out = [0.0] * len(marks)
     for i, k in enumerate(order):
         out[k] = at[i]
@@ -158,7 +163,7 @@ def over_time(theme, title, about, dates, panels, say):
                     d.line(points, color, 2.5 if ours else 1.5)
                 d.dot(*points[-1], color)
                 ends.append((who, points[-1], ours))
-            for (who, (px, py), ours), at in zip(ends, spread([p[1] for _, p, _ in ends], 14)):
+            for (who, (px, py), ours), at in zip(ends, spread([p[1] for _, p, _ in ends], 14, top, foot)):
                 d.line([(px + 6, py), (right + 12, at)], "line")
                 d.text(right + 16, at + 4, who, 11.5, "ink" if ours else "soft", bold=ours)
         y += high + 66
