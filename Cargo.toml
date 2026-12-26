@@ -9,7 +9,6 @@ edition = "2021"
 license = "MIT"
 authors = ["kingchenc"]
 repository = "https://github.com/kingchenc/diskghost"
-homepage = "https://github.com/kingchenc/diskghost"
 # The lowest that builds it; CI builds with exactly this one.
 rust-version = "1.87"
 

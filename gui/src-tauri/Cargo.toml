@@ -12,7 +12,6 @@ license = "MIT"
 authors = ["kingchenc"]
 description = "Diskghost, the desktop app: see what fills a disk, find duplicates, compare scans."
 repository = "https://github.com/kingchenc/diskghost"
-homepage = "https://github.com/kingchenc/diskghost"
 readme = "../../README.md"
 keywords = ["disk-usage", "duplicates", "filesystem", "treemap", "tauri"]
 categories = ["filesystem"]
