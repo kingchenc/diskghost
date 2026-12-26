@@ -15,6 +15,7 @@ import unittest
 import xml.dom.minidom
 from pathlib import Path
 
+import attempt
 import charts
 import measure
 import need
@@ -361,6 +362,31 @@ class Whole(unittest.TestCase):
         with self.assertRaises(SystemExit):
             write.write(root, DEFINED, self.plan, {})
         self.assertTrue((root / "result/result.json").exists())
+
+
+class Attempt(unittest.TestCase):
+    def test_commits_stand_beside_the_one_before_them(self):
+        asked = {"commits": [["old", "v1"], ["new", "abc"], ["newer", "def"]], "others": ["fclones"]}
+        tried = attempt.with_commits(DEFINED, asked)
+        self.assertEqual([t["id"] for t in tried["usage"]], [f"diskghost/commit-{i}" for i in range(3)])
+        self.assertEqual([t["id"] for t in tried["duplicates"]], [f"diskghost/commit-{i}" for i in range(3)] + ["fclones"])
+        times = {"diskghost/commit-0": 1.0, "diskghost/commit-1": 0.5, "diskghost/commit-2": 0.5, "fclones": 0.7}
+        runs = [
+            {"set": "many_small", "mode": "warm", "task": k, "seconds": [v] * 9, "memory": [9 << 20] * 9}
+            for k, v in times.items()
+        ]
+        said = attempt.said({"system": "linux", "cold": "not tried", "runs": runs, "notes": []}, tried)
+        lines = [line for line in said.splitlines() if line.startswith("| read before")]
+        self.assertEqual(len(lines), 4)
+        self.assertIn("| old | 1.00 s (1.00 s … 1.00 s) |", lines[0])
+        self.assertIn("**▼ 50 %**", lines[1])
+        self.assertIn("(500 ms … 500 ms), the same |", lines[2])
+        self.assertTrue(lines[3].endswith("| fclones | 700 ms (700 ms … 700 ms) | 9.0 MB (9.0 MB … 9.0 MB) |"), lines[3])
+
+    def test_what_is_tried_gets_into_no_result(self):
+        flow = (Path(__file__).parents[1] / ".github/workflows/try.yml").read_text(encoding="utf-8")
+        self.assertNotIn("contents: write", flow)
+        self.assertRegex(flow, r"(?m)^cache-mode: none$")
 
 
 class Slow(unittest.TestCase):

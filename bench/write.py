@@ -156,13 +156,31 @@ def ranked(one, defined, name, mode, what="seconds"):
     return sorted(rows, key=lambda r: r[1])
 
 
-def against_before(result, defined):
-    """Our release held against the one before it, both measured by turns in this run.
+def compared(new, old, what):
+    """Two that ran by turns: what each needs, and whether that is another amount.
 
     Another one for sure only where there are runs enough of both, and the middle values
     lie further apart than all runs of either: machines that others use too make differences of a tenth out of nothing. One
     stray run would hide a real one that way, so where they do without the fastest and
     the slowest it is `maybe`: shown, and never at the top."""
+    if not new[what] or not old[what]:
+        return None
+    a, b = middle(old, what), middle(new, what)
+    least = {"seconds": 0.002, "memory": 2 << 20}[what]
+    beyond = lambda stray: abs(b - a) > max(
+        wide(new[what], stray), wide(old[what], stray), 0.05 * a, least
+    )
+    few = min(len(new[what]), len(old[what])) < ENOUGH
+    return {
+        "before": a,
+        "now": b,
+        "is": "same" if not beyond(True) else "more" if b > a else "less",
+        "maybe": few or not beyond(False),
+    }
+
+
+def against_before(result, defined):
+    """Our release held against the one before it, both measured by turns in this run."""
     out = []
     for system, one in result["systems"].items():
         for name in SETS:
@@ -174,20 +192,11 @@ def against_before(result, defined):
                     row = {"system": system, "set": name, "mode": mode, "task": says}
                     for what in ("seconds", "memory"):
                         # What they need is the same however the folder is read.
-                        if not new[what] or not old[what] or (what == "memory" and mode != "warm"):
+                        if what == "memory" and mode != "warm":
                             continue
-                        a, b = middle(old, what), middle(new, what)
-                        least = {"seconds": 0.002, "memory": 2 << 20}[what]
-                        beyond = lambda stray: abs(b - a) > max(
-                            wide(new[what], stray), wide(old[what], stray), 0.05 * a, least
-                        )
-                        few = min(len(new[what]), len(old[what])) < ENOUGH
-                        row[what] = {
-                            "before": a,
-                            "now": b,
-                            "is": "same" if not beyond(True) else "more" if b > a else "less",
-                            "maybe": few or not beyond(False),
-                        }
+                        got = compared(new, old, what)
+                        if got:
+                            row[what] = got
                     out.append(row)
     return out
 

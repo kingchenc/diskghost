@@ -1,0 +1,53 @@
+name: Try
+
+# A change of Diskghost measured before it is released: bench/attempt.py builds the commits
+# that `try.json` names and lets them run by turns, on each system. Only for branches
+# `try-...`, which are thrown away. The figures lie at the run; nothing is written down.
+on:
+  push:
+    branches: ["try-*"]
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The name git gives a first branch: where none is set, it asks for one at each checkout.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  try:
+    name: ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux, on: ubuntu-latest }
+          - { system: windows, on: windows-latest }
+          - { system: macos, on: macos-latest }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
+      - name: Build and measure
+        env:
+          # Asked for the releases of the others, where there are any.
+          GH_TOKEN: ${{ github.token }}
+        run: python3 bench/attempt.py try.json ${{ matrix.system }}.json
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tried-${{ matrix.system }}
+          path: ${{ matrix.system }}.json
