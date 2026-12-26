@@ -711,21 +711,56 @@ mod system {
         }
     }
 
-    pub(super) struct Found(DirEntry);
+    pub(super) enum Found {
+        /// With all that is asked of a file.
+        #[cfg(target_os = "macos")]
+        Listed(crate::bulk::Entry),
+        Plain(DirEntry),
+    }
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn entries(
         dir: &Path,
     ) -> std::io::Result<impl Iterator<Item = std::io::Result<Found>>> {
-        Ok(std::fs::read_dir(dir)?.map(|e| e.map(Found)))
+        Ok(std::fs::read_dir(dir)?.map(|e| e.map(Found::Plain)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn entries(
+        dir: &Path,
+    ) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<Found>>>> {
+        match crate::bulk::Entries::open(dir) {
+            Ok(all) => Ok(Box::new(all.map(|e| e.map(Found::Listed)))),
+            // Not every file system can be asked that way.
+            Err(_) => {
+                let all = std::fs::read_dir(dir)?;
+                Ok(Box::new(all.map(|e| e.map(Found::Plain))))
+            }
+        }
     }
 
     impl Found {
         pub(super) fn path(&self) -> PathBuf {
-            self.0.path()
+            match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => e.path.clone(),
+                Found::Plain(e) => e.path(),
+            }
         }
 
         pub(super) fn kind(&self) -> Option<Kind> {
-            let kind = self.0.file_type().ok()?;
+            let kind = match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => {
+                    return Some(match e.kind()? {
+                        crate::bulk::Kind::File => Kind::File,
+                        crate::bulk::Kind::Dir => Kind::Dir,
+                        crate::bulk::Kind::Link => Kind::Link,
+                        crate::bulk::Kind::Other => Kind::Other,
+                    })
+                }
+                Found::Plain(e) => e.file_type().ok()?,
+            };
             Some(if kind.is_symlink() {
                 Kind::Link
             } else if kind.is_dir() {
@@ -738,12 +773,36 @@ mod system {
         }
 
         pub(super) fn device(&self) -> Option<u64> {
-            device(&self.0.metadata().ok()?, Path::new(""))
+            // The folder itself is asked: a listing can say what lies below a mount.
+            let meta = match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => std::fs::symlink_metadata(&e.path),
+                Found::Plain(e) => e.metadata(),
+            };
+            device(&meta.ok()?, Path::new(""))
         }
 
         pub(super) fn measure(&self, _volume: Volume, follow: bool) -> Option<Measured> {
-            let meta = self.0.metadata().ok()?;
-            Some(measured(&meta, &self.0.path(), follow, false))
+            match self {
+                #[cfg(target_os = "macos")]
+                Found::Listed(e) => {
+                    let facts = e.facts()?;
+                    let twice = facts.names > 1 || follow;
+                    let id = twice.then(|| crate::names::numbered(facts.device, facts.number));
+                    Some(Measured {
+                        size: facts.allocated,
+                        length: facts.length,
+                        modified: facts.modified,
+                        known: id.flatten().map(|id| Known { id, by_link: false }),
+                        number: facts.number,
+                        away: facts.in_cloud,
+                    })
+                }
+                Found::Plain(e) => {
+                    let meta = e.metadata().ok()?;
+                    Some(measured(&meta, &e.path(), follow, false))
+                }
+            }
         }
     }
 

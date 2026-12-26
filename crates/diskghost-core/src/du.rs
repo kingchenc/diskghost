@@ -546,8 +546,12 @@ mod portable {
     /// An entry with its figures, or nothing where it is gone since the folder
     /// was read: what was beside it still counts.
     pub(super) fn entry(e: &DirEntry, every: bool) -> Result<Option<Item>> {
-        match e.metadata() {
-            Ok(meta) => Ok(Some(item(e.path(), &meta, every))),
+        asked(e.path(), e.metadata(), every)
+    }
+
+    fn asked(path: PathBuf, said: Result<Metadata>, every: bool) -> Result<Option<Item>> {
+        match said {
+            Ok(meta) => Ok(Some(item(path, &meta, every))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -556,6 +560,34 @@ mod portable {
     pub(super) fn list(dir: &Path, _volume: u64, every: bool) -> Result<Listing> {
         let own = std::fs::metadata(dir)?;
         let mut items = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Ok(all) = crate::bulk::Entries::open(dir) {
+            for e in all {
+                let e = e?;
+                let Some(facts) = e.listed() else {
+                    items.extend(asked(
+                        e.path.clone(),
+                        std::fs::symlink_metadata(&e.path),
+                        every,
+                    )?);
+                    continue;
+                };
+                let id = (every || facts.names > 1).then_some((facts.device, facts.number));
+                items.push(Item {
+                    path: e.path,
+                    kind: ItemKind::File,
+                    length: facts.length,
+                    apparent: facts.length,
+                    allocated: facts.allocated,
+                    id,
+                });
+            }
+            return Ok(Listing {
+                items,
+                apparent: own.len(),
+                allocated: figures(&own, false).0,
+            });
+        }
         for e in std::fs::read_dir(dir)? {
             items.extend(entry(&e?, every)?);
         }

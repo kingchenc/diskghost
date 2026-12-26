@@ -25,6 +25,8 @@
 #[cfg(all(test, target_os = "linux"))]
 mod as_root;
 mod bounds;
+#[cfg(target_os = "macos")]
+mod bulk;
 mod careful;
 mod disk;
 mod drives;
