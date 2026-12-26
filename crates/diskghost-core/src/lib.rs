@@ -404,11 +404,11 @@ pub(crate) fn is_excluded(glob: &globset::GlobSet, root: &Path, path: &Path) -> 
 /// footprint, or a folder full of placeholders is reported wildly too large.
 #[cfg(windows)]
 pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
-    use std::os::windows::fs::MetadataExt;
-    size_by_attributes(meta.file_attributes(), meta.file_size(), path)
+    compressed_size(path).unwrap_or(meta.len())
 }
 
-/// [`on_disk_size`] of a file whose attributes and length are known.
+/// [`on_disk_size`] of a file whose attributes and length are known, for a whole
+/// drive of them: asked only where the attributes say that it can differ.
 #[cfg(windows)]
 pub(crate) fn size_by_attributes(attributes: u32, length: u64, path: &Path) -> u64 {
     // Only these attributes can make on-disk size diverge from the logical
