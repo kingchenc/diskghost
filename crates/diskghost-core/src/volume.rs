@@ -35,6 +35,18 @@ impl Volume {
         locate(self)
     }
 
+    /// The path of a file that was `shown` at a path of this volume, now that the
+    /// volume is mounted at `root`: the same one while that is where it was. On a
+    /// Mac it is another than the volume's own, `/Users/...` for
+    /// `/System/Volumes/Data/Users/...`.
+    pub(crate) fn path_now(&self, root: &Path, below: &Path, shown: &str) -> PathBuf {
+        if !cfg!(windows) && self.at == readable(root) {
+            shown.into()
+        } else {
+            readable(&root.join(below)).into()
+        }
+    }
+
     fn is(&self, other: &Volume) -> bool {
         // A volume of Windows has 32 bits to be known by: not enough alone.
         self.id.is_some()

@@ -1169,25 +1169,26 @@ impl Preview {
         self.sift_again()
     }
 
-    fn roots(&self) -> Vec<Option<PathBuf>> {
+    fn roots(&self) -> Roots {
         let all = self.head.volumes.iter();
-        all.map(|v| v.locate().ok()).collect()
+        all.map(|v| (v.clone(), v.locate().ok())).collect()
     }
 }
+
+/// The volumes of a plan, and where each is mounted now.
+type Roots = Vec<(Volume, Option<PathBuf>)>;
 
 /// Where a file is, now that its volume is at another place perhaps.
-fn now_at(roots: &[Option<PathBuf>], f: &Face) -> PathBuf {
+fn now_at(roots: &Roots, f: &Face) -> PathBuf {
     let place = &f.file.place;
-    let root = roots.get(place.volume as usize).and_then(Option::as_ref);
-    let now = root.and_then(|root| Some(root.join(place.below()?)));
-    match now {
-        // The same path, as the scans have it.
-        Some(now) if crate::volume::readable(&now) != place.shown => now,
-        _ => PathBuf::from(&place.shown),
-    }
+    let now = roots.get(place.volume as usize).and_then(|(volume, root)| {
+        let below = place.below()?;
+        Some(volume.path_now(root.as_ref()?, &below, &place.shown))
+    });
+    now.unwrap_or_else(|| PathBuf::from(&place.shown))
 }
 
-fn there(roots: &[Option<PathBuf>], f: &Face) -> bool {
+fn there(roots: &Roots, f: &Face) -> bool {
     let gone = std::fs::symlink_metadata(now_at(roots, f));
     !gone.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }

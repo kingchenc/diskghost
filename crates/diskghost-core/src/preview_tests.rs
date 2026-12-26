@@ -516,16 +516,19 @@ fn only_what_is_on_is_written_and_the_opened_plan_stays_as_it_was() {
         .any(|f| f.ends_with("b.txt") || f.ends_with("/b.txt")));
     // What is held is listed by its old place, and one of them brought back.
     let folder = held_plans(&opts.data).remove(0).folder;
-    let held = held_files(Path::new(&folder)).unwrap();
+    let held = held_files(Path::new(&folder), &opts.data).unwrap();
     let paths: Vec<String> = held.iter().map(|h| c.below(&h.path)).collect();
     assert_eq!(paths, ["a.jpg", "copies/b.txt"]);
     let only = Path::new(&held[1].path);
     undo(Some(&folder), Some(only), &opts.data, &Progress::default()).unwrap();
-    assert_eq!(held_files(Path::new(&folder)).unwrap(), held[..1]);
+    assert_eq!(
+        held_files(Path::new(&folder), &opts.data).unwrap(),
+        held[..1]
+    );
     let sum = p.look_for_returned().unwrap();
     assert_eq!((sum.groups, sum.on), (4, On::default()));
     assert!(c.files(&mut p).contains(&"copies/b.txt".into()));
-    assert!(held_files(&c.d.join("nowhere")).is_err());
+    assert!(held_files(&c.d.join("nowhere"), &opts.data).is_err());
     c.done();
 }
 
