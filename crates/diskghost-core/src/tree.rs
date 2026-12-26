@@ -1524,6 +1524,91 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// The table of a real drive, read as a whole, says the same of a folder as the folder
+    /// itself: also of what was written or deleted a moment ago. Only an administrator can
+    /// read it, as GitHub's machine is one; anywhere else this says that it did nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_real_file_table_says_what_is_there_now() {
+        // Of two drives the one with the smaller table: it is read whole, four times.
+        let here = std::env::current_dir().unwrap();
+        let places = [std::env::temp_dir(), here];
+        let known = places
+            .iter()
+            .filter_map(|p| Some((crate::mft::records_of(p)?, p)));
+        let Some((_, place)) = known.min_by_key(|(records, _)| *records) else {
+            eprintln!("not run: this needs the rights of an administrator, and NTFS");
+            return;
+        };
+        let d = place.join(format!("diskghost-real-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let made = std::process::Command::new(program)
+                .args(args)
+                .current_dir(&d)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{program} {args:?}: {made:?}");
+        };
+        let text: Vec<u8> = (0..300_000u32).map(|i| (i / 999) as u8).collect();
+        let names = ["plain.bin", "compressed.txt", "packed.exe", "sparse.bin"];
+        for name in names.into_iter().chain(["a/first.bin"]) {
+            write(&d.join(name), &text);
+        }
+        write(&d.join("a/deep/Ä ö 漢字.txt"), b"small");
+        write(&d.join("a/empty.txt"), b"");
+        std::fs::hard_link(d.join("a/first.bin"), d.join("second.bin")).unwrap();
+        run("cmd", &["/d", "/c", "mklink", "/j", "link", "a"]);
+        run("compact", &["/c", "compressed.txt"]);
+        run("compact", &["/c", "/exe:xpress4k", "packed.exe"]);
+        run("fsutil", &["sparse", "setflag", "sparse.bin"]);
+        run(
+            "fsutil",
+            &["sparse", "setrange", "sparse.bin", "0", "262144"],
+        );
+
+        let said = |mft: bool| {
+            let opts = Options {
+                mft,
+                ..Options::default()
+            };
+            let mut t = ScanTree::build(&d, &opts, &Progress::default());
+            let (engine, why) = (t.engine(), t.mft_fallback());
+            assert_eq!(engine, if mft { "mft" } else { "walk" }, "{why:?}");
+            let r = t.root_report(1000);
+            let file = |f: &FileEntry| (f.path.clone(), f.size, f.logical_size, f.counted);
+            let mut files: Vec<_> = r.top_files.iter().map(file).collect();
+            files.sort();
+            t.others.sort();
+            (r.total_size, r.total_files, r.total_dirs, files, t.others)
+        };
+        let first = said(true);
+        assert_eq!(first, said(false));
+        assert_eq!((first.1, first.3.len()), (7, 8));
+        assert_eq!(first.4, [d.join("link")]);
+        let size = |name: &str| first.3.iter().find(|f| f.0 == d.join(name)).unwrap().1;
+        for less in &names[1..] {
+            assert!(size(less) < size("plain.bin"), "{less}");
+        }
+        // Each time the table is read right after the change, before anybody looks there.
+        for round in 0..3 {
+            for i in 0..40 {
+                write(&d.join(format!("new/{round}/{i}.bin")), &text[..1000 * i]);
+            }
+            if round > 0 {
+                std::fs::remove_dir_all(d.join(format!("new/{}", round - 1))).unwrap();
+            }
+            let other = d.join(format!("a/moved {round}.bin"));
+            std::fs::rename(d.join("plain.bin"), &other).unwrap();
+            write(&d.join("plain.bin"), &text[..100_000 * (round + 1)]);
+            let table = said(true);
+            assert_eq!(table.1, 7 + 40 + round as u64 + 1, "round {round}");
+            assert_eq!(table, said(false), "round {round}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A scan that is broken off, to go on by the file table, leaves nothing behind.
     #[cfg(windows)]
     #[test]
