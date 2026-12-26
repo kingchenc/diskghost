@@ -10,8 +10,8 @@
 //!
 //! What is counted matches the walk: the unnamed data stream of each file
 //! (logical size, or the allocated size for sparse / compressed / cloud files),
-//! one entry per hard link (and which are one file), symbolic links and junctions skipped, NTFS
-//! metafiles (`$MFT`, `$Extend`, …) left out.
+//! one entry per hard link (and which are one file), symbolic links and junctions named and not
+//! followed, NTFS metafiles (`$MFT`, `$Extend`, …) left out.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -684,6 +684,9 @@ pub(crate) struct Entry<'a> {
     /// The number Windows says it has.
     pub(crate) number: u64,
     pub(crate) name: &'a OsString,
+    /// A symlink, a junction or the like: neither counted nor followed.
+    pub(crate) link: bool,
+    /// A folder, and no link to one.
     pub(crate) is_dir: bool,
     /// A cloud placeholder (file or folder): sizes and contents must be
     /// asked from Windows.
@@ -747,6 +750,12 @@ impl Table {
         }
     }
 
+    /// This record is a link.
+    #[cfg(test)]
+    pub(crate) fn make_link(&mut self, record: usize) {
+        self.nodes[record].as_mut().unwrap().surrogate = true;
+    }
+
     /// Read the MFT of the volume holding `root`.
     pub(crate) fn read(
         root: &Path,
@@ -759,7 +768,7 @@ impl Table {
         for (index, n) in nodes.iter().enumerate() {
             let Some(n) = n else { continue };
             let index = index as u64;
-            if (index < FIRST_USER_RECORD && index != ROOT) || n.surrogate {
+            if index < FIRST_USER_RECORD && index != ROOT {
                 continue;
             }
             for (k, (parent, _)) in n.names.iter().enumerate() {
@@ -802,7 +811,8 @@ impl Table {
                 record: u64::from(l.1),
                 number: u64::from(n.used) << 48 | u64::from(l.1),
                 name: &n.names[l.2 as usize].1,
-                is_dir: n.is_dir,
+                link: n.surrogate,
+                is_dir: n.is_dir && !n.surrogate,
                 cloud: n.cloud || self.synced.contains(&u64::from(l.1)),
                 size: n.size.0,
                 logical: n.size.1,
@@ -888,6 +898,10 @@ pub(crate) fn walk(
         for e in table.children(dir) {
             let p = path.join(e.name);
             if rules.excluded(&p) {
+                continue;
+            }
+            if e.link {
+                b.others.push(p);
                 continue;
             }
             if rules.ignored(&p, None) {

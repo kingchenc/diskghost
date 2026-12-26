@@ -78,8 +78,8 @@ pub struct ScanTree {
     /// Lower-cased file extensions, indexed by [`FileRec::ext`].
     exts: Vec<Box<str>>,
     skipped: u64,
-    /// Links, sockets, devices: seen by the directory walk, neither counted nor
-    /// followed. The MFT and a snapshot do not say them.
+    /// Links, sockets, devices: seen, and neither counted nor followed. A snapshot
+    /// does not say them.
     pub(crate) others: Vec<PathBuf>,
     /// What was left out by intent, by path once the walk is done.
     not_entered: Vec<NotEntered>,
@@ -324,7 +324,10 @@ impl Builder {
             let (mut size, mut count) = (0u64, 0u64);
             let (mut folders, mut files) = (Vec::new(), Vec::new());
             for e in table.children(dir) {
-                if e.is_dir {
+                if e.link {
+                    let path = self.tree.path_of(id).join(e.name);
+                    self.tree.others.push(path);
+                } else if e.is_dir {
                     if recorder.is_some() {
                         folders.push(PathBuf::from(e.name));
                     }
@@ -1405,9 +1408,16 @@ mod tests {
     #[test]
     fn the_file_table_counts_as_the_walk_does() {
         let (d, big, own) = with_names("mft");
+        // A link to a folder that needs no right to be made.
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j", "b\\link", "a"])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
         let walked = scanned(&d);
         // `d` as a folder "r" of drive C, its records in no order.
-        let table = crate::mft::Table::of(&[
+        let mut table = crate::mft::Table::of(&[
             (40, true, &[(5, "r")], 0),
             (44, true, &[(40, "a")], 0),
             (41, true, &[(40, "b")], 0),
@@ -1419,7 +1429,11 @@ mod tests {
                 big,
             ),
             (43, false, &[(41, "own.txt")], own),
+            (46, true, &[(41, "link")], 0),
+            // As if the table led on behind it, which is not gone after.
+            (47, false, &[(46, "behind.txt")], own),
         ]);
+        table.make_link(46);
         let root = Path::new(r"C:\r");
         let mut b = builder(root);
         let p = Progress::default();
@@ -1452,6 +1466,8 @@ mod tests {
             (r.total_size, r.total_files, r.other_names, files, dirs)
         };
         assert_eq!(shown(&tree, root), shown(&walked, &d));
+        assert_eq!(tree.others, [root.join(r"b\link")]);
+        assert_eq!(walked.others, [d.join(r"b\link")]);
         assert_eq!(tree.root_report(0).total_size, big + own);
         std::fs::remove_dir_all(&d).ok();
     }
