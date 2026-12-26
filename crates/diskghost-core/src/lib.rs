@@ -379,7 +379,28 @@ pub struct ReclaimReport {
     pub reclaimed: u64,
     /// The files left as they were, each with the reason.
     pub errors: Vec<String>,
+    /// The same, for programs.
+    pub left: Vec<LeftCopy>,
     pub dry_run: bool,
+}
+
+/// A copy that [`reclaim`] left as it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeftCopy {
+    pub path: PathBuf,
+    /// The file that was to stay.
+    pub kept: PathBuf,
+    pub reason: Why,
+    /// The reason in words.
+    pub why: String,
+}
+
+impl LeftCopy {
+    /// Whether it was left because nothing proves that it is a copy: it may be the
+    /// kept file itself, seen at a second place.
+    pub fn in_doubt(&self) -> bool {
+        self.reason == Why::PerhapsOneFile
+    }
 }
 
 /// How to remove a path with [`remove_path`].
@@ -632,6 +653,7 @@ pub fn reclaim(
         removed: 0,
         reclaimed: 0,
         errors: Vec::new(),
+        left: Vec::new(),
         dry_run,
     };
     for copy in remove.iter().filter(|c| c.path != keep.path) {
@@ -640,9 +662,16 @@ pub fn reclaim(
                 report.removed += 1;
                 report.reclaimed = report.reclaimed.saturating_add(freed);
             }
-            Err(why) => report
-                .errors
-                .push(format!("{}: {why}", copy.path.display())),
+            Err(why) => {
+                let text = format!("{}: {why}", copy.path.display());
+                report.errors.push(text);
+                report.left.push(LeftCopy {
+                    path: copy.path.clone(),
+                    kept: keep.path.clone(),
+                    why: why.to_string(),
+                    reason: why,
+                });
+            }
         }
     }
     report

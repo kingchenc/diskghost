@@ -652,6 +652,7 @@ async fn reclaim_dupes(
         let mut removed = 0usize;
         let mut reclaimed = 0u64;
         let mut errors = Vec::new();
+        let mut left = Vec::new();
         let mut done = Vec::new();
         // One path at a time, so the outcome of each is known exactly: the
         // view drops just those copies instead of searching again.
@@ -662,6 +663,7 @@ async fn reclaim_dupes(
                 removed += r.removed;
                 reclaimed += r.reclaimed;
                 errors.extend(r.errors);
+                left.extend(r.left);
                 if r.removed > 0 {
                     done.push(p.path);
                 }
@@ -676,6 +678,7 @@ async fn reclaim_dupes(
                 removed,
                 reclaimed,
                 errors,
+                left,
                 dry_run,
             },
             done,

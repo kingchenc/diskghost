@@ -988,6 +988,7 @@ fn run_reclaim(
         removed: 0,
         reclaimed: 0,
         errors: Vec::new(),
+        left: Vec::new(),
         dry_run,
     };
     for g in groups {
@@ -999,6 +1000,7 @@ fn run_reclaim(
         total.removed += report.removed;
         total.reclaimed += report.reclaimed;
         total.errors.extend(report.errors);
+        total.left.extend(report.left);
     }
     total
 }
@@ -1021,4 +1023,31 @@ fn print_reclaim(r: &ReclaimReport) {
         print!(", {} left as they are", r.errors.len());
     }
     println!();
+    if let Some(hint) = doubt_hint(r.left.iter().filter(|l| l.in_doubt()).count()) {
+        println!("{hint}");
+    }
+}
+
+/// What to do about copies that were left because nothing proves that they are any.
+fn doubt_hint(copies: usize) -> Option<String> {
+    (copies > 0).then(|| {
+        format!(
+            "  {copies} of them in doubt: a network drive, an overlay (containers) or a Windows\n  \
+             drive seen from WSL can show the kept file itself at a second place, and\n  \
+             nothing here can tell. If you know that one is a real copy, delete it yourself."
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_hint_comes_only_with_a_doubt() {
+        assert_eq!(super::doubt_hint(0), None);
+        let hint = super::doubt_hint(2).unwrap();
+        assert!(hint.starts_with("  2 of them in doubt") && hint.lines().count() == 3);
+        assert!(hint
+            .lines()
+            .all(|l| l.starts_with("  ") && !l.starts_with("   ")));
+    }
 }

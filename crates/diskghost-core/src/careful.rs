@@ -312,6 +312,10 @@ pub(crate) enum Proof {
 /// numbers nor a look at the kept path say enough there. Nor does anything else:
 /// an overlay can have a file's rights and times itself, and its content elsewhere.
 pub(crate) fn proof(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<Proof, Why> {
+    #[cfg(test)]
+    if tests::IN_DOUBT.get() {
+        return Err(Why::PerhapsOneFile);
+    }
     system::proof(kept, copy)
 }
 
@@ -1235,6 +1239,8 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     thread_local! {
+        /// As between a disk and a server: nothing tells two files from one.
+        pub(crate) static IN_DOUBT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Folders in which nothing can be looked at.
         pub(crate) static UNREADABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1533,6 +1539,40 @@ pub(crate) mod tests {
         let another = mount(&k, kf.id.volume) == Mount::Another;
         let _ = (std::fs::remove_file(k), std::fs::remove_file(c));
         another
+    }
+
+    /// In doubt nothing is removed, and it is said which copy stays and why.
+    #[test]
+    fn in_doubt_a_copy_stays_and_is_named() {
+        use crate::{reclaim, ReclaimAction::*};
+        let d = tmpdir("doubt");
+        let (k, kf, c, cf) = two(&d);
+        let seen = |path: &Path, facts: &Facts| Seen {
+            path: path.to_path_buf(),
+            modified: Some(facts.modified),
+        };
+        for action in [Delete, Trash, Hardlink] {
+            for dry_run in [true, false] {
+                IN_DOUBT.set(true);
+                let copies = [seen(&c, &cf)];
+                let r = reclaim(&d, &seen(&k, &kf), &copies, 9_000, action, dry_run);
+                IN_DOUBT.set(false);
+                assert_eq!((r.removed, r.reclaimed, r.errors.len()), (0, 0, 1));
+                assert!(r.left[0].in_doubt());
+                let json = serde_json::to_value(&r).unwrap();
+                let left = &json["left"][0];
+                assert_eq!(left["path"], c.to_str().unwrap());
+                assert_eq!(left["kept"], k.to_str().unwrap());
+                assert_eq!(left["reason"], "perhaps_one_file");
+                assert!(left["why"].as_str().unwrap().contains("another mount"));
+                assert_eq!((look(&k), look(&c)), (Ok(kf), Ok(cf)));
+            }
+        }
+        // Another reason is no doubt.
+        std::fs::remove_file(&k).unwrap();
+        let r = reclaim(&d, &seen(&k, &kf), &[seen(&c, &cf)], 9_000, Delete, false);
+        assert!(r.left[0].reason == Why::KeptGone && !r.left[0].in_doubt());
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// Asked by the name alone the copy is away for a moment, and back as it was.
