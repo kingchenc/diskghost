@@ -17,7 +17,8 @@
 //!
 //! Links are never followed (the path given is). What makes the figures no
 //! longer `du`'s is counted instead of hidden: `skipped`, `odd`, `links`,
-//! `shared`.
+//! `shared`. Of paths that lie in each other, what is in both is in the figure of
+//! the one given first.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -71,8 +72,9 @@ pub struct DuChild {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DuReport {
     pub paths: Vec<DuPath>,
-    /// One file has names in two of the parts told apart here (two paths, or
-    /// two children): it is counted in one of them, which one is by chance.
+    /// One file is in two of the parts told apart here, by two names or because
+    /// one path lies in the other: it is counted in one of them - of two paths the
+    /// one given first, of two children one by chance.
     pub shared: bool,
 }
 
@@ -85,7 +87,7 @@ struct Item {
     /// The length and the allocation as they are now.
     apparent: u64,
     allocated: u64,
-    /// Set where the file may have another name.
+    /// Set where the file may be met again.
     id: Option<Id>,
 }
 
@@ -152,6 +154,8 @@ struct Walk<'a> {
     /// The number of this path's own part; its children's come after it.
     first_part: u32,
     volume: u64,
+    /// A file can be met again without having another name.
+    every: bool,
     own: Part,
     /// Set once, as the path's own listing is there, before any child is read.
     children: OnceLock<Vec<(PathBuf, Part)>>,
@@ -175,7 +179,7 @@ impl Walk<'_> {
     }
 
     fn visit<'s>(&'s self, s: &rayon::Scope<'s>, dir: &Path, part: usize, root: bool) {
-        let Ok(listing) = list(dir, self.volume) else {
+        let Ok(listing) = list(dir, self.volume, self.every) else {
             self.skipped.fetch_add(1, Relaxed);
             return;
         };
@@ -225,6 +229,18 @@ impl Walk<'_> {
     }
 }
 
+/// Whether one of the paths lies in another, or is the same.
+fn overlap(paths: &[PathBuf]) -> bool {
+    if paths.len() < 2 {
+        return false;
+    }
+    let own = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    let mut all: Vec<PathBuf> = paths.iter().map(own).collect();
+    // Sorted, what lies in a path comes right after it.
+    all.sort();
+    all.windows(2).any(|two| two[1].starts_with(&two[0]))
+}
+
 /// Measure each of `paths` - a folder or a file - as `du` does. With `each`, the
 /// folders right below are told apart. A file with several names counts once
 /// over all of `paths`. Fails where a path is not there.
@@ -235,15 +251,17 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
         .thread_name(|i| format!("diskghost-du-{i}"))
         .build()
         .map_err(std::io::Error::other)?;
+    let every = overlap(paths);
     let seen = Seen::new();
     let mut report = DuReport::default();
     let mut parts = 0u32;
     for path in paths {
-        let (root, volume) = look(path)?;
+        let (root, volume) = look(path, every)?;
         let walk = Walk {
             seen: &seen,
             first_part: parts,
             volume,
+            every,
             own: Part::default(),
             children: OnceLock::new(),
             each,
@@ -362,7 +380,7 @@ mod windows {
 
     /// The path given: a file with its figures, or nothing for a folder - and
     /// the volume it lies on.
-    pub(super) fn look(path: &Path) -> Result<(Option<Item>, u64)> {
+    pub(super) fn look(path: &Path, _every: bool) -> Result<(Option<Item>, u64)> {
         let file = opened(path, ATTRIBUTES, 0)?;
         let id = crate::dupes::file_id(&file)
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "no file ids on this volume"))?;
@@ -427,7 +445,7 @@ mod windows {
     }
 
     /// Everything a folder says of itself and its entries.
-    pub(super) fn list(dir: &Path, volume: u64) -> Result<Listing> {
+    pub(super) fn list(dir: &Path, volume: u64, _every: bool) -> Result<Listing> {
         let entries = Entries::of(dir, opened(dir, LIST, 0)?);
         let own = standard(entries.file())?;
         let mut out = Listing {
@@ -488,18 +506,18 @@ mod portable {
     use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
-    fn figures(meta: &Metadata) -> (u64, Option<Id>) {
+    fn figures(meta: &Metadata, every: bool) -> (u64, Option<Id>) {
         use std::os::unix::fs::MetadataExt;
-        let id = (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()));
+        let id = (every || meta.nlink() > 1).then(|| (meta.dev(), meta.ino()));
         (meta.blocks() * 512, id)
     }
     #[cfg(not(unix))]
-    fn figures(meta: &Metadata) -> (u64, Option<Id>) {
+    fn figures(meta: &Metadata, _every: bool) -> (u64, Option<Id>) {
         (meta.len(), None)
     }
 
-    fn item(path: PathBuf, meta: &Metadata) -> Item {
-        let (allocated, id) = figures(meta);
+    fn item(path: PathBuf, meta: &Metadata, every: bool) -> Item {
+        let (allocated, id) = figures(meta, every);
         let kind = if meta.is_dir() {
             ItemKind::Dir
         } else if meta.is_file() {
@@ -519,31 +537,32 @@ mod portable {
         }
     }
 
-    pub(super) fn look(path: &Path) -> Result<(Option<Item>, u64)> {
+    pub(super) fn look(path: &Path, every: bool) -> Result<(Option<Item>, u64)> {
         let meta = std::fs::metadata(path)?;
-        Ok(((!meta.is_dir()).then(|| item(path.to_path_buf(), &meta)), 0))
+        let file = !meta.is_dir();
+        Ok((file.then(|| item(path.to_path_buf(), &meta, every)), 0))
     }
 
     /// An entry with its figures, or nothing where it is gone since the folder
     /// was read: what was beside it still counts.
-    pub(super) fn entry(e: &DirEntry) -> Result<Option<Item>> {
+    pub(super) fn entry(e: &DirEntry, every: bool) -> Result<Option<Item>> {
         match e.metadata() {
-            Ok(meta) => Ok(Some(item(e.path(), &meta))),
+            Ok(meta) => Ok(Some(item(e.path(), &meta, every))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    pub(super) fn list(dir: &Path, _volume: u64) -> Result<Listing> {
+    pub(super) fn list(dir: &Path, _volume: u64, every: bool) -> Result<Listing> {
         let own = std::fs::metadata(dir)?;
         let mut items = Vec::new();
         for e in std::fs::read_dir(dir)? {
-            items.extend(entry(&e?)?);
+            items.extend(entry(&e?, every)?);
         }
         Ok(Listing {
             items,
             apparent: own.len(),
-            allocated: figures(&own).0,
+            allocated: figures(&own, false).0,
         })
     }
 }
@@ -609,6 +628,46 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// Every system alike: what lies in two of the paths is in the figure of the
+    /// one given first, and `shared` says so.
+    #[test]
+    fn a_path_and_one_inside_it() {
+        let d = tmpdir("inside");
+        write(&d.join("own.bin"), 200_000);
+        write(&d.join("in/deep/big.bin"), 300_000);
+        let inside = d.join("in");
+        let outer = one(&d, false);
+        let inner = one(&inside, false);
+        // Room for the folders' own space, which each path has.
+        let about = |figure: u64, bytes: u64| (bytes..bytes + 60_000).contains(&figure);
+        let both = |paths: &[&Path]| {
+            let paths: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+            let r = du(&paths, false, None).unwrap();
+            assert!(r.shared, "{paths:?}");
+            // What is there, and how much of it by name, is said of each path.
+            for (p, path) in r.paths.iter().zip(&paths) {
+                let alone = if path.ends_with("in") { &inner } else { &outer };
+                assert_eq!((p.files, p.length), (alone.files, alone.length));
+            }
+            (r.paths[0].allocated, r.paths[1].allocated)
+        };
+        let (first, second) = both(&[&d, &inside]);
+        assert_eq!(first, outer.allocated);
+        assert!(about(second, 0), "{second}");
+        let (first, second) = both(&[&inside, &d]);
+        assert_eq!(first, inner.allocated);
+        assert!(about(second, 200_000), "{second}");
+        // The same path twice, and one spelled in another way.
+        let (first, second) = both(&[&d, &d]);
+        assert!(first == outer.allocated && about(second, 0), "{second}");
+        let (_, second) = both(&[&d, &d.join("in/../in")]);
+        assert!(about(second, 0), "{second}");
+        // Side by side nothing is shared.
+        let apart = du(&[inside, d.join("own.bin")], false, None).unwrap();
+        assert!(!apart.shared && about(apart.paths[1].allocated, 200_000));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn each_folder_right_below_with_all_it_holds() {
         let d = tmpdir("each");
@@ -668,9 +727,9 @@ mod tests {
         let d = tmpdir("vanished");
         write(&d.join("gone.tmp"), 10);
         let read = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap();
-        assert!(super::portable::entry(&read).unwrap().is_some());
+        assert!(super::portable::entry(&read, false).unwrap().is_some());
         std::fs::remove_file(d.join("gone.tmp")).unwrap();
-        assert!(super::portable::entry(&read).unwrap().is_none());
+        assert!(super::portable::entry(&read, false).unwrap().is_none());
         std::fs::remove_dir_all(&d).ok();
     }
 

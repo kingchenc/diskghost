@@ -179,8 +179,9 @@ files.
 `du` counts every path in one go: `allocated` is `du -s`, `apparent` is
 `du -s --apparent-size`, `length` the sum of a listing's lengths, where each
 name of a file counts. Links are counted (`links`), never followed, only a path
-given is. `shared` says that a file has names in two of the parts told apart, so
-it counts in one of them; `skipped` and `odd` say what could not be read or is
+given is. `shared` says that a file is in two of the parts told apart, by two
+names or because one path lies in the other, and counts in one of them - of two
+paths in the one given first; `skipped` and `odd` say what could not be read or is
 no file, folder or link.
 
 A scheduled task (cron, Task Scheduler) that runs
@@ -356,6 +357,12 @@ cargo clippy --workspace --all-targets -- -D warnings    # lints (CI gate)
 cargo bench -p diskghost-core                             # criterion benchmarks
 node --test gui/ui/lib.test.js                            # GUI helper unit tests
 ```
+
+## Credits
+
+Counting a file with several names once, the list of real drives, the stop at
+network drives, the kept progress of a duplicate search and the gentle reading of
+hard disks build on work by [bepcyc](https://github.com/bepcyc/diskghost).
 
 ## License
 
