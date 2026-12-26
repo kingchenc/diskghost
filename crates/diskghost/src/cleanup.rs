@@ -133,7 +133,7 @@ fn print_plan(s: &PlanSummary) {
     );
     if s.other_drive > 0 {
         println!(
-            "  {} copies are on another drive than the file that stays: listed, and they stay",
+            "  {} file(s) on another drive than the file that stays: listed, and left there",
             s.other_drive
         );
     }

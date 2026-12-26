@@ -718,7 +718,7 @@ impl Applying<'_> {
         for (nth, (_, kept)) in job.group.keep.iter().enumerate() {
             match look_at_both(root, kept, &job.copy, job.group.size) {
                 Ok((kept, copy)) => return Ok((nth, kept, copy)),
-                Err(why @ (Why::KeptGone | Why::KeptChanged | Why::InTheCloud)) => {
+                Err(why) if why.is_of_kept() => {
                     first.get_or_insert(why);
                 }
                 Err(why) => return Err(why),
@@ -1262,7 +1262,7 @@ fn still_there(root: &Path, group: &GroupRecord, progress: &Progress) -> Result<
     let mut first = None;
     for kept in &group.keep {
         let read = match kept.seen(root) {
-            Some(k) if behind_a_link(root, &k.path) => Err(Why::KeptChanged),
+            Some(k) if behind_a_link(root, &k.path) => Err(Why::KeptBehindALink),
             Some(k) => Witness::read(&k.path, progress),
             None => Err(Why::NoPath),
         };

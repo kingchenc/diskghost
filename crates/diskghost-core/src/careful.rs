@@ -41,6 +41,14 @@ pub enum Why {
     KeptGone,
     /// The file that was to stay is another one than when it was found.
     KeptChanged,
+    /// The file that was to stay is reached through a link.
+    KeptBehindALink,
+    /// The content of the file that was to stay is kept in the cloud.
+    KeptInTheCloud,
+    /// Another program has the file that was to stay open.
+    KeptInUse,
+    /// What the system says of the file that was to stay.
+    KeptSystem(String),
     /// It is the kept file under another name: nothing to win.
     SameFile,
     /// The kept file went away with it: one file at two paths. It was put back.
@@ -86,6 +94,10 @@ impl std::fmt::Display for Why {
             Why::InTheCloud => "is kept in the cloud",
             Why::KeptGone => "the file to keep is not there any more",
             Why::KeptChanged => "the file to keep changed since it was found",
+            Why::KeptBehindALink => "the file to keep is reached through a link",
+            Why::KeptInTheCloud => "the file to keep is kept in the cloud",
+            Why::KeptInUse => "the file to keep is open in another program",
+            Why::KeptSystem(e) => return write!(f, "the file to keep: {e}"),
             Why::SameFile => "is the kept file itself, under another name",
             Why::OneFileTwoPaths => "is the kept file itself, at another path; put back",
             Why::Different => "is not equal to the file to keep",
@@ -101,7 +113,7 @@ impl std::fmt::Display for Why {
             Why::NotOurHoldingFolder => {
                 "the holding folder on its drive is a link or somebody else's"
             }
-            Why::NoPath => "is no path of a file",
+            Why::NoPath => "is not a path of a file",
             Why::System(e) => return f.write_str(e),
             Why::Stopped => "stopped",
         })
@@ -128,7 +140,26 @@ fn of_kept(why: Why) -> Why {
     match why {
         Why::Gone => Why::KeptGone,
         Why::Changed | Why::NotAFile => Why::KeptChanged,
+        Why::BehindALink => Why::KeptBehindALink,
+        Why::InTheCloud => Why::KeptInTheCloud,
+        Why::InUse => Why::KeptInUse,
+        Why::System(e) => Why::KeptSystem(e),
         why => why,
+    }
+}
+
+impl Why {
+    /// Whether it is about the file that was to stay. Another one may do then.
+    pub(crate) fn is_of_kept(&self) -> bool {
+        matches!(
+            self,
+            Why::KeptGone
+                | Why::KeptChanged
+                | Why::KeptBehindALink
+                | Why::KeptInTheCloud
+                | Why::KeptInUse
+                | Why::KeptSystem(_)
+        )
     }
 }
 
@@ -234,8 +265,11 @@ pub(crate) fn look_at_both(
     if !kept_now.as_found(length, kept.modified) {
         return Err(Why::KeptChanged);
     }
-    if behind_a_link(root, &copy.path) || behind_a_link(root, &kept.path) {
+    if behind_a_link(root, &copy.path) {
         return Err(Why::BehindALink);
+    }
+    if behind_a_link(root, &kept.path) {
+        return Err(Why::KeptBehindALink);
     }
     Ok((kept_now, copy_now))
 }
@@ -257,7 +291,7 @@ pub(crate) fn compare(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<()
 /// [`compare`], and the two files, still open.
 fn compared(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<(File, File), Why> {
     let mut k = system::hold(kept.0).map_err(|e| of_kept(e.into()))?;
-    if !kept.1.unchanged(&system::facts(&k)?) {
+    if !kept.1.unchanged(&system::facts(&k).map_err(of_kept)?) {
         return Err(Why::KeptChanged);
     }
     let mut c = system::take(copy.0)?;
@@ -268,7 +302,7 @@ fn compared(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<(File, File)
         return Err(Why::Different);
     }
     // Changed while it was read: what was compared is not what is there.
-    if !kept.1.unchanged(&system::facts(&k)?) {
+    if !kept.1.unchanged(&system::facts(&k).map_err(of_kept)?) {
         return Err(Why::KeptChanged);
     }
     if !copy.1.unchanged(&system::facts(&c)?) {
@@ -332,7 +366,10 @@ impl Witness {
         if hash_of(&mut open, &facts, progress)? != self.hash {
             return Err(Why::Different);
         }
-        if !self.facts.unchanged(&system::facts(&self.file)?) {
+        if !self
+            .facts
+            .unchanged(&system::facts(&self.file).map_err(of_kept)?)
+        {
             return Err(Why::KeptChanged);
         }
         step(watch, Step::Looked, copy)?;
@@ -387,7 +424,11 @@ pub(crate) fn left_aside(path: &Path, found: impl Fn(&Facts) -> bool) -> Option<
 }
 
 /// Whether both files have these very bytes, `length` of them.
-fn equal(a: &mut File, b: &mut File, length: u64) -> std::io::Result<bool> {
+fn equal(kept: &mut File, copy: &mut File, length: u64) -> Result<bool, Why> {
+    let of = |is_kept: bool, e: std::io::Error| match is_kept {
+        true => of_kept(e.into()),
+        false => e.into(),
+    };
     // Pieces so big that the head of a hard disk is not sent to and fro.
     const PIECE: usize = 4 << 20;
     let piece = PIECE.min(usize::try_from(length).unwrap_or(PIECE)).max(1);
@@ -395,10 +436,10 @@ fn equal(a: &mut File, b: &mut File, length: u64) -> std::io::Result<bool> {
     let mut left = length;
     while left > 0 {
         let n = piece.min(usize::try_from(left).unwrap_or(piece));
-        for (file, buf) in [(&mut *a, &mut x), (&mut *b, &mut y)] {
+        for (file, buf, is_kept) in [(&mut *kept, &mut x, true), (&mut *copy, &mut y, false)] {
             match file.read_exact(&mut buf[..n]) {
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
-                done => done?,
+                done => done.map_err(|e| of(is_kept, e))?,
             }
         }
         if x[..n] != y[..n] {
@@ -407,7 +448,8 @@ fn equal(a: &mut File, b: &mut File, length: u64) -> std::io::Result<bool> {
         left -= n as u64;
     }
     // And no more than those.
-    Ok(a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0)
+    let more = |file: &mut File, is_kept| file.read(&mut [0]).map_err(|e| of(is_kept, e));
+    Ok(more(kept, true)? == 0 && more(copy, false)? == 0)
 }
 
 /// Give the file that `facts` are of the name `to`, which nothing may have. It is
@@ -1195,11 +1237,36 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// What is wrong with the file that stays is not said of the copy.
+    #[test]
+    fn it_is_said_which_of_the_two_it_is() {
+        for why in [
+            Why::Gone,
+            Why::Changed,
+            Why::NotAFile,
+            Why::BehindALink,
+            Why::InTheCloud,
+            Why::InUse,
+            Why::System("no".into()),
+        ] {
+            assert!(!why.is_of_kept(), "{why:?}");
+            let kept = of_kept(why);
+            assert!(kept.is_of_kept(), "{kept:?}");
+            assert!(kept.to_string().contains("the file to keep"), "{kept}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_file_somebody_writes_to_stays() {
         let d = tmpdir("open");
         let (k, kf, c, cf) = two(&d);
+        let writer = File::options().append(true).open(&k).unwrap();
+        let done = destroy((&k, &kf), (&c, &cf), End::Delete, &unwatched);
+        assert_eq!(done, Err(Why::KeptInUse));
+        let read = Witness::read(&k, &Progress::default());
+        assert_eq!(read.err(), Some(Why::KeptInUse));
+        drop(writer);
         let writer = File::options().append(true).open(&c).unwrap();
         assert_eq!(
             move_new(&c, &d.join("to"), &cf, &unwatched),

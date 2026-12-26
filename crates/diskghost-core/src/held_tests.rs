@@ -656,7 +656,7 @@ fn a_plan_that_is_not_whole_or_not_true_is_refused() {
         std::fs::remove_dir_all(d.join("steamapps")).unwrap();
         left
     };
-    assert!(wrong("root/copies/b", "root/../root/copies/b")[0].contains("no path"));
+    assert!(wrong("root/copies/b", "root/../root/copies/b")[0].contains("not a path"));
     assert!(wrong("root/copies/b", "root/steamapps/b")[0].contains("program"));
     let held = wrong("root/copies/b", "root/.diskghost-held/b");
     assert!(held[0].contains("holding folder"), "{held:?}");
