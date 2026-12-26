@@ -19,6 +19,7 @@ mod cleanup;
 mod drives;
 mod helper;
 mod path_env;
+mod repository;
 
 /// Sub-folders shown inside each folder on the map's second level.
 const NESTED_PER_FOLDER: usize = 12;
@@ -792,7 +793,8 @@ fn main() {
             load_settings,
             save_settings,
             app_version,
-            is_elevated
+            is_elevated,
+            repository::open_repository
         ])
         .run(tauri::generate_context!())
         .expect("error while running Diskghost");

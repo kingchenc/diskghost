@@ -26,7 +26,7 @@ let nextId = 1;
 const I18N = {
   en: {
     pathLabel: "Folder path", placeholder: "Paste a folder path, drop folders anywhere, or use Browse…",
-    browse: "Browse…", scan: "Scan", dupes: "Find duplicates", settings: "Settings", refresh: "Refresh",
+    browse: "Browse…", scan: "Scan", dupes: "Find duplicates", settings: "Settings", refresh: "Refresh", onGithub: "Diskghost on GitHub",
     drives: "Drives", scanAll: "Scan all drives", scans: "Scans", clearDone: "Clear finished",
     dropHint: "Drop folders anywhere — each one is queued as its own scan.",
     dropHere: "Drop folders to scan them",
@@ -187,7 +187,7 @@ const I18N = {
   },
   de: {
     pathLabel: "Ordnerpfad", placeholder: "Ordnerpfad einfügen, Ordner irgendwo hinziehen oder Durchsuchen…",
-    browse: "Durchsuchen…", scan: "Scannen", dupes: "Duplikate finden", settings: "Einstellungen", refresh: "Aktualisieren",
+    browse: "Durchsuchen…", scan: "Scannen", dupes: "Duplikate finden", settings: "Einstellungen", refresh: "Aktualisieren", onGithub: "Diskghost auf GitHub",
     drives: "Laufwerke", scanAll: "Alle Laufwerke scannen", scans: "Scans", clearDone: "Fertige entfernen",
     dropHint: "Ordner irgendwo hinziehen — jeder wird als eigener Scan eingereiht.",
     dropHere: "Ordner ablegen zum Scannen",
@@ -381,6 +381,7 @@ function applyI18n() {
   document.querySelectorAll("[data-i18n]").forEach((e) => (e.textContent = t(e.dataset.i18n)));
   document.querySelectorAll("[data-i18n-ph]").forEach((e) => (e.placeholder = t(e.dataset.i18nPh)));
   document.querySelectorAll("[data-i18n-title]").forEach((e) => (e.title = t(e.dataset.i18nTitle)));
+  for (const id of ["btn-settings", "btn-repo"]) $(id).setAttribute("aria-label", $(id).title);
   adaptToElevation();
 }
 
@@ -1707,6 +1708,7 @@ $("btn-browse").addEventListener("click", browse);
 $("btn-open-plan").addEventListener("click", openPlan);
 $("btn-held").addEventListener("click", showHeld);
 $("btn-settings").addEventListener("click", () => openSettings());
+$("btn-repo").addEventListener("click", () => invoke("open_repository").catch((e) => status(errText(e), true)));
 $("btn-excludes").addEventListener("click", () => openSettings("excludes"));
 $("btn-scan-all").addEventListener("click", () => drives.filter((d) => d.total).forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
 $("btn-drives-refresh").addEventListener("click", loadDrives);
