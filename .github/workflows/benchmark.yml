@@ -17,6 +17,11 @@ on:
 
 permissions: {}
 
+# No job here reads or writes a build cache. Called by the timer a run belongs to main,
+# and could write into the cache that a release is built with: the programs of others
+# must not reach that.
+cache-mode: none
+
 env:
   # Called from main, `github.ref_name` is main: the branch it is about is this one.
   BRANCH: ${{ github.event_name == 'push' && github.ref_name || 'benchmark' }}
@@ -55,7 +60,8 @@ jobs:
           name: plan
           path: plan.json
 
-  # Runs the programs of others: it can read this public repository, and nothing else.
+  # Runs the programs of others: it can read this public repository, and nothing else;
+  # the build cache is shut for it too (`cache-mode` above).
   measure:
     name: Measure on ${{ matrix.system }}
     needs: look
