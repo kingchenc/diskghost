@@ -76,6 +76,41 @@ jobs:
       - name: UI unit tests
         run: node --test gui/src-tauri/ui/lib.test.js
 
+  # The Rust each package says it needs (rust-version) is enough to build it.
+  lowest:
+    name: lowest Rust • ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Tauri system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            gui/src-tauri -> target
+            . -> target
+      - name: Build with it
+        shell: bash
+        run: |
+          for manifest in Cargo.toml gui/src-tauri/Cargo.toml; do
+            rust=$(cargo metadata --no-deps --format-version 1 --manifest-path $manifest | jq -r '.packages[0].rust_version')
+            echo "$manifest: Rust $rust"
+            rustup toolchain install "$rust" --profile minimal
+            cargo "+$rust" check --locked --manifest-path $manifest
+          done
+
   deny:
     name: cargo-deny (supply chain)
     runs-on: ubuntu-latest

@@ -10,7 +10,8 @@ license = "MIT"
 authors = ["kingchenc"]
 repository = "https://github.com/kingchenc/diskghost"
 homepage = "https://github.com/kingchenc/diskghost"
-rust-version = "1.80"
+# The lowest that builds it; CI builds with exactly this one.
+rust-version = "1.87"
 
 [workspace.dependencies]
 # Exactly this one: the packages are published together, and one left at an old
