@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import datetime
+import html
 import io
 import json
 import os
@@ -242,6 +243,11 @@ class Said(unittest.TestCase):
             self.assertNotIn(bad, said)
         self.assertEqual(write.words(None), "unknown")
         self.assertEqual(write.words("CPU @ 2 GHz, x86_64 & more_"), "CPU &#64; 2 GHz, x86_64 &#38; more&#95;")
+        # Each sign once: read as a page shows it, it is what was said.
+        for said in ("x86_64", "_a_ #1 & <b> | c* `d` [e] ~f~", "&#95; &amp;", "a \\ b"):
+            shown = write.words(said)
+            self.assertEqual(html.unescape(shown), said)
+            self.assertNotRegex(shown, r"[<>|*`~\[\]\\]|&(?!#\d+;)|(?<!\w)_|_(?!\w)")
         self.assertEqual([write.number(v) for v in (float("nan"), "5", True, -1)], [None] * 4)
 
     def test_numbers_in_words(self):
