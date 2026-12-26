@@ -30,9 +30,10 @@ function renderRemembered() {
       el("span", { class: "jicon", text: away ? "🔌" : "💽" }),
       el("span", { class: "jname", text: driveTitle(d) }),
       el("button", { type: "button", class: "jclose", title: t("forgetDrive"), "aria-label": `${t("forgetDrive")}: ${driveTitle(d)}`, onclick: () => forgetDrive(d) }, "✕"),
-      el("span", { class: "jsub", text: `${filesOf(d.files)} · ${away ? lastSeen(d) : t("isThere")}` }));
+      el("span", { class: "jsub", text: away ? lastSeen(d) : `${filesOf(d.files)} · ${t("isThere")}` }));
     tip(row, () => [el("b", { text: driveTitle(d) }),
       tipRow(t("state"), away ? lastSeen(d) : t("isThere")),
+      tipRow(t("colFiles"), num(d.files)),
       tipRow(t("colSize"), `${human(d.size)} ${d.fs}`),
       ...d.folders.slice(0, 6).map((f) => tipRow(f.path, `${t("readOn")} ${fmtDate(f.read)}`))]);
     return row;
@@ -94,7 +95,7 @@ function finderView() {
   function show(found) {
     const more = found.not_listed ? ` · ${t("firstOnes")(num(found.hits.length))}` : "";
     sum.textContent = `${filesOf(found.files)}, ${human(found.file_bytes)} · ${num(found.dirs)} ${t("folders")}${more}`;
-    notes.replaceChildren(...found.unreadable.map((why) => el("div", { class: "notice", text: `⚠ ${why}. ${t("scanAgain")}` })));
+    notes.replaceChildren(...(found.unreadable || []).map((why) => el("div", { class: "notice", text: `⚠ ${why}. ${t("scanAgain")}` })));
     const on = new Map(found.drives.map((d) => [d.id, { drive: d.id, at: d.at, label: d.label, away: d.state !== "online" }]));
     if (!found.hits.length) return box.replaceChildren(el("div", { class: "ok pad", text: t("nothingFound") }));
     virtualList(box, el("span"), found.hits, ROW_H, (h) => el("div", { class: `drow dfile${h.offline ? " away" : ""}` },
