@@ -7,16 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, held_left_out, remove_path, validate_globs, DiffReport, DirSize, FileStats, HashCache,
-    HeldLeftOut, Options, Preview, Progress, RemoveMode, RemoveReport, ScanReport, ScanTree,
-    Snapshot,
+    diff, held_left_out, mounted_drives, remove_path, validate_globs, DiffReport, DirSize,
+    FileStats, HashCache, HeldLeftOut, MountedDrive, Options, Preview, Progress, RemoveMode,
+    RemoveReport, ScanReport, ScanTree, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 mod cleanup;
-mod drives;
 mod helper;
 mod path_env;
 mod remembered;
@@ -660,8 +659,8 @@ fn app_version() -> &'static str {
 /// Every drive, in drive-letter / mount order. Off the UI thread: a sleeping
 /// network drive can take seconds to answer.
 #[tauri::command]
-async fn list_drives() -> Result<Vec<drives::Drive>, String> {
-    blocking(|| Ok(drives::drives())).await
+async fn list_drives() -> Result<Vec<MountedDrive>, String> {
+    blocking(|| Ok(mounted_drives())).await
 }
 
 /// Where the UI's settings are kept: with the data where that has a folder of its

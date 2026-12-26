@@ -216,22 +216,22 @@ fn print_unreadable(drives: &[Drive]) {
 
 /// A file of a group.
 #[derive(Serialize)]
-struct FileOn {
-    path: String,
+pub struct FileOn {
+    pub path: String,
     /// Which of `drives` it is on.
-    drive: u32,
-    offline: bool,
+    pub drive: u32,
+    pub offline: bool,
 }
 
 /// Files that are proven to be equal.
 #[derive(Serialize)]
-struct Equal {
+pub struct Equal {
     hash: String,
-    size: u64,
+    pub size: u64,
     /// What comes free at most when a clean-up plan takes away what it can: copies on
     /// one drive, where one is there that stays.
-    saves: u64,
-    files: Vec<FileOn>,
+    pub saves: u64,
+    pub files: Vec<FileOn>,
 }
 
 #[derive(Serialize)]
@@ -290,12 +290,6 @@ impl Drop for Scratch {
 }
 
 fn search(data: &Path, wanted: Wanted) -> Result<(Vec<Equal>, DuplicatesEverywhere), PlanError> {
-    let dir = data.join("searches");
-    let bad = |e: std::io::Error| PlanError::new(format!("{}: {e}", dir.display()));
-    std::fs::create_dir_all(&dir).map_err(bad)?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let now = now.unwrap_or_default().as_nanos();
-    let file = Scratch(dir.join(format!("{}-{now}.jsonl", std::process::id())));
     // What is read is kept from the first file on, by the same memory as the app's.
     let memory = wanted.cache.unwrap_or_else(|| data.join("hashes.bin"));
     let hashes = HashCache::load(&memory);
@@ -306,13 +300,29 @@ fn search(data: &Path, wanted: Wanted) -> Result<(Vec<Equal>, DuplicatesEverywhe
     };
     let found = with_progress(|p| {
         hashes.saving_while(&memory, HASH_SAVE_INTERVAL, || {
-            find_duplicates_everywhere(data, &file.0, &opts, p, Some(&hashes))
+            equal_everywhere(data, &opts, p, &hashes)
         })
     });
     if let Err(e) = hashes.save_if_changed(&memory) {
         eprintln!("warning: cannot save hash cache: {e}");
     }
-    let found = found?;
+    found
+}
+
+/// The groups of equal files on all remembered drives, and what else the search says.
+pub fn equal_everywhere(
+    data: &Path,
+    opts: &PlanOptions,
+    progress: &Progress,
+    hashes: &HashCache,
+) -> Result<(Vec<Equal>, DuplicatesEverywhere), PlanError> {
+    let dir = data.join("searches");
+    let bad = |e: std::io::Error| PlanError::new(format!("{}: {e}", dir.display()));
+    std::fs::create_dir_all(&dir).map_err(bad)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_nanos();
+    let file = Scratch(dir.join(format!("{}-{now}.jsonl", std::process::id())));
+    let found = find_duplicates_everywhere(data, &file.0, opts, progress, Some(hashes))?;
     let mut plan = Plan::open(&file.0)?;
     let mut groups = Vec::new();
     while let Some(g) = plan.next_group()? {

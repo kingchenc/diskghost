@@ -41,6 +41,7 @@ mod listing;
 mod memory;
 #[cfg(windows)]
 mod mft;
+mod mounted;
 mod mounts;
 mod names;
 mod original;
@@ -68,6 +69,7 @@ pub use held::{
     UndoReport,
 };
 pub use ignore::{IgnoreList, Ignored, IgnoredKind, LeftOut};
+pub use mounted::{mounted_drives, MountedDrive};
 pub use mounts::{mounts, Mount};
 pub use original::Originals;
 pub use plan::{

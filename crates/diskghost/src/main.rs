@@ -22,6 +22,7 @@ use serde::Serialize;
 mod cleanup;
 mod drives;
 mod ignore;
+mod mcp;
 
 /// Run `job` with a `Progress`, printing a live line to stderr while it works
 /// (only when stderr is a terminal, so JSON/pipe output stays clean).
@@ -264,6 +265,12 @@ enum Command {
     /// Your ignore list: files, folders and patterns that `dupes` and `plan` leave
     /// out and `apply` leaves alone. Empty until you put something on it.
     Ignore(ignore::IgnoreArgs),
+    /// A server for AI assistants: they can look at drives, scan, find files and
+    /// duplicates, and propose a clean-up. They cannot delete or change a file.
+    ///
+    /// It speaks the Model Context Protocol on standard input and output. An assistant
+    /// starts it by itself, once it was told of this command.
+    Mcp,
     /// Delete a file or folder — permanently, or to the OS trash. Dry-run by default.
     Rm {
         /// File or directory to remove.
@@ -695,6 +702,7 @@ fn main() -> ExitCode {
         Command::Held(args) => return cleanup::held(args, cli.json),
         Command::Drives(args) => return drives::run(args, cli.json),
         Command::Ignore(args) => return ignore::run(args, cli.json),
+        Command::Mcp => return mcp::serve(),
         Command::Rm { path, trash, apply } => {
             if !path.exists() {
                 eprintln!("error: no such path: {}", path.display());
