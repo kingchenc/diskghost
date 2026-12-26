@@ -880,6 +880,112 @@ fn what_no_line_knows_is_never_deleted() {
     });
 }
 
+/// The journal is gone, or nothing of it is left: the files are not. Every command
+/// says so, right then and after another one made a new journal.
+#[test]
+fn files_without_a_journal_are_not_gone() {
+    type Said = (Vec<Left>, usize);
+    type Command<'a> = (&'a str, &'a dyn Fn(&Case) -> Said);
+    let empty = |c: &Case, dry_run| -> Said {
+        let done = empty_held(None, &c.opts.data, dry_run, &Progress::default()).unwrap();
+        assert_eq!(done.deleted, 0);
+        (done.left, done.damaged.len())
+    };
+    let apply = |c: &Case, dry_run| -> Said {
+        let opts = HoldOptions {
+            dry_run,
+            ..c.opts.clone()
+        };
+        let done = apply_plan(&c.plan, &opts, &Progress::default()).unwrap();
+        assert_eq!((done.moved, done.before), (0, 0));
+        (done.left, done.damaged.len())
+    };
+    let undone = |c: &Case, which: Option<&str>| -> Said {
+        let done = undo(which, None, &c.opts.data, &Progress::default()).unwrap();
+        assert_eq!(done.returned, 0);
+        (done.left, done.damaged.len())
+    };
+    let commands: [Command<'_>; 6] = [
+        ("empty, dry", &|c| empty(c, true)),
+        ("empty", &|c| empty(c, false)),
+        ("apply, dry", &|c| apply(c, true)),
+        ("apply", &|c| apply(c, false)),
+        ("undo", &|c| undone(c, None)),
+        ("undo by the folder", &|c| {
+            let folder = held_plans(&c.opts.data)[0].folder.clone();
+            undone(c, Some(&folder))
+        }),
+    ];
+    let c = Case::new("no-journal");
+    c.apply(&unwatched).unwrap();
+    let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let journal = folder.join(JOURNAL);
+    let all = in_there(&folder);
+    assert_eq!(all.len(), 4);
+    let held = |at: &str| {
+        let held = held_plans(&c.opts.data);
+        assert_eq!((held.len(), held[0].files), (1, 0), "{at}");
+        assert_eq!(held[0].state, HeldState::Here, "{at}");
+        assert!(held[0].damaged && held[0].unknown.len() == 4, "{at}");
+    };
+    for (what, run) in commands {
+        for lost in ["removed", "without a byte", "made anew"] {
+            let at = format!("{what}, {lost}");
+            match lost {
+                "removed" => std::fs::remove_file(&journal).unwrap(),
+                "without a byte" => std::fs::write(&journal, b"").unwrap(),
+                _ => {}
+            }
+            held(&at);
+            let (left, damaged) = run(&c);
+            assert_eq!(damaged, 1, "{at}");
+            all_named(&left, &folder, &at);
+            assert_eq!(in_there(&folder), all, "{at}");
+            held(&at);
+            // A dry run made none: there has to be one to remove.
+            let _ = std::fs::File::options()
+                .append(true)
+                .create(true)
+                .open(&journal);
+        }
+    }
+    // The data folder is lost too: by the folder, and by the plan's file.
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::remove_dir_all(&c.opts.data).unwrap();
+    let which = folder.to_str().unwrap().to_string();
+    let (left, damaged) = undone(&c, Some(&which));
+    assert_eq!((left.len(), damaged), (4, 1));
+    let above = c.root().join(HELD_DIR);
+    std::fs::rename(folder.parent().unwrap(), &above).unwrap();
+    std::fs::remove_file(above.join(folder.file_name().unwrap()).join(JOURNAL)).unwrap();
+    let plan = c.plan.to_str().unwrap().to_string();
+    let (left, damaged) = undone(&c, Some(&plan));
+    assert_eq!((left.len(), damaged), (4, 1));
+    c.done();
+}
+
+/// A run that ended right after it took the journal away left nothing to speak of.
+#[test]
+fn a_folder_with_nothing_left_in_it_is_gone() {
+    let c = Case::new("closing");
+    c.apply(&unwatched).unwrap();
+    let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let away = c.d.join("files");
+    std::fs::rename(folder.join("files"), &away).unwrap();
+    std::fs::remove_file(folder.join(JOURNAL)).unwrap();
+    std::fs::create_dir_all(folder.join("files/empty")).unwrap();
+    assert_eq!(held_plans(&c.opts.data)[0].state, HeldState::Gone);
+    let done = c.empty(&unwatched).unwrap();
+    assert_eq!((done.left.len(), done.damaged.len()), (1, 0));
+    assert!(held_plans(&c.opts.data).is_empty());
+    // Any folder can have one named `files`: only ours is one to work in.
+    let other = c.d.to_str().unwrap().to_string();
+    assert!(away.exists());
+    let done = undo(Some(&other), None, &c.opts.data, &Progress::default());
+    assert!(done.is_err() && !c.d.join(JOURNAL).exists());
+    c.done();
+}
+
 /// One file or folder is asked for: only what came from there is told of.
 #[test]
 fn a_file_no_line_knows_is_named_where_it_is_asked_for() {

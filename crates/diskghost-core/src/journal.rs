@@ -47,6 +47,9 @@ pub(crate) enum Record {
         form: u32,
         plan: String,
         made: u64,
+        /// The folder had files already: the journal that knew them is lost.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        again: bool,
     },
     Group(GroupRecord),
     /// A copy is to be moved here.
@@ -65,11 +68,16 @@ pub(crate) enum Record {
     Lost(#[serde(with = "runs")] Vec<u32>),
 }
 
-/// Whether a journal is in `dir`: an error where that cannot be seen.
-pub(crate) fn has_journal(dir: &Path) -> Result<bool, Why> {
+/// Whether `dir` is the holding folder of a plan and there is something of it: a
+/// journal or, where that was lost, files. An error where that cannot be seen.
+pub(crate) fn is_there(dir: &Path) -> Result<bool, Why> {
     match look(&dir.join(JOURNAL)) {
         Ok(_) => Ok(true),
-        Err(why) if why.is_not_there() => Ok(false),
+        Err(why) if why.is_not_there() => {
+            // Any other folder can have one called `files`.
+            let ours = dir.parent().is_some_and(crate::walk::is_held);
+            Ok(ours && !unknown(dir, |_| false, |_| false).is_empty())
+        }
         Err(why) => Err(why),
     }
 }
@@ -233,8 +241,11 @@ impl Contents {
 
     fn add(&mut self, at: u64, record: &Record) {
         let (all, state) = match record {
-            Record::Held { plan, made, .. } => {
+            Record::Held {
+                plan, made, again, ..
+            } => {
                 (self.plan, self.made) = (plan.clone(), *made);
+                self.damaged += u64::from(*again);
                 return;
             }
             Record::Group(g) => {
@@ -415,10 +426,10 @@ impl Held {
                 form: 1,
                 plan: plan.to_string(),
                 made,
+                again: held.contents.end == 0 && !held.unknown().is_empty(),
             };
             held.write(&head)?;
             held.sync()?;
-            (held.contents.plan, held.contents.made) = (plan.to_string(), made);
         } else if held.contents.plan != plan {
             return Err(failed(crate::volume::readable(dir), "is of another plan"));
         }
@@ -722,14 +733,16 @@ impl Held {
     /// while nobody else can be at work in the folder yet.
     pub(crate) fn close(mut self, gone: impl FnOnce()) -> Result<bool, PlanError> {
         self.sync()?;
-        let files = self.dir.join(FILES);
-        prune(&files);
+        // Something the journal does not name keeps it all.
+        let is_empty = |name: &str| {
+            let folder = self.dir.join(name);
+            prune(&folder);
+            let left = std::fs::symlink_metadata(&folder);
+            left.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
         let away = [State::Home, State::Dropped, State::Missing];
         let done = |f: &Entry| away.contains(&f.state);
-        // Something the journal does not name keeps it all.
-        let empty = std::fs::symlink_metadata(&files)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if !self.contents.files.iter().all(done) || !empty {
+        if !self.contents.files.iter().all(done) || !is_empty(FILES) {
             return Ok(false);
         }
         let _ = std::fs::remove_dir(self.dir.join(ASIDE));
@@ -853,16 +866,24 @@ fn unknown(
     out
 }
 
-/// Read a journal without taking the folder: somebody may be at work in it.
-pub(crate) fn peek(dir: &Path) -> Result<(File, Contents), Why> {
+/// Read a journal without taking the folder: somebody may be at work in it. One
+/// that is lost says nothing.
+pub(crate) fn peek(dir: &Path) -> Result<(Option<File>, Contents), Why> {
     trusted(dir)?;
-    let journal = File::open(dir.join(JOURNAL))?;
-    let mut contents = Contents::read(&journal)?;
+    let journal = match File::open(dir.join(JOURNAL)) {
+        Ok(journal) => Some(journal),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut contents = Contents::default();
+    if let Some(journal) = &journal {
+        contents = Contents::read(journal)?;
+    }
     if contents.plan.is_empty() {
         // Its first line is damaged. The folder has the plan's name.
         let name = dir.file_name().unwrap_or_default();
         contents.plan = name.to_string_lossy().into_owned();
-        contents.made = crate::walk::modified_ns(&journal.metadata()?) / 1_000_000_000;
+        contents.made = crate::walk::modified_ns(&std::fs::metadata(dir)?) / 1_000_000_000;
     }
     Ok((journal, contents))
 }
@@ -874,15 +895,21 @@ pub(crate) fn peek_all(dir: &Path) -> Result<Peeked, Why> {
         let (journal, contents) = peek(dir)?;
         let (mut files, mut places) = (Vec::new(), HashSet::new());
         for (n, f) in (0..).zip(&contents.files) {
-            if contents.waits(n) {
-                let m = move_at(&journal, f)?;
-                places.insert(key(&m.file.place));
-                files.push((f.state, m.file.place.path, m.disk));
-            }
+            let Some(journal) = journal.as_ref().filter(|_| contents.waits(n)) else {
+                continue;
+            };
+            let m = move_at(journal, f)?;
+            places.insert(key(&m.file.place));
+            files.push(Waiting {
+                state: f.state,
+                place: m.file.place,
+                disk: m.disk,
+            });
         }
         let unknown = unknown(dir, |key| places.contains(&key), |n| contents.waits(n));
         Ok(Peeked {
-            damaged: contents.damaged > 0,
+            // A journal that says nothing at all of what is there was lost.
+            damaged: contents.damaged > 0 || contents.end == 0 && !unknown.is_empty(),
             files,
             unknown,
         })
@@ -903,9 +930,16 @@ pub(crate) fn peek_all(dir: &Path) -> Result<Peeked, Why> {
 /// What [`peek_all`] sees.
 pub(crate) struct Peeked {
     pub(crate) damaged: bool,
-    /// Each with its place below the volume, and the space it takes.
-    pub(crate) files: Vec<(State, String, u64)>,
+    pub(crate) files: Vec<Waiting>,
     pub(crate) unknown: Vec<(PathBuf, Why)>,
+}
+
+/// A file that waits in the folder, or perhaps does.
+pub(crate) struct Waiting {
+    pub(crate) state: State,
+    pub(crate) place: Place,
+    /// The space it takes.
+    pub(crate) disk: u64,
 }
 
 /// Not more than this is read of a small file of ours.

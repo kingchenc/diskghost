@@ -26,7 +26,8 @@ use crate::careful::{
 use crate::dupes::{replace_file, thrown_away};
 use crate::ignore::{IgnoreList, Ignoring};
 use crate::journal::{
-    has_journal, peek, peek_all, read_small, GroupRecord, Held, MoveRecord, Record, State, FILES,
+    is_there, peek, peek_all, read_small, GroupRecord, Held, MoveRecord, Record, State, Waiting,
+    FILES,
 };
 use crate::owner::{is_ours, trusted};
 use crate::plan::{failed, Place, Plan, PlanEnd, PlanError, PlanFile, PlanHead};
@@ -143,7 +144,7 @@ pub enum HeldState {
     Here,
     /// Its drive is not there.
     DriveAway,
-    /// Its drive is there, the folder is not.
+    /// Its drive is there, the folder is not, or nothing is left in it.
     Gone,
     /// It cannot be read now, or is somebody else's.
     Unreadable,
@@ -282,9 +283,9 @@ fn named(which: Option<&str>, data: &Path) -> Result<Vec<Note>, PlanError> {
         return Ok(all);
     };
     let path = Path::new(which);
-    if has_journal(path).map_err(|why| failed(which, why))? {
+    let own = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_there(&own).map_err(|why| failed(which, why))? {
         let bad = |e: std::io::Error| failed(which, e);
-        let own = std::fs::canonicalize(path).map_err(bad)?;
         let (_, contents) = peek(&own).map_err(|why| failed(which, why))?;
         return Ok(vec![
             note_of(&own, &contents.plan, contents.made).map_err(bad)?.0,
@@ -319,7 +320,7 @@ fn beside_roots(head: &PlanHead) -> Result<Vec<Note>, PlanError> {
         for above in root.join(below).ancestors() {
             let dir = above.join(HELD_DIR).join(&head.id);
             let bad = |why: Why| failed(readable(&dir), why);
-            if has_journal(&dir).map_err(bad)? {
+            if is_there(&dir).map_err(bad)? {
                 let (_, c) = peek(&dir).map_err(bad)?;
                 let note = note_of(&dir, &c.plan, c.made);
                 out.push(note.map_err(|e| bad(e.into()))?.0);
@@ -346,7 +347,7 @@ pub fn held_plans(data: &Path) -> Vec<HeldPlan> {
         };
         if let Ok((root, dir)) = n.locate() {
             plan.folder = readable(&dir);
-            plan.state = match (has_journal(&dir), peek_all(&dir)) {
+            plan.state = match (is_there(&dir), peek_all(&dir)) {
                 (Ok(false), _) => HeldState::Gone,
                 (Ok(true), Ok(all)) => {
                     (plan.files, plan.bytes) = sums(&all.files);
@@ -384,9 +385,11 @@ pub fn held_left_out(left_out: &[NotEntered]) -> Option<HeldLeftOut> {
 
 /// How many files wait in a folder, or perhaps do where a run was broken off, and
 /// their size.
-fn sums(files: &[(State, String, u64)]) -> (u64, u64) {
-    let waiting = files.iter().filter(|f| f.0 != State::Lost);
-    waiting.fold((0, 0), |(n, bytes), f| (n + 1, bytes.saturating_add(f.2)))
+fn sums(files: &[Waiting]) -> (u64, u64) {
+    let waiting = files.iter().filter(|f| f.state != State::Lost);
+    waiting.fold((0, 0), |(n, bytes), f| {
+        (n + 1, bytes.saturating_add(f.disk))
+    })
 }
 
 // ------------------------------- the folder itself -------------------------------
@@ -642,13 +645,13 @@ impl Applying<'_> {
                 continue;
             };
             // One that cannot be read may hold what this plan moved.
-            if !has_journal(&dir).map_err(|why| failed(readable(&dir), why))? {
+            if !is_there(&dir).map_err(|why| failed(readable(&dir), why))? {
                 continue;
             }
             if self.opts.dry_run {
                 let all = peek_all(&dir).map_err(|why| failed(readable(&dir), why))?;
-                let held = all.files.into_iter().filter(|f| f.0 == State::Held);
-                self.already.extend(held.map(|f| f.1));
+                let held = all.files.into_iter().filter(|f| f.state == State::Held);
+                self.already.extend(held.map(|f| f.place.path));
                 if all.damaged {
                     self.report.damaged.push(readable(&dir));
                 }
@@ -994,7 +997,7 @@ pub(crate) fn undo_watched(
     let (mut met, mut unreached) = (0, 0);
     for note in found {
         let there = note.locate().and_then(|(root, dir)| {
-            let there = has_journal(&dir)?;
+            let there = is_there(&dir)?;
             if there {
                 trusted(&dir)?;
             }
@@ -1181,7 +1184,7 @@ pub(crate) fn empty_watched(
                 continue;
             }
         };
-        let there = has_journal(&dir).and_then(|there| match there {
+        let there = is_there(&dir).and_then(|there| match there {
             true => peek_all(&dir),
             false => Err(Why::Gone),
         });
@@ -1196,7 +1199,6 @@ pub(crate) fn empty_watched(
                 continue;
             }
         };
-        let (files, bytes) = sums(&all.files);
         report.plans.push(note.plan.clone());
         if all.damaged {
             report.damaged.push(readable(&dir));
@@ -1204,11 +1206,12 @@ pub(crate) fn empty_watched(
         if dry_run {
             let unknown = strangers(&root, &dir, all.unknown, None);
             report.left.extend(unknown);
+            let (files, bytes) = sums(&all.files);
             report.deleted += files;
             report.bytes = report.bytes.saturating_add(bytes);
             continue;
         }
-        progress.enter(phase::HELD, files, 0);
+        progress.enter(phase::HELD, sums(&all.files).0, 0);
         let mut held = Held::take(&dir, &root, &note.plan, note.made)?;
         delete(&mut held, &mut report, progress, watch)?;
         let unknown = strangers(&root, &dir, held.unknown(), None);

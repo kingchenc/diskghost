@@ -254,7 +254,8 @@ pub fn apply(args: ApplyArgs, json: bool) -> ExitCode {
 }
 
 /// Said of a holding folder whose journal is damaged.
-const DAMAGED: &str = "is damaged: files in there that it does not know are named, and stay";
+const DAMAGED: &str =
+    "is damaged or lost: files in there that it does not know are named, and stay";
 
 fn print_damaged(folders: &[String]) {
     for folder in folders {
