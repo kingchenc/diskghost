@@ -8,7 +8,8 @@
   <a href="https://crates.io/crates/diskghost-gui"><img src="https://img.shields.io/crates/v/diskghost-gui?label=gui&logo=rust&color=ff5cab" alt="crates.io: gui"></a>
   <a href="https://crates.io/crates/diskghost-core"><img src="https://img.shields.io/crates/v/diskghost-core?label=core&logo=rust&color=ff5cab" alt="crates.io: core"></a>
   <a href="https://github.com/kingchenc/diskghost/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kingchenc/diskghost/ci.yml?branch=main&label=tests" alt="Tests"></a>
-  <a href="https://github.com/kingchenc/diskghost/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fkingchenc%2Fdiskghost%2Fbadges%2Fdownloads.json" alt="Downloads"></a>
+  <a href="https://github.com/kingchenc/diskghost/releases"><img src="https://img.shields.io/github/downloads/kingchenc/diskghost/total?label=downloads%20GitHub&color=5b95ff" alt="Downloads from GitHub"></a>
+  <a href="https://crates.io/crates/diskghost-core"><img src="https://img.shields.io/crates/d/diskghost-core?label=downloads%20crates.io&color=5b95ff" alt="Downloads from crates.io"></a>
   <a href="https://github.com/kingchenc/diskghost/blob/main/LICENSE"><img src="https://img.shields.io/github/license/kingchenc/diskghost?color=2fb8c5" alt="MIT license"></a>
 </p>
 
