@@ -1128,22 +1128,19 @@ fn a_full_drive_is_emptied_and_undone() {
     }
 }
 
-/// The same on a drive that really is full, where the tests may mount one.
+/// The same on a drive that really is full.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_drive_with_no_byte_left_is_emptied_and_undone() {
-    use std::process::Command;
+fn as_root_a_drive_with_no_byte_left_is_emptied_and_undone() {
+    use crate::as_root::{asked, Mounted};
+    if !asked() {
+        return;
+    }
     let d = tmpdir("held-nobyte");
     for undone in [true, false] {
         let at = d.join(undone.to_string());
         std::fs::create_dir_all(&at).unwrap();
-        let mut mount = Command::new("mount");
-        mount
-            .args(["-t", "tmpfs", "-o", "size=2m", "tmpfs"])
-            .arg(&at);
-        if !mount.output().is_ok_and(|o| o.status.success()) {
-            break;
-        }
+        let mounted = Mounted::new(&["-t", "tmpfs", "-o", "size=2m", "tmpfs"], &at);
         for i in 0..40u8 {
             for name in ["a", "b"] {
                 let path = at.join("root").join(format!("{name}{i}"));
@@ -1165,14 +1162,13 @@ fn a_drive_with_no_byte_left_is_emptied_and_undone() {
             c.empty(&unwatched).map(|r| (r.deleted, r.left))
         };
         let now = tree(&c.root());
-        let umount = Command::new("umount").arg(&at).output();
+        drop(mounted);
         assert_eq!(done, Ok((40, Vec::new())));
         assert!(if undone {
             now == c.before
         } else {
             now.len() == 40
         });
-        assert!(umount.unwrap().status.success());
     }
     std::fs::remove_dir_all(&d).ok();
 }
@@ -1206,5 +1202,45 @@ fn any_file_that_stayed_and_is_equal_will_do() {
     std::fs::write(of("in/c"), [1; 9_000]).unwrap();
     let done = c.empty(&unwatched).unwrap();
     assert_eq!((done.deleted, done.left), (1, Vec::new()));
+    c.done();
+}
+
+/// A holding folder that another user has, and wrote the journal of.
+#[cfg(target_os = "linux")]
+#[test]
+fn as_root_a_holding_folder_another_user_has_is_refused() {
+    use std::os::unix::fs::chown;
+    if !crate::as_root::asked() {
+        return;
+    }
+    let mut c = Case::new("given");
+    c.opts.held_in = Some(c.root());
+    c.apply(&unwatched).unwrap();
+    let plan = c.plan.to_str().unwrap().to_string();
+    let folder = PathBuf::from(&held_plans(&c.opts.data)[0].folder);
+    let (base, held) = (folder.parent().unwrap(), tree(&c.root()));
+    let progress = Progress::default();
+    for theirs in [base, folder.as_path()] {
+        chown(theirs, Some(12_345), None).unwrap();
+        for data in [c.opts.data.clone(), c.d.join("no data")] {
+            let opts = HoldOptions {
+                data: data.clone(),
+                ..c.opts.clone()
+            };
+            let said = [
+                undo(Some(&plan), None, &data, &progress).map(|r| r.left),
+                empty_held(Some(&plan), &data, false, &progress).map(|r| r.left),
+                apply_plan(&c.plan, &opts, &progress).map(|r| r.left),
+            ];
+            for said in said {
+                let said = said.map_or_else(|e| e.to_string(), |left| left[0].why.clone());
+                assert!(said.contains("somebody else's"), "{theirs:?}: {said}");
+            }
+            assert_eq!(tree(&c.root()), held, "{theirs:?}");
+        }
+        chown(theirs, Some(0), None).unwrap();
+    }
+    assert_eq!(c.undo(&unwatched).unwrap().returned, 4);
+    assert_eq!(tree(&c.root()), c.before);
     c.done();
 }

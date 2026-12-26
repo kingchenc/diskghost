@@ -28,6 +28,17 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # What only an administrator can test: overlays, a drive that is full, files of
+      # another user, and FAT, exFAT and NTFS as a program has it.
+      - name: Test as root (Linux)
+        if: runner.os == 'Linux'
+        env:
+          DISKGHOST_TESTS_AS_ROOT: 1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=DISKGHOST_TESTS_AS_ROOT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dosfstools exfatprogs ntfs-3g
+          cargo test -p diskghost-core --lib as_root
       - name: Benches compile
         run: cargo bench --workspace --no-run
       - name: Build (release)

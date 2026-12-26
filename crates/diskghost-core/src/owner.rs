@@ -162,34 +162,33 @@ pub(crate) mod tests {
     }
 
     /// Its neighbour puts one of their own in the place of the file made to ask.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn who_owns_the_folder_above_cannot_answer() {
-        use std::os::unix::fs::chown;
+    fn as_root_who_owns_the_folder_above_cannot_answer() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        if !crate::as_root::asked() {
+            return;
+        }
         let d = tmpdir("owner-swap");
         let (theirs, other) = (d.join("theirs"), d.join("other"));
         std::fs::create_dir(&theirs).unwrap();
         std::fs::write(&other, b"theirs").unwrap();
-        // Only an administrator can give files away, and FAT has no owners.
-        let given = [&theirs, &other].map(|p| chown(p, Some(12_345), None).is_ok());
-        let is_theirs = |p: &Path| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 12_345)
-        };
-        if given == [true; 2] && is_theirs(&theirs) && !is_theirs(&d) {
-            let away = d.join("away");
-            BEFORE_ASKING.set(Some(Box::new(move |made| {
-                std::fs::rename(made, &away).unwrap();
-                std::fs::rename(&other, made).unwrap();
-            })));
-            assert_eq!(is_ours(&theirs), Ok(false));
-            assert!(BEFORE_ASKING.take().is_none(), "nobody asked");
-            // Their file is not deleted for it.
-            let all = std::fs::read_dir(&d).unwrap().flatten();
-            assert!(all
-                .into_iter()
-                .any(|e| { e.file_type().unwrap().is_file() && is_theirs(&e.path()) }));
+        for p in [&theirs, &other] {
+            chown(p, Some(12_345), None).unwrap();
         }
+        let away = d.join("away");
+        BEFORE_ASKING.set(Some(Box::new(move |made| {
+            std::fs::rename(made, &away).unwrap();
+            std::fs::rename(&other, made).unwrap();
+        })));
+        assert_eq!(is_ours(&theirs), Ok(false));
+        assert!(BEFORE_ASKING.take().is_none(), "nobody asked");
+        // Their file is not deleted for it.
+        let mut all = std::fs::read_dir(&d).unwrap().flatten();
+        assert!(all.any(|e| {
+            let about = e.metadata().unwrap();
+            about.is_file() && about.uid() == 12_345
+        }));
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -206,13 +205,7 @@ pub(crate) mod tests {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{chown, symlink};
-            // Only an administrator can give a folder away, and FAT has no owners.
-            let theirs = d.join("theirs");
-            std::fs::create_dir(&theirs).unwrap();
-            if chown(&theirs, Some(12_345), None).is_ok() {
-                assert_eq!(is_ours(&theirs), Ok(false));
-            }
+            use std::os::unix::fs::symlink;
             if symlink(&d, d.join("link")).is_ok() {
                 assert_eq!(is_ours(&d.join("link")), Ok(false));
             }

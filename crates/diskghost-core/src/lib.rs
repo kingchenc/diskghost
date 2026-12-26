@@ -22,6 +22,8 @@
 //! [`Options`] controls the walk: exclude globs, max depth, follow-symlinks.
 //! Everything is `serde`-serialisable so a CLI, a GUI or an agent can consume it.
 
+#[cfg(all(test, target_os = "linux"))]
+mod as_root;
 mod bounds;
 mod careful;
 mod disk;

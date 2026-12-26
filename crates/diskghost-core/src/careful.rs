@@ -1128,7 +1128,7 @@ mod system {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+    pub(super) fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
         #[cfg(test)]
         if super::tests::WITHOUT_EXCLUSIVE.get() {
             return Err(Error::from_raw_os_error(libc::EINVAL));
@@ -1282,6 +1282,16 @@ pub(crate) mod tests {
         std::fs::write(&c, [1u8; 9000]).unwrap();
         let facts = (look(&k).unwrap(), look(&c).unwrap());
         (k, facts.0, c, facts.1)
+    }
+
+    /// Whether this file system knows a rename that replaces nothing.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn knows_exclusive(d: &Path) -> bool {
+        let (a, b) = (d.join("one"), d.join("two"));
+        std::fs::write(&a, b"x").unwrap();
+        let knows = super::system::rename_exclusive(&a, &b).is_ok();
+        let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
+        knows
     }
 
     /// Whether this file system can give a file a second name.
@@ -1531,16 +1541,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// Whether the tests run on a server's files, or what a program shows.
-    #[cfg(target_os = "linux")]
-    fn on_another(d: &Path) -> bool {
-        use super::system::{mount, Mount};
-        let (k, kf, c, _) = two(d);
-        let another = mount(&k, kf.id.volume) == Mount::Another;
-        let _ = (std::fs::remove_file(k), std::fs::remove_file(c));
-        another
-    }
-
     /// In doubt nothing is removed, and it is said which copy stays and why.
     #[test]
     fn in_doubt_a_copy_stays_and_is_named() {
@@ -1633,17 +1633,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// The real thing, where the tests may mount it: a folder an overlay is made of
-    /// and what it shows, both below the folder that is cleaned up.
+    /// The real thing: a folder an overlay is made of and what it shows, both below
+    /// the folder that is cleaned up.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_file_an_overlay_shows_is_not_its_own_copy() {
+    fn as_root_a_file_an_overlay_shows_is_not_its_own_copy() {
+        use crate::as_root::{asked, Mounted};
         use crate::{reclaim, ReclaimAction};
-        use std::process::Command;
-        let d = tmpdir("overlay");
-        if on_another(&d) {
+        if !asked() {
             return;
         }
+        let d = tmpdir("overlay");
         let at = |p: &str| d.join(p).display().to_string();
         // In the second the layers are two file systems, in the last the folder that
         // is written to has a file's rights alone, and its content is the lower one's.
@@ -1651,13 +1651,8 @@ pub(crate) mod tests {
             for part in ["lower", "over", "shown"] {
                 std::fs::create_dir_all(d.join(part)).unwrap();
             }
-            let mount = |args: &[&str], at: String| {
-                let done = Command::new("mount").args(args).arg(at).output();
-                done.is_ok_and(|o| o.status.success())
-            };
-            if nth == 1 && !mount(&["-t", "tmpfs", "-o", "size=1m", "tmpfs"], at("over")) {
-                break;
-            }
+            let memory = ["-t", "tmpfs", "-o", "size=1m", "tmpfs"];
+            let other = (nth == 1).then(|| Mounted::new(&memory, &d.join("over")));
             std::fs::create_dir_all(d.join("over/upper")).unwrap();
             std::fs::create_dir_all(d.join("over/work")).unwrap();
             std::fs::write(d.join("lower/f"), [1; 9_000]).unwrap();
@@ -1669,9 +1664,7 @@ pub(crate) mod tests {
             let dirs = dirs.map(|(o, p)| format!("{o}dir={}", at(p))).join(",");
             let how = format!("{dirs},metacopy={metacopy}");
             let overlay = ["-t", "overlay", "overlay", "-o", &how];
-            if !mount(&overlay, at("shown")) {
-                break;
-            }
+            let mounted = Mounted::new(&overlay, &d.join("shown"));
             // It gets a place in the upper folder.
             let shown = d.join("shown/f");
             let rights: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(0o600);
@@ -1697,17 +1690,11 @@ pub(crate) mod tests {
             }
             let real = run("shown/f", "shown/copy", ReclaimAction::Delete);
             // What is read must not come from memory.
-            let umount = |p: &str| {
-                let done = Command::new("umount").arg(at(p)).output().unwrap();
-                assert!(done.status.success());
-            };
-            umount("shown");
-            assert!(mount(&overlay, at("shown")));
+            drop(mounted);
+            let mounted = Mounted::new(&overlay, &d.join("shown"));
             let content = std::fs::read(&shown).ok();
-            umount("shown");
-            if nth == 1 {
-                umount("over");
-            }
+            drop(mounted);
+            drop(other);
             assert!(left.len() >= 4, "{nth}: {left:?}");
             for (removed, errors) in left {
                 assert!(removed == 0, "{nth}: one was removed");
