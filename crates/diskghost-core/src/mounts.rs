@@ -177,6 +177,14 @@ const LOCAL_FUSE: [&str; 21] = [
     "veracrypt",
 ];
 
+/// File systems of this machine: on a disk, in memory, or over another one.
+#[cfg(any(target_os = "linux", test))]
+const LOCAL: [&str; 28] = [
+    "bcachefs", "btrfs", "exfat", "ext2", "ext3", "ext4", "f2fs", "fuseblk", "gfs2", "hfs",
+    "hfsplus", "iso9660", "jfs", "msdos", "nilfs2", "ntfs", "ntfs3", "ocfs2", "overlay", "ramfs",
+    "reiserfs", "squashfs", "tmpfs", "udf", "ufs", "vfat", "xfs", "zfs",
+];
+
 #[cfg(any(target_os = "linux", test))]
 fn is_network(fs: &str) -> bool {
     match fs.strip_prefix("fuse.") {
@@ -193,16 +201,28 @@ fn unit_network(unit: &str) -> Option<bool> {
         let values = lines.filter_map(|l| l.trim_start().strip_prefix('='));
         values.map(str::trim).rfind(|v| !v.is_empty())
     };
-    match said("Type") {
-        Some(fs) if fs != "auto" && fs != "none" => return Some(is_network(fs)),
-        _ => {}
-    }
-    // `server:/share` and `//server/share`, or a disk by one of its names.
-    let what = said("What")?;
+    let what = said("What").unwrap_or_default();
     let disk = ["/dev/", "UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
-    if disk.iter().any(|d| what.starts_with(d)) {
+    let on_disk = disk.iter().any(|d| what.starts_with(d)) && what != "/dev/fuse";
+    if let Some(fs) = said("Type") {
+        // A program is named with `fuse.` before it or without.
+        let program = fs.strip_prefix("fuse.").unwrap_or(fs);
+        if LOCAL.contains(&fs) || LOCAL_FUSE.contains(&program) {
+            return Some(false);
+        }
+        if is_network(fs) {
+            return Some(true);
+        }
+    }
+    // Any other name says nothing (`sshfs`, `rclone`: what they mount is known only
+    // when it is there). Then `server:/share`, `//server/share` and `ann@server:`,
+    // or a disk.
+    let user = what
+        .split_once('@')
+        .is_some_and(|(_, host)| host.contains(':'));
+    if on_disk {
         Some(false)
-    } else if what.starts_with("//") || what.contains(":/") {
+    } else if what.starts_with("//") || what.contains(":/") || user {
         Some(true)
     } else {
         None
@@ -304,10 +324,12 @@ fn parse(table: &[u8], unit_of: &dyn Fn(&Path) -> Option<String>) -> Vec<Mount> 
         .collect();
     drop((points, by_id));
     for ((.., m), first_use) in all.iter_mut().zip(first_use) {
-        if first_use && !m.network {
+        if first_use {
+            // Its word holds also when the table knows more: it was the only one
+            // there before.
             match unit_of(&m.point).as_deref().and_then(unit_network) {
                 Some(network) => m.network = network,
-                None => m.on_first_use = true,
+                None => m.on_first_use = !m.network,
             }
         }
     }
@@ -454,6 +476,44 @@ mod tests {
             both(nas, "[Mount]\nWhat = //server/a\n"),
             [(true, false); 2]
         );
+        // A program that mounts, by its own name: nobody knows it as a disk's.
+        let helper = "41 40 0:50 / /mnt/my\\040disk rw - fuse.sshfs remote:/data rw\n";
+        let rclone = "41 40 0:50 / /mnt/my\\040disk rw - fuse.rclone remote: rw\n";
+        for (over, unit, before) in [
+            (
+                helper,
+                "[Mount]\nWhat=remote:/data\nType=sshfs\n",
+                (true, false),
+            ),
+            (
+                helper,
+                "[Mount]\nWhat=remote:/data\nType=fuse.sshfs\n",
+                (true, false),
+            ),
+            (
+                helper,
+                "[Mount]\nWhat=ann@remote:\nType=sshfs\n",
+                (true, false),
+            ),
+            (
+                rclone,
+                "[Mount]\nWhat=remote:\nType=rclone\n",
+                (false, true),
+            ),
+        ] {
+            assert_eq!(both(over, unit), [before, (true, false)], "{unit}");
+        }
+        // What is on a disk is known by that, or by a kind that only shows one.
+        let odd = "41 40 8:3 / /mnt/my\\040disk rw - fuse.newfs /dev/sda3 rw\n";
+        for unit in [
+            "[Mount]\nWhat=/dev/sda3\nType=newfs\n",
+            "[Mount]\nWhat=/disks/a:/disks/b\nType=mergerfs\n",
+            "[Mount]\nWhat=/disks/a\nType=fuse.bindfs\n",
+            "[Mount]\nWhat=/dev/sda3\nType=ntfs-3g\n",
+            "[Mount]\nWhat=tmpfs\nType=tmpfs\n",
+        ] {
+            assert_eq!(both(odd, unit), [(false, false); 2], "{unit}");
+        }
         // Nothing says what comes: a disk stays unknown when it is there.
         assert_eq!(both(disk, ""), [(false, true); 2]);
         assert_eq!(both(nas, ""), [(false, true), (true, false)]);
