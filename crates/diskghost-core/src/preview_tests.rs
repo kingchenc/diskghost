@@ -560,6 +560,29 @@ fn copies_are_deleted_or_linked_after_a_look_at_each() {
     c.done();
 }
 
+/// What the app's page sends, as it writes it.
+#[test]
+fn the_pages_words_are_understood() {
+    let sift: Sift = serde_json::from_str(
+        r#"{"min_size":1048576,"exclude":["*.log"],"max_depth":null,"text":"a","sort":"files",
+        "endings":{"of":["mp4"],"others":true},"folders_of":3}"#,
+    )
+    .unwrap();
+    assert_eq!((sift.min_size, sift.max_depth), (1 << 20, None));
+    assert_eq!((sift.sort, sift.folders_of), (Sort::Files, Some(3)));
+    assert!(sift.endings.is_some_and(|e| e.others && e.of == ["mp4"]));
+    let which = |text: &str| serde_json::from_str::<Which>(text).unwrap();
+    let (group, file) = (1, 2);
+    assert_eq!(which(r#""all""#), Which::All);
+    assert_eq!(which(r#"{"group":{"group":1}}"#), Which::Group { group });
+    assert_eq!(
+        which(r#"{"file":{"group":1,"file":2}}"#),
+        Which::File { group, file }
+    );
+    let folder = Which::Folder { group, file, up: 0 };
+    assert_eq!(which(r#"{"folder":{"group":1,"file":2,"up":0}}"#), folder);
+}
+
 #[test]
 fn what_is_not_whole_or_not_right_is_refused() {
     let c = Case::new("refused");

@@ -22,6 +22,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::careful::Why;
+use crate::held::left;
 use crate::ignore::{IgnoreList, Ignoring};
 use crate::plan::{
     failed, new_id, Keep, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, Stays, Writer,
@@ -100,7 +101,7 @@ pub struct Sifted {
 }
 
 /// What is switched on, of what is shown: that goes, and nothing else.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct On {
     pub groups: u64,
     pub files: u64,
@@ -1099,9 +1100,8 @@ impl Preview {
                     report.cancelled = true;
                     return Ok(report);
                 }
-                let mut leave = |why: String| {
-                    let path = f.file.place.shown.clone();
-                    report.left.push(Left { path, why });
+                let mut leave = |why: &Why| {
+                    report.left.push(left(f.file.place.shown.clone(), why));
                 };
                 let seen = |f: &Face, root: &Path| f.file.seen(root).ok_or(Why::NoPath);
                 let both = root.clone().and_then(|root| {
@@ -1111,9 +1111,7 @@ impl Preview {
                 match both {
                     Ok((root, kept, copy)) => {
                         let done = reclaim(root, &kept, &[copy], l.size, action, false);
-                        for left in done.left {
-                            leave(left.why);
-                        }
+                        done.left.iter().for_each(|l| leave(&l.reason));
                         if done.removed > 0 {
                             report.removed += 1;
                             report.bytes = report.bytes.saturating_add(done.reclaimed);
@@ -1122,7 +1120,7 @@ impl Preview {
                             }
                         }
                     }
-                    Err(why) => leave(why.to_string()),
+                    Err(why) => leave(&why),
                 }
                 progress.files.fetch_add(1, Ordering::Relaxed);
             }

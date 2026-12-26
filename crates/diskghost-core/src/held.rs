@@ -80,6 +80,11 @@ pub struct Left {
     pub path: String,
     /// In words, for people.
     pub why: String,
+    /// The same for programs.
+    pub reason: Why,
+    /// Where a file that the journal does not know was, by its place in the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
 }
 
 /// What came of [`apply_plan`].
@@ -184,10 +189,12 @@ fn stopped(why: Why) -> PlanError {
     PlanError(why.to_string())
 }
 
-fn left(path: impl Into<String>, why: &Why) -> Left {
+pub(crate) fn left(path: impl Into<String>, why: &Why) -> Left {
     Left {
         path: path.into(),
         why: why.to_string(),
+        reason: why.clone(),
+        was: None,
     }
 }
 
@@ -202,7 +209,9 @@ fn strangers(root: &Path, dir: &Path, all: Vec<(PathBuf, Why)>, below: Option<&P
         }
         let mut left = left(readable(&path), &why);
         if let (Some(from), Why::NotInTheJournal) = (from, &why) {
-            left.why += &format!("; by its place it was {}", readable(&root.join(from)));
+            let was = readable(&root.join(from));
+            left.why += &format!("; by its place it was {was}");
+            left.was = Some(was);
         }
         Some(left)
     });
