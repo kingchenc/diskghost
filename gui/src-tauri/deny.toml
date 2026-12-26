@@ -1,0 +1,25 @@
+# cargo-deny configuration of the app, which has a lock file of its own.
+# Run locally in this folder with:  cargo deny check advisories bans sources
+
+[advisories]
+version = 2
+yanked = "deny"
+# No longer maintained, not known to be unsafe, and brought in by Tauri alone.
+ignore = [
+    # Tauri 2.13 no longer uses these; it needs a newer Rust than the app promises.
+    { id = "RUSTSEC-2025-0075", reason = "unic-char-range, by way of tauri-utils and urlpattern" },
+    { id = "RUSTSEC-2025-0080", reason = "unic-common, by way of tauri-utils and urlpattern" },
+    { id = "RUSTSEC-2025-0081", reason = "unic-char-property, by way of tauri-utils and urlpattern" },
+    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version, by way of tauri-utils and urlpattern" },
+    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident, by way of tauri-utils and urlpattern" },
+    # Linux only, while the app is built and never when it runs.
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error, by way of the GTK 3 bindings" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
