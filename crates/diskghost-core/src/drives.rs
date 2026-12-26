@@ -23,8 +23,8 @@ use crate::careful::Why;
 use crate::dupes::{id_now, replace_file, replace_with};
 use crate::ignore::Rules;
 use crate::memory::{
-    self, add, bytes_of, get_facts, is_within, joined, key_of, path_of, put_facts, Memory, Past,
-    Writer,
+    self, add, bytes_of, get_facts, is_within, joined, key_of, path_of, put_facts, Beside, Memory,
+    Past, Writer,
 };
 use crate::plan::{failed, Place, PlanError};
 use crate::snapshot::{get_varint, put_varint};
@@ -194,6 +194,9 @@ struct About {
     last_seen: u64,
     files: u64,
     folders: Vec<Folder>,
+    /// What was there beside the large file when this was written. 0.15.0 did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    more: Option<Beside>,
 }
 
 impl About {
@@ -216,7 +219,7 @@ impl About {
     fn with_files(dir: &Path) -> std::io::Result<Option<(About, std::io::Result<()>)>> {
         match About::read(dir)? {
             Some(about) => {
-                let files = memory::look(dir, about.files);
+                let files = memory::look(dir, about.files, about.more.as_ref());
                 Ok(Some((about, files)))
             }
             None if memory::is_any(dir)? => Err(memory::damaged()),
@@ -903,10 +906,14 @@ impl<'a> Part<'a> {
             last_seen: 0,
             files: 0,
             folders: Vec::new(),
+            more: None,
         });
         // Counted, and not reckoned from what was written here before: stopped after the
         // files and before this, that was another number.
         about.files = news.old + news.new - news.gone;
+        if news.any || about.more.is_none() {
+            about.more = Some(memory::beside(dir)?);
+        }
         about.volume = self.volume.clone();
         about.label = crate::volume::label(&self.root);
         about.last_seen = now();
@@ -1060,12 +1067,12 @@ pub(crate) fn learn(
         return Ok(());
     }
     alone(data, || {
-        match About::with_files(&drive.dir) {
-            Ok(Some((_, Ok(())))) => {}
+        let mut about = match About::with_files(&drive.dir) {
+            Ok(Some((about, Ok(())))) => about,
             Ok(Some((_, Err(e)))) | Err(e) if !is_damage(&e) => return Err(e),
             // Forgotten in between, or damaged: a search has said that.
             _ => return Ok(()),
-        }
+        };
         let mut old = Memory::open(&drive.dir)?;
         let mut news = News::new()?;
         let mut read = read.iter().peekable();
@@ -1098,6 +1105,8 @@ pub(crate) fn learn(
         let news = news.finish()?;
         if news.any {
             add(&drive.dir, &news.piece)?;
+            about.more = Some(memory::beside(&drive.dir)?);
+            about.write(&drive.dir)?;
         }
         Ok(())
     })
