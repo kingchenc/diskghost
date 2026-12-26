@@ -472,7 +472,9 @@ def page(root, result, defined, drawn, past):
         "- **The same question to all**: how long are the files in this folder together, and which files are "
         "equal by content. What a program answers is held against what was written; one that is wrong is marked ⚠.\n"
         "- **Not the same work**: `diskghost scan` also finds the largest folders and files, dua and "
-        "`diskghost du` only add up. None of them is shown here with all it can do.\n"
+        "`diskghost du` only add up. By default Diskghost and "
+        "czkawka compare contents by BLAKE3, fclones by a faster hash that is not made against forgery. None of "
+        "them is shown here with all it can do.\n"
         "- **The programs** are the files of their own releases, held against the checksum GitHub has of them.",
         f"<details>\n<summary><b>The commands</b></summary>\n\n{commands(defined)}\n\n</details>",
         "## The other programs",
