@@ -5,14 +5,16 @@ use crate::plan::{write_plan, Place, PlanOptions};
 use crate::volume::readable;
 use crate::{apply_plan, held_files, held_plans, undo, HoldOptions, Options};
 
+/// What each group saves differs by more than a file system rounds up: 700 bytes
+/// take 700 of them on NTFS and 4096 on ext4.
 const FILES: [(&str, u8, usize); 12] = [
     ("a.jpg", 1, 9_000),
     ("copies/a.jpg", 1, 9_000),
     ("copies/deeper/a again.jpg", 1, 9_000),
     ("b.txt", 2, 30_000),
     ("copies/b.txt", 2, 30_000),
-    ("copies/deeper/c.JPG", 3, 5_000),
-    ("copies/c.JPG", 3, 5_000),
+    ("copies/deeper/c.JPG", 3, 15_000),
+    ("copies/c.JPG", 3, 15_000),
     ("other/d", 4, 700),
     ("copies/d", 4, 700),
     ("copies/node_modules/d", 4, 700),
@@ -240,11 +242,50 @@ fn any_part_of_the_list_is_read_alone() {
         });
         groups.collect::<Vec<_>>()
     };
-    assert_eq!(sizes(&mut p, Sort::Size), [30_000, 9_000, 5_000, 700]);
-    assert_eq!(sizes(&mut p, Sort::Files), [700, 9_000, 30_000, 5_000]);
+    assert_eq!(sizes(&mut p, Sort::Size), [30_000, 15_000, 9_000, 700]);
+    assert_eq!(sizes(&mut p, Sort::Files), [700, 9_000, 30_000, 15_000]);
     // Other files than the shown ones are not to be had.
     p.sift(text("nothing has this")).unwrap();
     assert_eq!(p.rows(0, 10).unwrap(), []);
+    c.done();
+}
+
+#[test]
+fn groups_that_save_the_same_keep_the_order_of_the_plan() {
+    let c = Case::new("same-saving");
+    let head = Plan::open(&c.file).unwrap().head;
+    let many = c.d.join("many.jsonl");
+    let mut out = Writer::new(&many, 0).unwrap();
+    out.line(&head).unwrap();
+    let file = |name: String| PlanFile {
+        place: Place::new(0, Path::new(&name), name.clone()),
+        modified: 1,
+        frees: Some(4_096),
+        copy: None,
+        why: None,
+    };
+    // More than are read at once, so that several threads bring them.
+    let n = 3 * AT_ONCE as u32;
+    for i in 0..n {
+        out.group(&PlanGroup {
+            size: 700,
+            hash: format!("{i}"),
+            saves: 4_096,
+            keep: vec![file(format!("a{i}"))],
+            remove: vec![file(format!("b{i}"))],
+        })
+        .unwrap();
+    }
+    out.close().unwrap();
+    let mut p = Preview::open(&many, false).unwrap();
+    for sort in [Sort::Saves, Sort::Size, Sort::Files, Sort::Saves] {
+        let sift = Sift {
+            sort,
+            ..Sift::default()
+        };
+        p.sift(sift).unwrap();
+        assert!(p.shown.iter().map(|s| s.group).eq(0..n), "{sort:?}");
+    }
     c.done();
 }
 
@@ -352,8 +393,8 @@ fn text_endings_folders_and_sizes_choose_groups() {
         min_size,
         ..Sift::default()
     };
-    assert_eq!(groups(&mut p, least(9_000)), 2);
-    assert_eq!(groups(&mut p, least(9_001)), 1);
+    assert_eq!(groups(&mut p, least(9_000)), 3);
+    assert_eq!(groups(&mut p, least(9_001)), 2);
     p.sift(Sift::default()).unwrap();
     let sets = p.folder_sets(100).unwrap();
     assert_eq!(sets.len(), 4);
