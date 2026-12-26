@@ -118,12 +118,12 @@ class Readme(unittest.TestCase):
         said = readme.part(self.result(diskghost=0.0558, dua=0.0561, gdu=0.0579, dust=1.234, **{"diskghost-before": 0.001}), DEFINED)
         self.assertTrue(said.startswith(readme.BEGIN) and said.strip().endswith(readme.END))
         # Below a second in milliseconds: else two that differ would seem the same.
-        for figure in ("56 ms", "58 ms", "1.23 s", "2.50 s", "9 MB"):
-            self.assertIn(figure, said)
+        for figure in ("56&nbsp;ms", "58&nbsp;ms", "1.23&nbsp;s", "2.50&nbsp;s", "9&nbsp;MB"):
+            self.assertIn(f">{figure}<", said)
         # Within the best one's own middle half and 5 percent is a draw; the version before is no part.
-        self.assertNotIn("1 ms", said.replace("1.00 s", ""))
+        self.assertNotIn(">1&nbsp;ms<", said)
         row = next(l for l in said.splitlines() if l.startswith("<tr><td><b>Diskghost</b></td>"))
-        self.assertEqual(row.count("🥇 <b>56 ms</b>"), 4)
+        self.assertEqual(row.count("🥇 <b>56&nbsp;ms</b>"), 4)
         self.assertEqual(said.count("<h4>"), 6)
         self.assertEqual(said.count("<details open>"), 1)
         self.assertIn("🪟 <b>Windows</b></td><td><b>8 of 8</b>", said)

@@ -69,9 +69,10 @@ def first(column, what):
 
 
 def shown(value, what):
+    """A figure with its unit, held together: on a phone the columns are narrow."""
     if what == "memory":
-        return f"{value / 2**20:.0f} MB"
-    return f"{value:.2f} s" if value >= 0.9995 else f"{value * 1000:.0f} ms"
+        return f"{value / 2**20:.0f}&nbsp;MB"
+    return f"{value:.2f}&nbsp;s" if value >= 0.9995 else f"{value * 1000:.0f}&nbsp;ms"
 
 
 def table(by, cols, what, heads):
