@@ -226,7 +226,7 @@ pub(crate) fn path_of_key(root: &Path, key: &[u8]) -> PathBuf {
     let mut p = root.to_path_buf();
     if !key.is_empty() {
         for part in key.split(|&b| b == b'/') {
-            p.push(&*String::from_utf8_lossy(part));
+            p.push(crate::memory::name_of(part));
         }
     }
     p
@@ -756,6 +756,7 @@ fn capture_node(tree: &ScanTree, id: usize, key: &mut Vec<u8>, enc: &mut Encoder
 /// One sub-folder whose size changed between two snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirDelta {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     pub old_size: u64,
     pub new_size: u64,
@@ -768,6 +769,7 @@ pub struct DirDelta {
 /// One file that appeared, disappeared or changed size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDelta {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     /// 0 for a new file.
     pub old_size: u64,
@@ -810,6 +812,7 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffReport {
     /// The directory the comparison is about (the root or a sub-folder).
+    #[serde(serialize_with = "crate::shown::path")]
     pub root: PathBuf,
     pub old_taken_at: u64,
     pub new_taken_at: u64,

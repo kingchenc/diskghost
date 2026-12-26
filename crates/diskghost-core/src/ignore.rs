@@ -309,6 +309,7 @@ pub struct LeftOut {
     pub folders: u64,
     pub files: u64,
     /// The first of them, by path.
+    #[serde(serialize_with = "crate::shown::path")]
     pub like: PathBuf,
 }
 

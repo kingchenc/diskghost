@@ -418,6 +418,7 @@ pub fn held_files(folder: &Path) -> Result<Vec<HeldFile>, PlanError> {
 /// What a walk left out of holding folders ([`Options::hide_held`](crate::Options)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldLeftOut {
+    #[serde(serialize_with = "crate::shown::paths")]
     pub folders: Vec<PathBuf>,
     /// The space they take on the disk.
     pub size: u64,

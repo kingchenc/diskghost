@@ -375,3 +375,36 @@ fn it_ends_when_its_input_does() {
     assert!(status.success());
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Such a name is shown as well as text can, and no answer is lost by it.
+#[test]
+fn a_name_that_is_no_text_is_shown() {
+    #[cfg(windows)]
+    let odd: std::ffi::OsString =
+        std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]);
+    #[cfg(unix)]
+    let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0x61, 0xFF, 0x62]);
+    let d = scratch("no-text");
+    let root = d.join("root");
+    if std::fs::create_dir(root.join(&odd)).is_err() {
+        eprintln!("not run: this file system takes no such name");
+        return;
+    }
+    for name in ["one", "two"] {
+        write(&root.join(&odd).join(name), &[7; 60_000]);
+    }
+    let mut c = Client::start(&d);
+    c.begin();
+    let root = root.to_str().unwrap();
+    for (tool, more) in [
+        ("scan_folder", json!({"path": root})),
+        ("find_files", json!({"path": root, "pattern": "b"})),
+        ("find_duplicates", json!({"path": root, "min_bytes": 1})),
+        ("propose_cleanup", json!({"paths": [root], "min_bytes": 1})),
+    ] {
+        let said = c.done(tool, more).to_string();
+        assert!(said.contains("a\u{FFFD}b"), "{tool}: {said}");
+    }
+    drop(c);
+    std::fs::remove_dir_all(&d).ok();
+}

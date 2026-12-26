@@ -354,6 +354,7 @@ pub struct PlanEnd {
 /// What came of [`write_plan`].
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanSummary {
+    #[serde(serialize_with = "crate::shown::path")]
     pub file: PathBuf,
     pub id: String,
     pub groups: u64,
