@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bounds::as_shown;
 use crate::careful::{look, Facts, FileId, Seen, Why};
-use crate::drives::{learn, remembered_drives, Drive};
+use crate::drives::{learn, remembered_drives, Drive, Unreadable};
 use crate::dupes::{compare, thrown_away, without_thrown_away, Cand, Comparing};
 use crate::ignore::{IgnoreList, Ignoring, LeftOut};
 use crate::memory::{bytes_of, key_of, name_of, path_of, Hash, Past};
@@ -655,10 +655,13 @@ pub fn find_duplicates_everywhere(
     progress: &Progress,
     cache: Option<&HashCache>,
 ) -> Result<DuplicatesEverywhere, PlanError> {
-    let drives = remembered_drives(data);
+    let mut drives = remembered_drives(data);
     let mut search = Search::of_drives(&drives, opts)?;
     let mut out = Writer::new(file, 0)?;
-    let (classes, unreadable) = search.recall(&drives, progress);
+    let (classes, bad) = search.recall(&drives, progress);
+    let bad = drives.iter_mut().zip(bad);
+    let unreadable = bad.filter_map(|(d, bad)| bad.map(|bad| d.cannot_be_read(bad)));
+    let unreadable = unreadable.collect();
     let there = drives.iter().filter_map(|d| d.root.as_deref());
     let threads = there
         .into_iter()
@@ -709,9 +712,9 @@ fn each_of(
     drive: &Drive,
     progress: &Progress,
     mut f: impl FnMut(&[u8], &[u8], Past),
-) -> Result<(), PlanError> {
+) -> Result<(), Unreadable> {
     let mut memory = drive.memory()?;
-    let bad = |e| failed(drive.name(), e);
+    let bad = |e| Unreadable::of(&e);
     while let Some((folder, name, past)) = memory.next().map_err(bad)? {
         if progress.cancelled() {
             break;
@@ -993,9 +996,13 @@ impl<'a> Search<'a> {
 
     /// The files of `drives` whose length comes more than once, by what is remembered
     /// of them. Those of which that cannot be read are named.
-    fn recall(&mut self, drives: &[Drive], progress: &Progress) -> (Vec<Class>, Vec<String>) {
+    fn recall(
+        &mut self,
+        drives: &[Drive],
+        progress: &Progress,
+    ) -> (Vec<Class>, Vec<Option<Unreadable>>) {
         let least = self.opts.min_size.max(1);
-        let mut unreadable: Vec<Option<PlanError>> = drives.iter().map(|_| None).collect();
+        let mut unreadable: Vec<Option<Unreadable>> = drives.iter().map(|_| None).collect();
         let mut lengths: HashMap<u64, u32> = HashMap::new();
         for (drive, bad) in drives.iter().zip(&mut unreadable) {
             let all = each_of(drive, progress, |_, _, past| {
@@ -1072,8 +1079,7 @@ impl<'a> Search<'a> {
             });
             unreadable[nth] = unreadable[nth].take().or(all.err());
         }
-        let unreadable = unreadable.into_iter().flatten().map(|e| e.to_string());
-        (Search::largest_first(classes), unreadable.collect())
+        (Search::largest_first(classes), unreadable)
     }
 
     /// The largest possible saving first.

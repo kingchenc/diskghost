@@ -57,7 +57,9 @@ fn forget(data: &Path, which: &str, json: bool) -> Result<(), PlanError> {
     let all = remembered_drives(data);
     let bare = |at: &str| at.trim_end_matches(['/', '\\', ':']).to_lowercase();
     let named = |d: &&Drive| {
-        d.id == which || d.label.eq_ignore_ascii_case(which) || bare(&d.at) == bare(which)
+        // One of which nothing is known has no name to be called by.
+        let label = !d.label.is_empty() && d.label.eq_ignore_ascii_case(which);
+        d.id == which || label || (!d.at.is_empty() && bare(&d.at) == bare(which))
     };
     let mut found = all.iter().filter(named);
     let drive = match (found.next(), found.next()) {
@@ -80,6 +82,9 @@ fn forget(data: &Path, which: &str, json: bool) -> Result<(), PlanError> {
 }
 
 fn state(d: &Drive) -> String {
+    if d.at.is_empty() {
+        return "which drive this is cannot be read".into();
+    }
     match d.state {
         DriveState::Online => "is there".into(),
         DriveState::Offline => format!("not there, last seen {}", format_timestamp(d.last_seen)),
@@ -93,14 +98,28 @@ fn print_drives(all: &[Drive]) {
         return;
     }
     for d in all {
-        println!("{}  {}", d.id, d.name());
-        println!(
-            "  {}; {} file(s), {} {}",
-            state(d),
-            d.files,
-            human_size(d.size),
-            d.fs
-        );
+        if d.at.is_empty() {
+            println!("{}  {}", d.id, state(d));
+        } else {
+            println!("{}  {}", d.id, d.name());
+            println!(
+                "  {}; {} file(s), {} {}",
+                state(d),
+                d.files,
+                human_size(d.size),
+                d.fs
+            );
+        }
+        if let Some(bad) = &d.unreadable {
+            println!("  ! {}", bad.why);
+            if bad.damaged {
+                println!(
+                    "    scan the drive again with --remember, or forget it: \
+                     diskghost drives forget {}",
+                    d.id
+                );
+            }
+        }
         for f in &d.folders {
             println!("  read {}: {}", format_timestamp(f.read), f.path);
         }
@@ -156,7 +175,7 @@ fn print_found(r: &FoundEverywhere) {
         human_size(r.file_bytes),
         r.dirs
     );
-    print_unreadable(&r.unreadable);
+    print_unreadable(&r.drives);
     for d in &r.drives {
         println!("  {}: {}", d.name(), state(d));
     }
@@ -181,9 +200,15 @@ fn away(offline: bool, drive: Option<&Drive>) -> String {
     }
 }
 
-fn print_unreadable(all: &[String]) {
-    for why in all {
-        eprintln!("  ! {why}; scan it again with --remember");
+fn print_unreadable(drives: &[Drive]) {
+    for d in drives {
+        let Some(bad) = &d.unreadable else { continue };
+        let help = if bad.damaged {
+            "; scan it again with --remember"
+        } else {
+            ""
+        };
+        eprintln!("  ! {}: {}{help}", d.name(), bad.why);
     }
 }
 
@@ -358,7 +383,7 @@ fn print_everywhere(groups: &[Equal], r: &DuplicatesEverywhere) {
         }
     }
     ignore::print_left_out(r.plan.ignored.as_ref());
-    print_unreadable(&r.unreadable);
+    print_unreadable(&r.drives);
     for d in &r.drives {
         println!("  {}: {}", d.name(), state(d));
     }

@@ -15,9 +15,8 @@ use std::sync::atomic::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::bounds::{as_shown, NotEntered};
-use crate::drives::{remembered_drives, Drive, DriveState};
+use crate::drives::{remembered_drives, Drive, DriveState, Unreadable};
 use crate::names::Shared;
-use crate::plan::{failed, PlanError};
 use crate::snapshot::{key_of, path_of_key, Cursor};
 use crate::{build_globset, is_excluded, Progress, ScanTree, Snapshot, SnapshotError};
 
@@ -556,11 +555,11 @@ pub fn find_everywhere(
         drives: remembered_drives(data),
         unreadable: Vec::new(),
     };
-    for drive in &all.drives {
+    for drive in &mut all.drives {
         let found = match search_drive(drive, query, progress)? {
             Ok(found) => found,
             Err(why) => {
-                all.unreadable.push(why.to_string());
+                all.unreadable.push(drive.cannot_be_read(why));
                 continue;
             }
         };
@@ -595,7 +594,7 @@ fn search_drive(
     drive: &Drive,
     query: &Query,
     progress: &Progress,
-) -> Result<Result<FindReport, PlanError>, FindError> {
+) -> Result<Result<FindReport, Unreadable>, FindError> {
     let root = drive.shown_at();
     let mut search = Search::new(query, &root, &root)?;
     let mut memory = match drive.memory() {
@@ -622,7 +621,7 @@ fn search_drive(
     loop {
         let next = match memory.next() {
             Ok(next) => next,
-            Err(e) => return Ok(Err(failed(drive.name(), e))),
+            Err(e) => return Ok(Err(Unreadable::of(&e))),
         };
         let Some((folder, name, past)) = next else {
             break;
