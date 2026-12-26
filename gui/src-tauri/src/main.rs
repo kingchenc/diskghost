@@ -19,6 +19,7 @@ mod cleanup;
 mod drives;
 mod helper;
 mod path_env;
+mod remembered;
 mod repository;
 
 /// Sub-folders shown inside each folder on the map's second level.
@@ -107,6 +108,8 @@ struct WalkOpts {
     mft: bool,
     /// Leave the holding folders of clean-up plans out.
     hide_held: bool,
+    /// Remember the files, for searches over all drives.
+    remember: bool,
 }
 
 impl WalkOpts {
@@ -315,7 +318,13 @@ async fn scan_dir(
         if !requested.is_dir() {
             return Err(format!("not a directory: {path}"));
         }
+        if opts.remember {
+            running.progress.record();
+        }
         let (tree, snap) = build_tree(&app, job, &requested, &opts, &running.progress);
+        if opts.remember {
+            remembered::keep(&app, &running.progress);
+        }
         drop(running);
         let left_out = tree.report(tree.root(), 0);
         let held = left_out.and_then(|r| held_left_out(&r.not_entered));
@@ -366,7 +375,7 @@ fn build_tree(
         return (ScanTree::build(path, &opts.to_options(), progress), None);
     }
     match mft_helper(app).and_then(|h| h.scan(job, path, opts, progress)) {
-        Ok((tree, snap, _)) => {
+        Ok((tree, snap)) => {
             // As a scan here ends: with what counts, each file once.
             progress.set_counts(snap.total_files, snap.total_size);
             (tree, Some(snap))
@@ -794,6 +803,10 @@ fn main() {
             save_settings,
             app_version,
             is_elevated,
+            remembered::drives_remembered,
+            remembered::drive_forget,
+            remembered::find_on_all,
+            remembered::dupes_on_all,
             repository::open_repository
         ])
         .run(tauri::generate_context!())

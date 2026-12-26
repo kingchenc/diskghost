@@ -220,6 +220,7 @@
     trash: true, // delete -> Recycle Bin
     parallel: 4, // scans running at once; the rest wait in the queue
     engine: "fast", // "fast" (SSD/NVMe, many threads) | "gentle" (HDD / background)
+    remember: true, // keep the files of scanned drives for searches over all of them
     hide_held: false, // leave holding folders out of scans
     keep_snapshots: 10, // snapshots kept per scanned folder
     presets: [], // enabled exclude template ids
@@ -245,6 +246,7 @@
     if (["fast", "gentle", "mft"].includes(saved.engine)) s.engine = saved.engine;
     if (typeof saved.follow_symlinks === "boolean") s.follow_symlinks = saved.follow_symlinks;
     if (typeof saved.trash === "boolean") s.trash = saved.trash;
+    if (typeof saved.remember === "boolean") s.remember = saved.remember;
     if (typeof saved.hide_held === "boolean") s.hide_held = saved.hide_held;
     const ids = new Set(EXCLUDE_PRESETS.map((p) => p.id));
     if (Array.isArray(saved.presets)) s.presets = saved.presets.filter((id) => ids.has(id));

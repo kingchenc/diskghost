@@ -74,7 +74,8 @@ pub use plan::{
     Stays,
 };
 pub use preview::{
-    Asked, Endings, FolderSet, On, Preview, Reclaimed, Row, Sift, Sifted, Sort, Which, Written,
+    Asked, Endings, FolderSet, On, OnVolume, Preview, Reclaimed, Row, Sift, Sifted, Sort, Which,
+    Written,
 };
 
 pub use snapshot::{
@@ -217,8 +218,12 @@ impl Progress {
     pub(crate) fn give_back(&self, recorder: Option<Recorder>) {
         let Some(recorder) = recorder else { return };
         self.recording.store(true, Ordering::Relaxed);
+        self.hand_in(recorder.ended(!self.cancelled()));
+    }
+    /// What another program wrote down for this operation ([`Recorder::load`]).
+    pub fn hand_in(&self, recorder: Recorder) {
         if let Ok(mut all) = self.recorded.lock() {
-            all.push(recorder.ended(!self.cancelled()));
+            all.push(recorder);
         }
     }
     /// Set the counters from outside — for an operation that runs in another

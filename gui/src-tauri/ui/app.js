@@ -161,6 +161,20 @@ const I18N = {
     setCopy: "Which copy stays", setCopyD: "Only a proposal: in the preview you can let any other one stay. The likely original is not in your Downloads folder and not named as a copy of another one, like “a (1).jpg” beside “a.jpg”; of what is left it is the one with the shortest path.",
     copyOriginal: "The likely original", copyShortest: "The shortest path", copyOldest: "The oldest", copyNewest: "The newest",
     setHeld: "Leave out what is set aside", setHeldD: "Scans do not count the files of your clean-ups that wait in a holding folder, and say so.",
+    onlyAlike: "Only what is proven to be equal can be cleaned up.",
+    remembered: "Remembered drives", isThere: "is there", notThere: "not there", lastSeen: (when) => `last seen ${when}`, readOn: "read", state: "State",
+    twoAlike: "two drives with its number are there: taken for neither",
+    forgetDrive: "Forget this drive", askForget: (name) => `Forget ${name}?`, askForgetD: "What is remembered of its files is deleted. The drive itself is not touched; the next scan remembers it again.", forgetIt: "Forget",
+    findEverywhere: "Find on all drives", findName: "A part of the name, or a pattern like *.iso", dupesEverywhere: "Duplicates on all drives",
+    findHint: (n, away) => `Searches the remembered files of ${n} drives, ${away} of them not there. Known from the last scan of each: newer files are not in it.`,
+    searching: "Searching…", nothingFound: "Nothing found.", scanAgain: "Scan it again.", folders: "folders", filesAndFolders: "Files and folders", onlyFiles: "Only files", onlyFolders: "Only folders",
+    tabProven: "Proven", tabLikely: "Likely", tabSameSize: "Same size",
+    is_likely: "size and both ends are equal", is_same_size: "same size, not compared", noneAlike: "None.",
+    alike_likely: "Size and both ends are equal; the rest of a file on a drive that is not there was never read. With the drive there a new search compares it whole.",
+    alike_same_size: "Only the size is known to be equal: files on a drive that is not there were never read. With the drive there a new search compares them.",
+    everywhereHint: "Every group is the same content byte for byte, over all remembered drives. A file on a drive that is not there stays, and nothing goes because of it.",
+    stays_away: "its drive is not there",
+    setRemember: "Remember the files of scanned drives", setRememberD: "So you find files and duplicates also on a drive that is not plugged in. Names, sizes and times, about 20 bytes a file; it stays on this PC.",
     setDelete: "Deleting", setTrash: "Send deleted items to the Recycle Bin", setTrashD: "Off deletes permanently.",
     engineMft: "Ultra — NTFS MFT (administrator)",
     engineMftD: "Reads the drive's file table (MFT) in one go instead of opening every folder, also for the duplicate search. Pays off most on the system drive C:, where Windows slows folder listing down (measured: 5× faster). On a SATA SSD with millions of files the table is larger than the folders and Fast can be quicker. Needs administrator rights and a local NTFS drive, otherwise Fast is used automatically. OneDrive folders are always read through Windows; links are not followed.",
@@ -335,6 +349,20 @@ const I18N = {
     setCopy: "Welche Kopie bleibt", setCopyD: "Nur ein Vorschlag: In der Vorschau lässt du mit einem Klick eine andere bleiben. Das wahrscheinliche Original liegt nicht im Download-Ordner und heißt nicht wie die Kopie einer anderen, etwa „a (1).jpg“ neben „a.jpg“; vom Rest ist es die mit dem kürzesten Pfad.",
     copyOriginal: "Das wahrscheinliche Original", copyShortest: "Der kürzeste Pfad", copyOldest: "Die älteste", copyNewest: "Die neueste",
     setHeld: "Beiseitegelegtes auslassen", setHeldD: "Scans zählen die Dateien nicht mit, die du beim Aufräumen beiseitegelegt hast, und sagen es.",
+    onlyAlike: "Aufräumen lässt sich nur, was sicher gleich ist.",
+    remembered: "Gemerkte Laufwerke", isThere: "ist da", notThere: "nicht da", lastSeen: (when) => `zuletzt gesehen ${when}`, readOn: "gelesen", state: "Stand",
+    twoAlike: "zwei Laufwerke mit seiner Nummer sind da: keines wird dafür gehalten",
+    forgetDrive: "Dieses Laufwerk vergessen", askForget: (name) => `${name} vergessen?`, askForgetD: "Was über seine Dateien gemerkt ist, wird gelöscht. Das Laufwerk selbst bleibt, wie es ist; der nächste Scan merkt es sich wieder.", forgetIt: "Vergessen",
+    findEverywhere: "Auf allen Laufwerken suchen", findName: "Ein Teil des Namens, oder ein Muster wie *.iso", dupesEverywhere: "Duplikate auf allen Laufwerken",
+    findHint: (n, away) => `Durchsucht die gemerkten Dateien von ${n} Laufwerken, ${away} davon nicht da. Stand ist der letzte Scan von jedem: neuere Dateien fehlen.`,
+    searching: "Suche läuft…", nothingFound: "Nichts gefunden.", scanAgain: "Bitte neu scannen.", folders: "Ordner", filesAndFolders: "Dateien und Ordner", onlyFiles: "Nur Dateien", onlyFolders: "Nur Ordner",
+    tabProven: "Sicher gleich", tabLikely: "Wahrscheinlich", tabSameSize: "Gleich groß",
+    is_likely: "Größe und beide Enden sind gleich", is_same_size: "gleich groß, nicht verglichen", noneAlike: "Keine.",
+    alike_likely: "Größe und beide Enden sind gleich; der Rest einer Datei auf einem Laufwerk, das nicht da ist, wurde nie gelesen. Ist das Laufwerk da, vergleicht eine neue Suche alles.",
+    alike_same_size: "Bekannt ist nur, dass sie gleich groß sind: Dateien auf einem Laufwerk, das nicht da ist, wurden nie gelesen. Ist das Laufwerk da, vergleicht eine neue Suche sie.",
+    everywhereHint: "Jede Gruppe ist Byte für Byte derselbe Inhalt, über alle gemerkten Laufwerke. Eine Datei auf einem Laufwerk, das nicht da ist, bleibt, und ihretwegen geht auch keine andere weg.",
+    stays_away: "sein Laufwerk ist nicht da",
+    setRemember: "Dateien gescannter Laufwerke merken", setRememberD: "So findest du Dateien und Duplikate auch auf einem Laufwerk, das gerade nicht dran ist. Namen, Größen und Zeiten, etwa 20 Byte pro Datei; alles bleibt auf diesem PC.",
     setDelete: "Löschen", setTrash: "Gelöschtes in den Papierkorb", setTrashD: "Aus löscht endgültig.",
     engineMft: "Ultra — NTFS MFT (Administrator)",
     engineMftD: "Liest die Dateitabelle (MFT) des Laufwerks am Stück, statt jeden Ordner zu öffnen, auch für die Duplikatsuche. Bringt am meisten auf dem Systemlaufwerk C:, wo Windows das Auflisten bremst (gemessen: 5× schneller). Auf einer SATA-SSD mit Millionen Dateien ist die Tabelle größer als die Ordner, dort kann „Schnell“ schneller sein. Braucht Administratorrechte und ein lokales NTFS-Laufwerk, sonst wird automatisch „Schnell“ benutzt. OneDrive-Ordner werden immer über Windows gelesen; Links werden nicht verfolgt.",
@@ -473,6 +501,7 @@ function walkOpts() {
     threads: settings.engine === "gentle" ? 3 : null,
     mft: settings.engine === "mft",
     hide_held: settings.hide_held,
+    remember: settings.remember,
   };
 }
 
@@ -589,6 +618,7 @@ function renderSettings() {
         field(t("setDepth"), t("setDepthD"), numberInput(settings.max_depth, 1, 100, (v) => set({ max_depth: v }), "∞")),
         field(t("setParallel"), t("setParallelD"), numberInput(settings.parallel, 1, 8, (v) => { set({ parallel: v ?? 2 }); pump(); })),
         checkField(t("setFollow"), t("setFollowD"), settings.follow_symlinks, (v) => set({ follow_symlinks: v })),
+        checkField(t("setRemember"), t("setRememberD"), settings.remember, (v) => set({ remember: v })),
         checkField(t("setHeld"), t("setHeldD"), settings.hide_held, (v) => set({ hide_held: v }))),
       el("div", { class: "set-grid" },
         field(t("setEngine"), t({ fast: "engineFastD", gentle: "engineGentleD", mft: "engineMftD" }[settings.engine]),
@@ -671,8 +701,8 @@ const byId = (id) => jobs.find((j) => j.id === id);
 // How a duplicate search reads. What is left out and how small is no part of it:
 // that works on the result.
 function dupeOpts() {
-  const { threads, mft } = walkOpts();
-  return { threads, mft };
+  const { threads, mft, remember } = walkOpts();
+  return { threads, mft, remember };
 }
 
 function enqueue(kind, path, { select = true } = {}) {
@@ -746,6 +776,7 @@ async function runJob(j) {
     } else {
       const found = j.kind === "plan"
         ? await invoke("open_plan", { job: j.id, path: j.root })
+        : j.kind === "everywhere" ? await invoke("dupes_on_all", { job: j.id, opts: j.opts })
         : await invoke("find_dupes", { job: j.id, path: j.root, opts: j.opts });
       j.elapsedMs = performance.now() - j.startedAt;
       foundIt(j, found);
@@ -759,6 +790,7 @@ async function runJob(j) {
   if (byId(j.id)) renderFor(j);
   pump();
   if (j.kind === "scan" && j.state === "done") loadDrives();
+  if (j.kind === "everywhere") loadRemembered();
 }
 
 async function cancelJob(j) {
@@ -850,6 +882,7 @@ function goUp(j) {
 function renderAll() {
   hideTip();
   renderHeldButton();
+  renderRemembered();
   renderJobs();
   renderMain();
   renderQueueInfo();
@@ -864,20 +897,21 @@ function renderQueueInfo() {
 function jobIcon(j) {
   if (j.state === "error") return "⚠";
   if (j.state === "queued") return "⏳";
-  if (j.kind === "dupes") return "👯";
+  if (j.kind === "dupes" || j.kind === "everywhere") return "👯";
   if (j.kind === "plan") return "📋";
   if (j.state === "cancelled") return "⏹";
   return j.state === "running" ? "🔍" : "📁";
 }
 
 function jobName(j) {
+  if (j.kind === "everywhere") return t("dupesEverywhere");
   return /^[A-Za-z]:\\?$/.test(j.root) || j.root === "/" ? j.root : baseName(j.root);
 }
 
 function jobSub(j) {
-  if (j.state === "queued") return `${t("stQueued")} · ${j.root}`;
+  if (j.state === "queued") return j.kind === "everywhere" ? t("stQueued") : `${t("stQueued")} · ${j.root}`;
   if (j.state === "running") {
-    const what = j.cancelRequested ? t("cancelling") : j.kind === "dupes" ? t("stSearching") : t("stRunning");
+    const what = j.cancelRequested ? t("cancelling") : j.kind !== "scan" ? t("stSearching") : t("stRunning");
     return `${what} · ${num(j.files)} ${t("files")} · ${human(j.bytes)}`;
   }
   if (j.state === "error") return `${t("stError")}: ${j.error}`;
@@ -941,7 +975,7 @@ function renderJobs() {
     const r = jobRow(j);
     const busy = j.state === "running";
     put(r.row, "className", `job ${j.state}${j.id === activeId ? " active" : ""}`);
-    put(r.row, "title", j.root);
+    put(r.row, "title", j.kind === "everywhere" ? jobName(j) : j.root);
     put(r.icon, "textContent", jobIcon(j));
     put(r.name, "textContent", `${j.kind === "dupes" ? `${t("dupesIn")} ` : ""}${jobName(j)}`);
     put(r.close, "textContent", busy ? "⏹" : "✕");
@@ -962,11 +996,14 @@ function renderMain() {
   hideTip();
   if (mapObserver) { mapObserver.disconnect(); mapObserver = null; }
   dupUi = null;
+  finder?.stop();
+  finder = null;
   if (work && work.owner === activeId) {
     main.replaceChildren(workView());
     return updateWorkView();
   }
   if (activeId === HELD) return main.replaceChildren(heldView());
+  if (activeId === EVERYWHERE) return main.replaceChildren(finderView());
   const j = active();
   main.classList.toggle("busy", Boolean(j?.loading));
   if (j?.loading && j.view) return; // keep the current view until the next one is ready
@@ -1707,11 +1744,13 @@ $("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.
 $("btn-browse").addEventListener("click", browse);
 $("btn-open-plan").addEventListener("click", openPlan);
 $("btn-held").addEventListener("click", showHeld);
+$("btn-find").addEventListener("click", showFinder);
+$("btn-dupes-all").addEventListener("click", () => enqueue("everywhere", ALL_DRIVES));
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-repo").addEventListener("click", () => invoke("open_repository").catch((e) => status(errText(e), true)));
 $("btn-excludes").addEventListener("click", () => openSettings("excludes"));
 $("btn-scan-all").addEventListener("click", () => drives.filter((d) => d.total).forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
-$("btn-drives-refresh").addEventListener("click", loadDrives);
+$("btn-drives-refresh").addEventListener("click", () => { loadDrives(); loadRemembered(); });
 $("btn-clear-done").addEventListener("click", () => {
   for (const j of jobs.filter((x) => ["done", "cancelled", "error"].includes(x.state) && !x.loading)) closeJob(j);
 });
@@ -1771,6 +1810,14 @@ document.addEventListener("keydown", (e) => {
   else if ((e.altKey && e.key === "ArrowUp") || e.key === "Backspace") { e.preventDefault(); goUp(j); }
 });
 
+// What was read is kept in the background; the list of drives follows.
+try {
+  window.__TAURI__?.event?.listen?.("remembered", (e) => {
+    if (e.payload) status(e.payload, true);
+    loadRemembered();
+  });
+} catch (_) { /* events unavailable */ }
+
 // A finished scan's snapshot is written in the background; refresh the list.
 try {
   window.__TAURI__?.event?.listen?.("snapshot-saved", (e) => {
@@ -1795,5 +1842,6 @@ try {
   updateExcludeChip();
   renderAll();
   loadDrives();
+  loadRemembered();
   loadHeld();
 })();

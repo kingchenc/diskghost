@@ -347,12 +347,13 @@ test("every text is there in both languages, and none is asked for that is not",
   const { en, de } = new Function(`${texts}; return I18N`)();
   assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
   for (const [key, text] of Object.entries(en)) assert.equal(typeof de[key], typeof text, key);
-  const page = app + read("cleanup.js") + read("index.html");
+  const page = app + read("cleanup.js") + read("drives.js") + read("index.html");
   const asked = [...page.matchAll(/\bt\("(\w+)"\)|data-i18n(?:-\w+)?="(\w+)"/g)].map((m) => m[1] || m[2]);
   assert.ok(asked.length > 100);
   for (const key of asked) assert.ok(key in en, key);
   // Those that are put together from a word of the backend.
   const ways = ["hold", "trash", "delete", "hardlink"].flatMap((h) => [`how_${h}`, `go_${h}`, `ask_${h}`, `ask_${h}D`, `run_${h}`, `done_${h}`]);
-  const stays = ["same_file", "keep_in", "other_drive", "off"].map((s) => `stays_${s}`);
-  for (const key of [...ways, ...stays, "held_drive_away", "held_gone", "held_unreadable"]) assert.ok(key in en, key);
+  const stays = ["same_file", "keep_in", "other_drive", "off", "away"].map((s) => `stays_${s}`);
+  const alike = ["likely", "same_size"].flatMap((s) => [`alike_${s}`, `is_${s}`]);
+  for (const key of [...ways, ...stays, ...alike, "held_drive_away", "held_gone", "held_unreadable"]) assert.ok(key in en, key);
 });

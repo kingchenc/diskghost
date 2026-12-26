@@ -580,6 +580,14 @@ fn copies_on_a_drive_that_is_not_there_are_found_and_named() {
         (sum.groups, sum.files, sum.saves),
         (2, 6, s.found.plan.saves)
     );
+    let volumes: Vec<_> = sum
+        .volumes
+        .iter()
+        .map(|v| (v.drive.clone(), v.away))
+        .collect();
+    let here_id = remembered_drives(&c.data)[0].id.clone();
+    assert_eq!(volumes[0], (Some(here_id), false));
+    assert!(volumes[1].1);
     let rows = p.rows(0, 100).unwrap();
     let mut away = Vec::new();
     for row in &rows {

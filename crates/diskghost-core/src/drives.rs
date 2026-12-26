@@ -167,6 +167,12 @@ fn dir_of(data: &Path, volume: &Volume) -> Option<PathBuf> {
     Some(all_in(data).join(&name.to_hex()[..16]))
 }
 
+/// The [`Drive::id`] a volume has where it is remembered.
+pub(crate) fn id_of(volume: &Volume) -> Option<String> {
+    let dir = dir_of(Path::new(""), volume)?;
+    Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
 /// Do `f` while no other program writes what is remembered.
 fn alone<T>(data: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     std::fs::create_dir_all(all_in(data))?;

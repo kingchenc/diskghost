@@ -22,6 +22,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::careful::Why;
+use crate::drives::id_of;
 use crate::held::left;
 use crate::ignore::{IgnoreList, Ignoring};
 use crate::original::named_as_copies;
@@ -29,7 +30,7 @@ use crate::plan::{
     failed, new_id, Keep, Place, Plan, PlanEnd, PlanError, PlanFile, PlanGroup, PlanHead, Stays,
     Writer,
 };
-use crate::volume::{path_now, readable, Volume};
+use crate::volume::{label, path_now, readable, Volume};
 use crate::{phase, reclaim, Left, Progress, ReclaimAction};
 
 /// So many groups are read at once, where they lie close together.
@@ -106,6 +107,20 @@ pub struct Sifted {
     /// Another number once a drive has come, gone or got another letter: the paths
     /// that were shown are not those of now.
     pub drives: u64,
+    /// The plan's volumes, as [`Row::File`] numbers them.
+    pub volumes: Vec<OnVolume>,
+}
+
+/// A volume of a plan as it stands now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OnVolume {
+    /// The [`Drive::id`](crate::Drive::id) it has where it is remembered.
+    pub drive: Option<String>,
+    /// Where it is mounted, or was.
+    pub at: String,
+    /// The name its user gave it, where it is there.
+    pub label: String,
+    pub away: bool,
 }
 
 /// What the user was shown and said yes to: [`Sifted::on`] and [`Sifted::drives`].
@@ -281,6 +296,7 @@ pub struct Preview {
     roots: Roots,
     /// How often one of them was found at another place.
     drives: u64,
+    volumes: Vec<OnVolume>,
     rules: Rules,
     /// The user's Downloads folder, by its volume.
     downloads: Option<(u32, PathBuf)>,
@@ -682,6 +698,7 @@ impl Preview {
             }
         };
         Ok(Preview {
+            volumes: Vec::new(),
             roots: roots_of(&plan.head),
             drives: 0,
             stay: Bits::new(files),
@@ -898,6 +915,7 @@ impl Preview {
         let mut sum = Sifted {
             all: self.groups.len() as u64,
             drives: self.drives,
+            volumes: self.volumes.clone(),
             ..Sifted::default()
         };
         struct Part {
@@ -1333,7 +1351,17 @@ impl Preview {
         if now != self.roots {
             self.roots = now;
             self.drives += 1;
+        } else if !self.volumes.is_empty() {
+            return;
         }
+        let volumes = self.head.volumes.iter().zip(&self.roots);
+        let one = |(v, root): (&Volume, &Option<PathBuf>)| OnVolume {
+            drive: id_of(v),
+            at: root.as_deref().map_or_else(|| v.at.clone(), readable),
+            label: root.as_deref().map(label).unwrap_or_default(),
+            away: root.is_none(),
+        };
+        self.volumes = volumes.map(one).collect();
     }
 
     /// Show what `sift` lets through, and say whether that is still what the user
