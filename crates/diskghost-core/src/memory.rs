@@ -4,7 +4,9 @@
 //! A drive has a folder with two files for that. `files` holds all of them, as one
 //! piece; `more` holds what was learned since, a piece for each time, and is worked
 //! into the first once it has grown to a quarter of it. So a scan of one folder, or
-//! a search that read a hundred files, does not write a whole drive again.
+//! a search that read a hundred files, does not write a whole drive again. `files` has
+//! a number of its own, and each piece in `more` is bound to it: stopped after `files`
+//! was written anew, and before `more` was taken away, its pieces are none any more.
 //!
 //! A piece is sorted by folder and by name, its names front-coded, all of it one zstd
 //! stream. An entry says what a file is now, or that it is gone; of several pieces
@@ -24,7 +26,11 @@ use crate::snapshot::{get_varint, put_varint};
 
 const FILES: &str = "files";
 const MORE: &str = "more";
-const FILES_MAGIC: &[u8; 8] = b"DGDRIVE1";
+/// Its number comes next, [`NUMBER`] bytes long.
+const FILES_MAGIC: &[u8; 8] = b"DGDRIVE2";
+/// Of version 0.15.0: no number, and the pieces in `more` are bound to nothing.
+const FILES_MAGIC_1: &[u8; 8] = b"DGDRIVE1";
+const NUMBER: usize = 16;
 const ZSTD_LEVEL: i32 = 3;
 /// So many pieces are read side by side at most; one more, and they are worked in.
 const PIECES_MOST: usize = 24;
@@ -412,33 +418,34 @@ pub(crate) struct Memory {
     pieces: Vec<Piece>,
     folder: Vec<u8>,
     name: Vec<u8>,
+    /// Of all that was read: the number of the `files` it is worked into.
+    number: blake3::Hasher,
 }
 
 impl Memory {
     /// What is kept in `dir`; nothing where nothing is.
     pub(crate) fn open(dir: &Path) -> Result<Memory> {
         // This one first: is it worked into the other in between, then that has all
-        // of it, and it says it twice.
+        // of it, and another number.
         let more = there(std::fs::read(dir.join(MORE)))?.unwrap_or_default();
-        let mut pieces = Vec::new();
+        let (mut pieces, mut number) = (Vec::new(), Vec::new());
         if let Some(mut files) = there(File::open(dir.join(FILES)))? {
-            let mut magic = [0; 8];
-            files.read_exact(&mut magic)?;
-            if &magic != FILES_MAGIC {
-                return Err(damaged());
-            }
+            number = number_of(&mut files)?;
             pieces.push(Piece::new(Box::new(BufReader::with_capacity(
                 1 << 18,
                 files,
             )))?);
         }
-        for part in parts(&more).0 {
+        for part in parts(&more, &number).0 {
             pieces.push(Piece::new(Box::new(std::io::Cursor::new(part.to_vec())))?);
         }
+        let mut all = blake3::Hasher::new();
+        all.update(&number).update(&more);
         Ok(Memory {
             pieces,
             folder: Vec::new(),
             name: Vec::new(),
+            number: all,
         })
     }
 
@@ -477,16 +484,41 @@ fn there<T>(what: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// The pieces in `more`, and how much of it they are. What was being written when the
-/// program was stopped is none.
-fn parts(more: &[u8]) -> (Vec<&[u8]>, usize) {
+/// The number of `files`, which is read from its beginning; empty where it has none.
+fn number_of(files: &mut File) -> Result<Vec<u8>> {
+    let mut magic = [0; 8];
+    files.read_exact(&mut magic)?;
+    let mut number = match &magic {
+        FILES_MAGIC => vec![0; NUMBER],
+        FILES_MAGIC_1 => Vec::new(),
+        _ => return Err(damaged()),
+    };
+    files.read_exact(&mut number)?;
+    Ok(number)
+}
+
+/// What a piece in `more` is told by: it is whole, and belongs to the `files` with
+/// that number.
+fn mark(number: &[u8], piece: &[u8]) -> [u8; 8] {
+    let hash = blake3::Hasher::new()
+        .update(number)
+        .update(piece)
+        .finalize();
+    let mut mark = [0; 8];
+    mark.copy_from_slice(&hash.as_bytes()[..8]);
+    mark
+}
+
+/// The pieces in `more` that belong to the `files` with that number, and how much of
+/// it they are. What was being written when the program was stopped is none.
+fn parts<'a>(more: &'a [u8], number: &[u8]) -> (Vec<&'a [u8]>, usize) {
     let (mut all, mut at) = (Vec::new(), 0);
     while let Some(head) = more.get(at..at + 12) {
         let long = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let Some(part) = more.get(at + 12..at + 12 + long) else {
             break;
         };
-        if blake3::hash(part).as_bytes()[..8] != head[4..] {
+        if mark(number, part) != head[4..] {
             break;
         }
         all.push(part);
@@ -499,9 +531,13 @@ fn parts(more: &[u8]) -> (Vec<&[u8]>, usize) {
 /// them were written anew for it. Only one may do that at a time.
 pub(crate) fn add(dir: &Path, piece: &[u8]) -> Result<Option<u64>> {
     let long = u32::try_from(piece.len()).ok();
-    let files = there(std::fs::metadata(dir.join(FILES)))?.map(|m| m.len());
+    let (mut files, mut number) = (None, Vec::new());
+    if let Some(mut file) = there(File::open(dir.join(FILES)))? {
+        files = Some(file.metadata()?.len());
+        number = number_of(&mut file)?;
+    }
     let more = there(std::fs::read(dir.join(MORE)))?.unwrap_or_default();
-    let (all, good) = parts(&more);
+    let (all, good) = parts(&more, &number);
     let small = files.is_some_and(|files| (good + piece.len()) as u64 <= files / 4);
     let (Some(long), true, true) = (long, small, all.len() < PIECES_MOST) else {
         return work_in(dir, piece).map(Some);
@@ -513,8 +549,7 @@ pub(crate) fn add(dir: &Path, piece: &[u8]) -> Result<Option<u64>> {
         .open(dir.join(MORE))?;
     file.set_len(good as u64)?;
     file.seek(SeekFrom::End(0))?;
-    let hash = blake3::hash(piece);
-    let bytes = [&long.to_le_bytes()[..], &hash.as_bytes()[..8], piece].concat();
+    let bytes = [&long.to_le_bytes()[..], &mark(&number, piece), piece].concat();
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(None)
@@ -525,9 +560,11 @@ fn work_in(dir: &Path, piece: &[u8]) -> Result<u64> {
     let mut all = Memory::open(dir)?;
     all.pieces
         .push(Piece::new(Box::new(std::io::Cursor::new(piece.to_vec())))?);
+    let number = all.number.update(piece).finalize();
     let mut count = 0;
     replace_with(&dir.join(FILES), |file| {
         file.write_all(FILES_MAGIC)?;
+        file.write_all(&number.as_bytes()[..NUMBER])?;
         let mut out = Writer::new(std::io::BufWriter::with_capacity(1 << 18, file))?;
         while let Some((folder, name, facts)) = all.next()? {
             out.put(folder, name, Some(&facts))?;
@@ -702,12 +739,6 @@ mod tests {
         }
         add(&d, &piece(&[("g", "next", Some(past(2)))])).unwrap();
         assert_eq!(read(&d).len(), 502);
-        // Worked in, and stopped before the pieces were taken away: said twice.
-        let more = std::fs::read(d.join(MORE)).unwrap();
-        work_in(&d, &piece(&[("g", "whole", None)])).unwrap();
-        assert_eq!(read(&d).len(), 501);
-        std::fs::write(d.join(MORE), &more[..whole.len()]).unwrap();
-        assert_eq!(read(&d).len(), 502);
         // The large one damaged is an error, never a part of it.
         std::fs::remove_file(d.join(MORE)).unwrap();
         let mut files = std::fs::read(d.join(FILES)).unwrap();
@@ -728,6 +759,55 @@ mod tests {
         drop(memory);
         drop_all(&d).unwrap();
         assert!(read(&d).is_empty());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Worked in, and stopped before the older pieces were taken away: the newest word
+    /// counts, and what comes next is written over them.
+    #[test]
+    fn older_pieces_that_were_left_say_nothing() {
+        let d = tmpdir("memory-left");
+        let names: Vec<String> = (0..500).map(|i| format!("{:x}", i * 7_919)).collect();
+        let first: Vec<_> = names
+            .iter()
+            .map(|n| ("f", n.as_str(), Some(past(3))))
+            .collect();
+        let first = piece(&first);
+        // What this version writes, and what 0.15.0 did: pieces bound to nothing.
+        for old in [false, true] {
+            drop_all(&d).unwrap();
+            if old {
+                std::fs::write(d.join(FILES), [&FILES_MAGIC_1[..], &first].concat()).unwrap();
+            } else {
+                add(&d, &first).unwrap();
+            }
+            let gone = piece(&[("g", "gone", Some(past(4)))]);
+            assert_eq!(add(&d, &gone).unwrap(), None);
+            let older = piece(&[("g", "back", None), ("g", "other", Some(past(1)))]);
+            assert_eq!(add(&d, &older).unwrap(), None);
+            let known = read(&d);
+            assert_eq!((known.len(), known[&at("g", "other")]), (502, past(1)));
+            let left = std::fs::read(d.join(MORE)).unwrap();
+            assert_eq!(parts(&left, &[]).0.len(), if old { 2 } else { 0 });
+
+            let newest = [
+                ("g", "back", Some(past(5))),
+                ("g", "gone", None),
+                ("g", "other", Some(past(2))),
+            ];
+            assert_eq!(work_in(&d, &piece(&newest)).unwrap(), 502);
+            std::fs::write(d.join(MORE), &left).unwrap();
+            let known = read(&d);
+            assert_eq!(known.len(), 502);
+            assert_eq!(known[&at("g", "back")], past(5));
+            assert_eq!(known[&at("g", "other")], past(2));
+
+            let next = piece(&[("g", "next", Some(past(6)))]);
+            assert_eq!(add(&d, &next).unwrap(), None);
+            let more = std::fs::read(d.join(MORE)).unwrap();
+            assert_eq!(more.len(), 12 + next.len());
+            assert_eq!(read(&d).len(), 503);
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 
