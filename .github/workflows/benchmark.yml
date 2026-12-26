@@ -25,10 +25,14 @@ cache-mode: none
 
 jobs:
   benchmark:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # A request that tries how a release is made runs under that name too, and is none.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     uses: kingchenc/diskghost/.github/workflows/benchmark.yml@benchmark
     cache-mode: none
     permissions:
+      actions: read # what its own jobs left for the next ones
       contents: write # the branch `benchmark`; only the job that writes the result gets it
     with:
       again: ${{ github.event_name == 'workflow_dispatch' && inputs.again }}
