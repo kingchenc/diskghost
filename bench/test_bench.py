@@ -19,6 +19,7 @@ import attempt
 import charts
 import measure
 import need
+import readme
 import write
 
 DEFINED = json.loads((Path(__file__).parent / "programs.json").read_text(encoding="utf-8"))
@@ -101,6 +102,54 @@ def measured(seconds=1.0, tasks=None, small=False, taken="2030-01-02T03:04:05+00
         "sets": {s: {"files": 1, "bytes": 2} for s in write.SETS},
     }
     return {**raw, **more}
+
+
+class Readme(unittest.TestCase):
+    def result(self, **changed):
+        """Two systems; `changed`: what a task needs in every folder of the first."""
+        systems = {"windows": measured(), "macos": measured(seconds=2.5)}
+        for run in systems["windows"]["runs"]:
+            if run["task"] in changed:
+                run["seconds"] = [changed[run["task"]]] * len(run["seconds"])
+        systems["macos"]["programs"]["fclones"]["state"] = "no build"
+        return {"systems": systems}
+
+    def test_the_part_has_every_figure_and_no_picture(self):
+        said = readme.part(self.result(diskghost=0.0558, dua=0.0561, gdu=0.0579, dust=1.234, **{"diskghost-before": 0.001}), DEFINED)
+        self.assertTrue(said.startswith(readme.BEGIN) and said.strip().endswith(readme.END))
+        # Below a second in milliseconds: else two that differ would seem the same.
+        for figure in ("56 ms", "58 ms", "1.23 s", "2.50 s", "9 MB"):
+            self.assertIn(figure, said)
+        # Within the best one's own middle half and 5 percent is a draw; the version before is no part.
+        self.assertNotIn("1 ms", said.replace("1.00 s", ""))
+        row = next(l for l in said.splitlines() if l.startswith("<tr><td><b>Diskghost</b></td>"))
+        self.assertEqual(row.count("🥇 <b>56 ms</b>"), 4)
+        self.assertEqual(said.count("<h4>"), 6)
+        self.assertEqual(said.count("<details open>"), 1)
+        self.assertIn("🪟 <b>Windows</b></td><td><b>8 of 8</b>", said)
+        self.assertIn("beside dua, gdu, pdu, dust, czkawka and fclones, all", said)
+        self.assertEqual(said.count("fclones has no download for macOS."), 1)
+        self.assertNotIn("<img", said)
+        for tag in ("table", "details", "tr", "td", "p", "sub"):
+            self.assertEqual(len(re.findall(f"<{tag}[ >]", said)), said.count(f"</{tag}>"), tag)
+
+    def test_who_is_behind_gets_no_medal_and_no_lead(self):
+        said = readme.part(self.result(dua=0.5, czkawka=0.5), DEFINED)
+        self.assertIn("🪟 <b>Windows</b></td><td><b>0 of 8</b></td><td>–</td>", said)
+        # Runs that lie far apart make no draw of 5 percent and more.
+        self.assertEqual(readme.first({"a": {"seconds": [1, 1, 9, 9, 9]}, "b": {"seconds": [9.5]}}, "seconds")[1], {"a"})
+        self.assertEqual(readme.first({"a": {"seconds": [1.0, 1.0, 1.1]}, "b": {"seconds": [1.04]}}, "seconds")[1], {"a", "b"})
+        self.assertEqual(readme.first({}, "seconds"), ({}, set()))
+
+    def test_it_goes_into_the_readme_once(self):
+        old = 'x <a href="#install">Install</a> y\n\n---\n\n## Install\n\nz\n'
+        one, two = (readme.part(self.result(dua=v), DEFINED) for v in (0.3, 0.4))
+        new = readme.put_into(old, one)
+        self.assertEqual(new, 'x <a href="#-how-fast-is-it">How fast</a> · <a href="#install">Install</a> y\n\n---\n\n' + one + "\n## Install\n\nz\n")
+        again = readme.put_into(new, two)
+        self.assertEqual(again, new.replace(one, two))
+        with self.assertRaises(SystemExit):
+            readme.put_into("another", one)
 
 
 class Page(unittest.TestCase):
@@ -316,7 +365,7 @@ class Whole(unittest.TestCase):
         write.write(root, DEFINED, self.plan, raws)
         first = {p.name: p.read_bytes() for p in (root / "result").iterdir()}
         said = (root / "README.md").read_text(encoding="utf-8")
-        self.assertEqual(len(first), 13)
+        self.assertEqual(len(first), 14)
         for part in (
             "Needs update", "unexpected argument", "A try with tiny folders", "None yet",
             "Processor", "one result so far", "⚠",
@@ -339,7 +388,7 @@ class Whole(unittest.TestCase):
         # What is committed: the page, the new result, the old one at its new place.
         git = lambda *a: write.git(root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=", *a)
         git("init", "-q")
-        self.assertEqual((len(write.changes(root)[0]), write.changes(root)[1]), (1 + 19 + 14, []))
+        self.assertEqual((len(write.changes(root)[0]), write.changes(root)[1]), (1 + 20 + 15, []))
         git("-c", "commit.gpgsign=false", "commit", "-qm", "x")
         (root / "result/time-linux-dark.svg").unlink()
         self.assertEqual(write.changes(root), ([], [{"path": "result/time-linux-dark.svg"}]))

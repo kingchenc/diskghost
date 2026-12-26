@@ -691,6 +691,10 @@ def show(root, defined, result):
     drawn = draw(root / "result", result, defined, past)
     said = page(root, result, defined, drawn, past, other)
     (root / "README.md").write_text(said, encoding="utf-8", newline="\n")
+    # What Diskghost's own README says of it, to be taken over once for each version.
+    import readme
+
+    (root / "result/part-for-readme.md").write_text(readme.part(result, defined), encoding="utf-8", newline="\n")
 
 
 def git(root, *args):
