@@ -20,9 +20,11 @@ fetch() {
 # job's time was used up. Then the packages come from Ubuntu's own, and what is there already
 # stays.
 if ! fetch "${PATIENCE:-90}" "$@"; then
-  echo "::notice::The nearest package server is too slow or does not answer: Ubuntu's own is asked."
-  sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' \
-    $(sudo grep -rl 'azure\.archive\.ubuntu\.com' /etc/apt)
+  echo "::notice::The nearest package server is too slow or does not answer: Ubuntu's own is asked now."
+  # azure.archive.ubuntu.com, or the one of another host; where no list names such a one,
+  # the same are asked once more.
+  near='[a-z0-9.-]+\.archive\.ubuntu\.com'
+  { sudo grep -rlE "$near" /etc/apt || true; } | sudo xargs -r sed -i -E "s#$near#archive.ubuntu.com#g"
   fetch 300 "$@"
 fi
 sudo apt-get install -y "$@"
