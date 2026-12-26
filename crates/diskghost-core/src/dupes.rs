@@ -36,7 +36,7 @@ use crate::ignore::{LeftOut, Rules};
 use crate::memory::{Hash, Past};
 use crate::names::{numbered, Id};
 use crate::snapshot::{get_varint, put_varint};
-use crate::walk::{modified_ns, walk};
+use crate::walk::walk;
 use crate::{phase, DupGroup, Options, Progress, Why};
 
 /// Folders a duplicate search never enters (below its root): the recycle bin
@@ -145,13 +145,19 @@ impl HashCache {
 
     /// What it knows of the file at `path`, where that is still the one it was read
     /// from. Another one can stand there with the same length and time: another drive's.
-    fn get(&self, path: &Path, size: u64, modified: u64) -> Option<Known> {
+    fn get(&self, path: &Path, size: u64, modified: u64) -> Option<(Known, Option<Id>)> {
         if modified == 0 {
             return None; // no reliable time: always look at the file
         }
         let known = *self.entries.lock().ok()?.files.get(path)?;
-        let same = known.size == size && known.modified == modified;
-        (same && is_file(known.id, id_now(path)?)).then_some(known)
+        if known.size != size || known.modified != modified {
+            return None;
+        }
+        // By its own word: the listing can say an older time than it has.
+        let now = Now::at(path)?;
+        let id = now.numbered();
+        let same = now.is_as(size, modified) && !now.in_cloud && is_file(known.id, id?);
+        same.then_some((known, id))
     }
 
     /// Every file it knows, with the number its volume had and what it knows of it.
@@ -399,11 +405,14 @@ pub(crate) struct Cand {
     /// Which file it is, as the walk or the file itself says it in this search.
     id: Option<Id>,
     known: Option<Known>,
-    /// The time it had when its content was looked at. A listing can say an older
-    /// one of a file that is open, or has several names.
+    /// The time it had when its content was read, by its own word: whoever acts on it
+    /// later knows it by that. A listing can say an older one of a file that is open,
+    /// or has several names.
     seen: u64,
     /// It is on a drive that is not there: all that is known of it is `known`.
     away: bool,
+    /// Its content may be in the cloud, by what the walk was told.
+    perhaps_in_cloud: bool,
 }
 
 impl Cand {
@@ -453,28 +462,103 @@ impl Cand {
             known: None,
             seen: modified,
             away: false,
+            perhaps_in_cloud: false,
         }
     }
 }
 
-/// Identity of an open file: (volume, file index) / (device, inode).
-#[cfg(windows)]
-pub(crate) fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    #[derive(Default)]
-    struct ByHandleFileInformation {
-        attributes: u32,
-        creation: [u32; 2],
-        access: [u32; 2],
-        write: [u32; 2],
-        volume_serial: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
+/// What a file says of itself, asked by one call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Now {
+    /// (volume, file index) / (device, inode).
+    id: (u64, u64),
+    length: u64,
+    modified: u64,
+    /// Its content is only in the cloud: reading it would fetch it.
+    pub(crate) in_cloud: bool,
+}
+
+impl Now {
+    /// Of an open file; nothing of a folder.
+    #[cfg(windows)]
+    fn of(file: &std::fs::File) -> Option<Now> {
+        use crate::listing::{unix_ns, DIRECTORY, ELSEWHERE};
+        let info = by_handle(file)?;
+        let whole = |[low, high]: [u32; 2]| (u64::from(high) << 32) | u64::from(low);
+        (info.attributes & DIRECTORY == 0).then(|| Now {
+            id: info.id(),
+            length: whole([info.size_low, info.size_high]),
+            modified: unix_ns(whole(info.write) as i64),
+            in_cloud: info.attributes & ELSEWHERE != 0,
+        })
     }
+
+    #[cfg(not(windows))]
+    fn of(file: &std::fs::File) -> Option<Now> {
+        Now::by(&file.metadata().ok()?)
+    }
+
+    #[cfg(not(windows))]
+    fn by(meta: &std::fs::Metadata) -> Option<Now> {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let id = (u64::MAX, 0);
+        (!meta.is_dir()).then(|| Now {
+            id,
+            length: meta.len(),
+            modified: crate::walk::modified_ns(meta),
+            in_cloud: crate::walk::in_the_cloud(meta),
+        })
+    }
+
+    /// Of the file at `path`. It is not read, and not fetched from a cloud.
+    pub(crate) fn at(path: &Path) -> Option<Now> {
+        #[cfg(windows)]
+        return Now::of(&crate::listing::opened(path, crate::listing::ATTRIBUTES, 0).ok()?);
+        #[cfg(not(windows))]
+        return Now::by(&std::fs::metadata(path).ok()?);
+    }
+
+    pub(crate) fn is_as(&self, length: u64, modified: u64) -> bool {
+        self.length == length && self.modified == modified
+    }
+
+    pub(crate) fn numbered(&self) -> Option<Id> {
+        numbered(self.id.0, self.id.1)
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    attributes: u32,
+    creation: [u32; 2],
+    access: [u32; 2],
+    write: [u32; 2],
+    volume_serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+#[cfg(windows)]
+impl ByHandleFileInformation {
+    fn id(&self) -> (u64, u64) {
+        let index = (u64::from(self.index_high) << 32) | u64::from(self.index_low);
+        (u64::from(self.volume_serial), index)
+    }
+}
+
+#[cfg(windows)]
+fn by_handle(file: &std::fs::File) -> Option<ByHandleFileInformation> {
+    use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetFileInformationByHandle(
@@ -483,25 +567,15 @@ pub(crate) fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
         ) -> i32;
     }
     let mut info = ByHandleFileInformation::default();
+    // SAFETY: the handle is open, and `info` is the structure that is asked for.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
-    ok.then(|| {
-        (
-            u64::from(info.volume_serial),
-            (u64::from(info.index_high) << 32) | u64::from(info.index_low),
-        )
-    })
+    ok.then_some(info)
 }
 
-#[cfg(unix)]
-fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = file.metadata().ok()?;
-    Some((m.dev(), m.ino()))
-}
-
-#[cfg(not(any(windows, unix)))]
-fn file_id(_file: &std::fs::File) -> Option<(u64, u64)> {
-    None
+/// Identity of an open file or folder: (volume, file index).
+#[cfg(windows)]
+pub(crate) fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+    Some(by_handle(file)?.id())
 }
 
 /// Whether the file that was read as `then` is the one that is `now` at its path. The
@@ -513,76 +587,74 @@ fn is_file(then: Id, now: Id) -> bool {
 
 /// Which file is at `path` now. It is not read, and not fetched from a cloud.
 pub(crate) fn id_now(path: &Path) -> Option<Id> {
-    #[cfg(windows)]
-    let file = crate::listing::opened(path, crate::listing::ATTRIBUTES, 0);
-    #[cfg(windows)]
-    return file_id(&file.ok()?).and_then(|(volume, n)| numbered(volume, n));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(path).ok()?;
-        numbered(m.dev(), m.ino())
+    Now::at(path)?.numbered()
+}
+
+/// `read` the open file, and what it said of itself then: nothing where it has another
+/// length than `size`, or is only in the cloud. One that was written to meanwhile is
+/// read once more; it was neither what it is now nor what it was.
+fn steady<T>(
+    file: &mut std::fs::File,
+    size: u64,
+    mut read: impl FnMut(&mut std::fs::File) -> Option<T>,
+) -> Option<(T, Now)> {
+    let mut before = Now::of(file)?;
+    for _ in 0..2 {
+        if before.length != size || before.in_cloud {
+            return None;
+        }
+        let got = read(file)?;
+        let after = Now::of(file)?;
+        if after == before {
+            return Some((got, after));
+        }
+        before = after;
+        file.rewind().ok()?;
     }
-    #[cfg(not(any(windows, unix)))]
-    return None;
+    None
 }
 
 /// Open the file once: identity plus the hash of both ends (the whole file
-/// when it is small enough).
+/// when it is small enough), and the time it has.
 fn sample(c: &Cand) -> Option<(Known, u64)> {
     let mut f = std::fs::File::open(&c.path).ok()?;
-    let seen = modified_ns(&f.metadata().ok()?);
-    let id = file_id(&f).unwrap_or((u64::MAX, 0));
-    let mut h = blake3::Hasher::new();
-    let mut buf = vec![0u8; SAMPLE as usize];
     let whole = c.size <= 2 * SAMPLE;
-    if whole {
-        let n = std::io::copy(&mut f, &mut h).ok()?;
-        if n != c.size {
-            return None; // changed under us
+    let (sample, now) = steady(&mut f, c.size, |f| {
+        let mut h = blake3::Hasher::new();
+        if whole {
+            std::io::copy(f, &mut h).ok()?;
+        } else {
+            let mut buf = vec![0u8; SAMPLE as usize];
+            f.read_exact(&mut buf).ok()?;
+            h.update(&buf);
+            f.seek(SeekFrom::Start(c.size - SAMPLE)).ok()?;
+            f.read_exact(&mut buf).ok()?;
+            h.update(&buf);
         }
-    } else {
-        f.read_exact(&mut buf).ok()?;
-        h.update(&buf);
-        f.seek(SeekFrom::Start(c.size - SAMPLE)).ok()?;
-        f.read_exact(&mut buf).ok()?;
-        h.update(&buf);
-    }
-    let sample = *h.finalize().as_bytes();
+        Some(*h.finalize().as_bytes())
+    })?;
     let known = Known {
         size: c.size,
         modified: c.modified,
-        id,
+        id: now.id,
         sample,
         full: whole.then_some(sample),
     };
-    Some((known, seen))
+    Some((known, now.modified))
 }
 
-/// The time a file has whose content is what was hashed, for whoever acts on it
-/// later to know it by - looked up now, as the hash can be of a time the listing
-/// said. Nothing for one that is gone or another by now; 0 where only the listing
-/// can be asked (a link, something kept in the cloud).
-fn time_now(c: &Cand, gentle: bool, progress: &Progress) -> Option<u64> {
-    if c.away {
-        return Some(c.modified);
-    }
-    if c.by_link {
-        return Some(0);
-    }
-    let now = match crate::careful::look(&c.path) {
-        Err(Why::Gone) => return None,
-        Err(_) => return Some(0),
-        Ok(now) => now,
+/// All that is known of a file once the whole of it was read, and the time it has.
+fn read_whole(c: &Cand, gentle: bool, progress: &Progress) -> Option<(Known, u64)> {
+    let mut f = std::fs::File::open(&c.path).ok()?;
+    let (full, now) = steady(&mut f, c.size, |f| full_hash(f, c.size, gentle, progress))?;
+    drop(f);
+    let (known, seen) = match c.known {
+        Some(k) if now.modified == c.seen && is_file(k.id, now.id) => (k, c.seen),
+        // It is another one than the one whose ends were read.
+        _ => sample(c)?,
     };
-    if now.as_found(c.size, Some(c.seen)) {
-        return Some(c.seen);
-    }
-    let (_, seen) = sample(c)?;
-    let full = full_hash(&c.path, c.size, gentle, progress);
-    let same = full.is_some() && full == c.known.and_then(|k| k.full);
-    let again = crate::careful::look(&c.path).ok()?;
-    (same && again.as_found(c.size, Some(seen))).then_some(seen)
+    let full = Some(full);
+    (seen == now.modified).then_some((Known { full, ..known }, seen))
 }
 
 /// How much of a file is hashed between two looks at whether to go on.
@@ -591,17 +663,21 @@ const HASH_STEP: usize = 64 << 20;
 /// BLAKE3 of the whole file: memory-mapped (several threads for big files),
 /// streamed where mapping is not possible. Nothing where the search is cancelled.
 /// `gentle`: always streamed, for a hard disk.
-fn full_hash(path: &Path, size: u64, gentle: bool, progress: &Progress) -> Option<[u8; 32]> {
+fn full_hash(
+    f: &mut std::fs::File,
+    size: u64,
+    gentle: bool,
+    progress: &Progress,
+) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    let mut f = std::fs::File::open(path).ok()?;
     if gentle {
-        return streamed(&mut f, h, progress);
+        return streamed(f, h, progress);
     }
     // SAFETY: only read. Another program that changes the file meanwhile gets a
     // wrong hash of it, as it would from any other way of reading; one that cuts
     // it off is refused by Windows, and elsewhere ends this as blake3's own
     // mapping would.
-    if let Ok(map) = unsafe { memmap2::Mmap::map(&f) } {
+    if let Ok(map) = unsafe { memmap2::Mmap::map(&*f) } {
         for part in map.chunks(HASH_STEP) {
             if progress.cancelled() {
                 return None;
@@ -614,7 +690,7 @@ fn full_hash(path: &Path, size: u64, gentle: bool, progress: &Progress) -> Optio
         }
         Some(*h.finalize().as_bytes())
     } else {
-        streamed(&mut f, h, progress)
+        streamed(f, h, progress)
     }
 }
 
@@ -663,11 +739,15 @@ fn find_watched(
     let _ = walk(root, opts, progress, |b| {
         left_out.extend(b.not_entered);
         ignored = LeftOut::and(ignored.take(), b.ignored);
-        for ((f, modified), known) in b.files.into_iter().zip(b.modified).zip(b.known) {
+        let files = b.files.into_iter().zip(b.modified);
+        for (((f, modified), known), away) in files.zip(b.known).zip(b.away) {
             if f.logical_size >= min_size && f.logical_size > 0 {
                 let by_link = known.is_some_and(|k| k.by_link);
                 let id = known.map(|k| k.id);
-                cands.push(Cand::new(f.path, f.logical_size, modified, by_link, id));
+                cands.push(Cand {
+                    perhaps_in_cloud: away,
+                    ..Cand::new(f.path, f.logical_size, modified, by_link, id)
+                });
             }
         }
     });
@@ -687,9 +767,12 @@ fn find_watched(
     }
     cands.retain(|c| per_size[&c.size] > 1);
     drop(per_size);
-    // What only the cloud has would be fetched to be read.
+    // What only the cloud has would be fetched to be read. The others are not asked: each
+    // says it once more when it is opened.
     let in_cloud = |c: &Cand| crate::careful::look(&c.path) == Err(Why::InTheCloud);
-    let kept = cands.into_par_iter().filter(|c| c.by_link || !in_cloud(c));
+    let kept = cands
+        .into_par_iter()
+        .filter(|c| !c.perhaps_in_cloud || !in_cloud(c));
     let mut cands: Vec<Cand> = kept.collect();
     // Not as the walk's threads came by: the same each time, and on a hard disk
     // what is close by path is mostly close on the disk. A file's own names come
@@ -781,8 +864,11 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
             return;
         }
         if c.known.is_none() {
-            let cache = how.cache;
-            c.known = cache.and_then(|k| k.get(&c.path, c.size, c.modified));
+            let of_before = how.cache.and_then(|k| k.get(&c.path, c.size, c.modified));
+            if let Some((known, id)) = of_before {
+                c.known = Some(known);
+                c.id = c.id.or(id);
+            }
         }
         if c.known.is_none() {
             if let Some((known, seen)) = sample(c) {
@@ -836,18 +922,18 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
             return (i, None);
         }
         let c = &cands[i];
-        let h = full_hash(&c.path, c.size, threads.is_some(), progress);
-        if let (Some(k), Some(_)) = (c.known, h) {
-            learn(&c.path, Known { full: h, ..k });
+        let got = read_whole(c, threads.is_some(), progress);
+        if let Some((known, _)) = got {
+            learn(&c.path, known);
             read(&c.path);
         }
         count(c.size);
-        (i, h)
+        (i, got)
     });
-    let fulls: Vec<(usize, Option<[u8; 32]>)> = with_threads(threads, || hash.collect());
-    for (i, h) in fulls {
-        if let Some(k) = cands[i].known.as_mut() {
-            k.full = h;
+    let fulls: Vec<(usize, Option<(Known, u64)>)> = with_threads(threads, || hash.collect());
+    for (i, got) in fulls {
+        if let Some((known, seen)) = got {
+            (cands[i].known, cands[i].seen) = (Some(known), seen);
         }
     }
 
@@ -864,17 +950,18 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
         }
     }
     by_full.retain(|_, files| files.len() > 1);
-    let cands = &*cands;
-    let time = |i: &usize| Some((*i, time_now(&cands[*i], threads.is_some(), progress)?));
-    let same = by_full
-        .into_par_iter()
-        .map(|((size, hash), files)| {
-            let mut files: Vec<_> = files.par_iter().filter_map(time).collect();
-            // A stable order, so that "keep the first" is always the same one.
-            files.sort_by(|a, b| cands[a.0].path.cmp(&cands[b.0].path));
-            Same { size, hash, files }
-        })
-        .filter(|same| same.files.len() > 1);
+    // The time each had when it was read. Nothing is looked at once more here: whoever acts
+    // on a copy looks at it right before, and by this time knows that it is still the one.
+    let time = |i: usize| {
+        let c = &cands[i];
+        (i, if c.by_link { 0 } else { c.seen })
+    };
+    let same = by_full.into_iter().map(|((size, hash), files)| {
+        let mut files: Vec<_> = files.into_iter().map(time).collect();
+        // A stable order, so that "keep the first" is always the same one.
+        files.sort_by(|a, b| cands[a.0].path.cmp(&cands[b.0].path));
+        Same { size, hash, files }
+    });
     Some(same.collect())
 }
 
@@ -927,12 +1014,16 @@ mod tests {
         let p = Progress::default();
         let size = long.len() as u64;
         let want = Some(*blake3::hash(&long).as_bytes());
+        let hash = |gentle| {
+            let mut f = std::fs::File::open(d.join("long.bin")).unwrap();
+            full_hash(&mut f, size, gentle, &p)
+        };
         for gentle in [false, true] {
-            assert_eq!(full_hash(&d.join("long.bin"), size, gentle, &p), want);
+            assert_eq!(hash(gentle), want);
         }
         p.cancel();
         for gentle in [false, true] {
-            assert_eq!(full_hash(&d.join("long.bin"), size, gentle, &p), None);
+            assert_eq!(hash(gentle), None);
         }
         std::fs::remove_dir_all(&d).ok();
     }
@@ -1218,6 +1309,125 @@ mod tests {
         std::fs::rename(d.join("new"), d.join("stick/own.bin")).unwrap();
         assert_eq!(search(), (0, 2), "both ends, then the whole");
         assert_eq!(search(), (0, 0));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn put_time(path: &Path, secs: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        file.set_modified(time).unwrap();
+    }
+
+    /// What was neither the one nor the other is read once more, and not a third time.
+    #[test]
+    fn a_file_written_to_while_it_is_read_is_read_again() {
+        let d = tmpdir("written-meanwhile");
+        let path = d.join("a.bin");
+        for (changes, want) in [(0, Some(1)), (1, Some(2)), (2, None)] {
+            write(&path, &[1u8; 5_000]);
+            let mut f = std::fs::File::open(&path).unwrap();
+            let mut reads = 0;
+            let got = steady(&mut f, 5_000, |f| {
+                let mut all = Vec::new();
+                f.read_to_end(&mut all).unwrap();
+                assert_eq!(all.len(), 5_000, "from the start each time");
+                reads += 1;
+                if reads <= changes {
+                    put_time(&path, 1_000_000_000 + reads);
+                }
+                Some(reads)
+            });
+            assert_eq!(got.map(|(n, _)| n), want, "{changes} changes");
+        }
+        // Another length than it was listed with: another file.
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert!(steady(&mut f, 4_999, |_| Some(())).is_none());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Between the reading of its ends and of the whole of it a file is written anew.
+    #[test]
+    fn a_file_changed_between_the_two_readings_counts_as_what_it_is_then() {
+        for same in [true, false] {
+            let d = tmpdir(if same {
+                "between-same"
+            } else {
+                "between-other"
+            });
+            let (a, b) = (d.join("a.bin"), d.join("b.bin"));
+            let mut content = vec![7u8; 2_000_000];
+            write(&a, &content);
+            write(&b, &content);
+            content[1_000_000] = if same { 7 } else { 8 };
+            let first = std::sync::Once::new();
+            let p = Progress::default();
+            let cache = HashCache::new();
+            let g = find_watched(&d, 1, &Options::default(), &p, &cache, &|path| {
+                if path == b {
+                    first.call_once(|| {
+                        write(&b, &content);
+                        put_time(&b, 1_000_000_000);
+                    });
+                }
+            });
+            assert_eq!(g.len(), usize::from(same));
+            if same {
+                let own = Now::at(&b).unwrap().modified;
+                assert_eq!(own, 1_000_000_000_000_000_000);
+                assert_eq!(g[0].modified[1], own, "the time of what was hashed");
+            }
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    /// The listing can still say the time a hash was learned with when the file itself
+    /// says another one.
+    #[test]
+    fn a_hash_counts_only_for_the_time_the_file_itself_says() {
+        let d = tmpdir("owntime");
+        let path = d.join("a.bin");
+        write(&path, &[1u8; 5_000]);
+        let time = Now::at(&path).unwrap().modified;
+        let c = Cand::new(path.clone(), 5_000, time, false, None);
+        let cache = HashCache::new();
+        cache.learn(&path, sample(&c).unwrap().0);
+        assert!(cache.get(&path, 5_000, time).is_some());
+        put_time(&path, 1_000_000_000);
+        assert!(cache.get(&path, 5_000, time).is_none());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// What is only in the cloud is not read: that would fetch it. Not by its own name,
+    /// not through a link, and not where a hash of it is known from before.
+    #[cfg(windows)]
+    #[test]
+    fn what_is_only_in_the_cloud_is_not_read() {
+        let d = tmpdir("cloud");
+        for name in ["in/a.bin", "in/b.bin", "in/c.bin", "away/a.bin"] {
+            write(&d.join(name), &[1u8; 50_000]);
+        }
+        let cache = HashCache::new();
+        let search = |links| {
+            let opts = Options {
+                follow_symlinks: links,
+                ..Options::default()
+            };
+            let g = find(&d.join("in"), 1, &opts, &Progress::default(), &cache);
+            g.into_iter().flat_map(|g| g.files).collect::<Vec<_>>()
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|n| d.join(format!("in/{n}.bin")));
+        assert_eq!(search(false), [a.clone(), b.clone(), c.clone()]);
+        // As a file that was moved to other storage: any program may say so of one.
+        for path in [&c, &d.join("away/a.bin")] {
+            let mut attrib = std::process::Command::new("attrib");
+            assert!(attrib.arg("+O").arg(path).status().unwrap().success());
+        }
+        assert_eq!(search(false), [a.clone(), b.clone()]);
+        // Links need a right here that not everyone has.
+        let link = d.join("in/link.bin");
+        if std::os::windows::fs::symlink_file(d.join("away/a.bin"), &link).is_ok() {
+            assert_eq!(search(true), [a, b]);
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

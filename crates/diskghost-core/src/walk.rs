@@ -36,6 +36,9 @@ pub(crate) struct Batch {
     /// The number each of `files` has on its volume, also where it has one name alone;
     /// 0 where nobody says it.
     pub(crate) numbers: Vec<u64>,
+    /// Whether the content of each of `files` may be kept in the cloud: then a look at
+    /// the file says it. Of the others the listing itself says that it is here.
+    pub(crate) away: Vec<bool>,
     /// Subdirectories (also those not descended into because of `max_depth`).
     pub(crate) subdirs: Vec<PathBuf>,
     /// Links to folders, where links are followed. One that is entered comes as a
@@ -90,6 +93,7 @@ impl Batch {
             modified: Vec::new(),
             known: Vec::new(),
             numbers: Vec::new(),
+            away: Vec::new(),
             subdirs: Vec::new(),
             links: Vec::new(),
             others: Vec::new(),
@@ -524,6 +528,7 @@ fn list(
         b.modified.push(m.modified);
         b.known.push(m.known);
         b.numbers.push(m.number);
+        b.away.push(m.away);
         b.files.push(FileEntry {
             path,
             size: m.size,
@@ -546,12 +551,14 @@ struct Measured {
     known: Option<Known>,
     /// Its number on its volume, 0 where nobody says it.
     number: u64,
+    /// Its content is kept in the cloud.
+    away: bool,
 }
 
 #[cfg(windows)]
 mod system {
     use super::{modified_ns, Measured};
-    use crate::listing::{opened, unix_ns, Entries, Entry, ATTRIBUTES};
+    use crate::listing::{opened, unix_ns, Entries, Entry, ATTRIBUTES, ELSEWHERE};
     use crate::names::{numbered, Known};
     use crate::{compressed_size, on_disk_size, size_by_attributes};
     use std::os::windows::fs::MetadataExt;
@@ -641,6 +648,7 @@ mod system {
                         modified: unix_ns(e.written),
                         known: known.map(|id| Known { id, by_link: false }),
                         number: e.number,
+                        away: e.attributes & ELSEWHERE != 0,
                     })
                 }
                 Found::Plain(e) => {
@@ -651,6 +659,7 @@ mod system {
                         modified: modified_ns(&meta),
                         known: None,
                         number: 0,
+                        away: meta.file_attributes() & ELSEWHERE != 0,
                     })
                 }
             }
@@ -668,6 +677,7 @@ mod system {
             modified: modified_ns(&meta),
             known: id.map(|id| Known { id, by_link: true }),
             number: id.map_or(0, |id| id.1),
+            away: meta.file_attributes() & ELSEWHERE != 0,
         })
     }
 
@@ -747,6 +757,7 @@ mod system {
             number: std::os::unix::fs::MetadataExt::ino(meta),
             #[cfg(not(unix))]
             number: 0,
+            away: super::in_the_cloud(meta),
         }
     }
 
@@ -778,6 +789,21 @@ mod system {
     #[cfg(not(unix))]
     pub(super) fn device(_meta: &Metadata, _path: &Path) -> Option<u64> {
         None
+    }
+}
+
+/// Whether the content of a file is only in the cloud, by what the system says of it.
+#[cfg(not(windows))]
+pub(crate) fn in_the_cloud(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const DATALESS: u32 = 0x4000_0000;
+        std::os::macos::fs::MetadataExt::st_flags(meta) & DATALESS != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        false
     }
 }
 

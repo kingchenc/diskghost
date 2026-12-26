@@ -877,6 +877,8 @@ pub(crate) fn walk(
                 b.modified.push(e.modified);
                 b.known.push(e.known());
                 b.numbers.push(e.number);
+                // The table alone does not say whether such a one is here by now.
+                b.away.push(e.cloud);
             }
         }
         progress.bytes.store(bytes, Ordering::Relaxed);

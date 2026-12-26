@@ -577,7 +577,9 @@ fn put_aside(
 #[cfg(windows)]
 mod system {
     use super::{put_aside, step, End, Facts, FileId, Proof, Step, Watch, Why};
-    use crate::listing::{opened, GetFileInformationByHandleEx, ATTRIBUTES, REPARSE_POINT};
+    use crate::listing::{
+        opened, GetFileInformationByHandleEx, ATTRIBUTES, ELSEWHERE, REPARSE_POINT,
+    };
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io::{Error, Result};
@@ -641,8 +643,6 @@ mod system {
     }
 
     pub(super) fn facts(file: &File) -> std::result::Result<Facts, Why> {
-        /// Offline, fetched when opened, fetched when read.
-        const ELSEWHERE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
         const NAME_SURROGATE: u32 = 0x2000_0000;
         const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
         const FILE_ID_INFO: i32 = 18;
@@ -846,12 +846,8 @@ mod system {
         if !meta.is_file() {
             return Err(Why::NotAFile);
         }
-        #[cfg(target_os = "macos")]
-        {
-            const DATALESS: u32 = 0x4000_0000;
-            if std::os::macos::fs::MetadataExt::st_flags(meta) & DATALESS != 0 {
-                return Err(Why::InTheCloud);
-            }
+        if crate::walk::in_the_cloud(meta) {
+            return Err(Why::InTheCloud);
         }
         Ok(Facts {
             id: FileId {
