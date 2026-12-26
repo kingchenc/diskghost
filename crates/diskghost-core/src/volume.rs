@@ -145,12 +145,15 @@ fn locate(volume: &Volume) -> Result<PathBuf, Why> {
             Err(Why::NoSuchVolume)
         };
     }
-    let mut all = system::everywhere(&mounts, volume);
-    all.retain(|(facts, _)| facts.is(volume));
+    let all = system::everywhere(&mounts, volume);
+    let (mut all, others): (Vec<_>, Vec<_>) =
+        all.into_iter().partition(|(facts, _)| facts.is(volume));
     // One volume can be mounted at several places; two volumes with one number are
     // copies of each other, and which of them is meant nobody can say.
     let one = all.first().ok_or(Why::NoSuchVolume)?.0.clone();
-    if all.iter().any(|(facts, _)| facts.at != one.at) {
+    // One that says no number may be a copy too, where it is of the same size.
+    let perhaps = |o: &Volume| o.id.is_none() && o.at != one.at && o.size == volume.size;
+    if all.iter().any(|(facts, _)| facts.at != one.at) || others.iter().any(|(o, _)| perhaps(o)) {
         return Err(Why::TwoVolumes);
     }
     let same = all.iter().position(|(_, at)| *at == there).unwrap_or(0);
@@ -486,13 +489,61 @@ mod system {
     /// mount or a subvolume shows a part.
     #[cfg(target_os = "linux")]
     fn id(mount: &Mount) -> Option<String> {
+        // The system has one name for a UUID: of two copies it leads to one, and the
+        // other one can only say it itself.
+        let uuid = by_name(mount).or_else(|| by_itself(mount))?;
+        Some(format!("{uuid}:{}", mount.part))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn by_name(mount: &Mount) -> Option<String> {
         let device = std::fs::canonicalize(&mount.source).ok()?;
         let all = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
         let uuid = all
             .flatten()
             .find(|l| std::fs::canonicalize(l.path()).is_ok_and(|d| d == device))?;
-        let uuid = uuid.file_name().to_string_lossy().into_owned();
-        Some(format!("{uuid}:{}", mount.part))
+        Some(uuid.file_name().to_string_lossy().into_owned())
+    }
+
+    /// What a mounted file system says of itself; a newer kernel and some of them do.
+    #[cfg(target_os = "linux")]
+    fn by_itself(mount: &Mount) -> Option<String> {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct Uuid {
+            length: u8,
+            bytes: [u8; 16],
+        }
+        /// FS_IOC_GETFSUUID: `_IOR(0x15, 0, struct fsuuid2)`.
+        const GET_UUID: u32 = 2 << 30 | 17 << 16 | 0x15 << 8;
+        if !on_a_disk(mount) {
+            return None;
+        }
+        let open = std::fs::File::open(&mount.point).ok()?;
+        let mut uuid = Uuid {
+            length: 0,
+            bytes: [0; 16],
+        };
+        // SAFETY: the folder is open, and the answer has the room this call fills.
+        let failed = unsafe {
+            libc::ioctl(
+                open.as_raw_fd(),
+                GET_UUID as _,
+                std::ptr::from_mut(&mut uuid),
+            )
+        } != 0;
+        if failed || uuid.length != 16 || uuid.bytes == [0; 16] {
+            return None;
+        }
+        let text = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let b = &uuid.bytes;
+        let parts = [&b[..4], &b[4..6], &b[6..8], &b[8..10], &b[10..]];
+        Some(parts.map(text).join("-"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on_a_disk(mount: &Mount) -> bool {
+        !mount.network && mount.source.starts_with("/dev/")
     }
 
     #[cfg(target_os = "macos")]
@@ -536,6 +587,9 @@ mod system {
     /// Every mount that is this volume; its `at` is the device, one for all of them.
     pub(super) fn everywhere(mounts: &Mounts, asked: &Volume) -> Vec<(Volume, PathBuf)> {
         let alike = mounts.iter().filter(|m| m.fs == asked.fs && !m.network);
+        // Only what lies on a disk can be a copy of one: not a container's layers.
+        #[cfg(target_os = "linux")]
+        let alike = alike.filter(|m| on_a_disk(m));
         alike
             .map(|m| {
                 let at = m.device.clone();
