@@ -810,24 +810,31 @@ impl ScanTree {
 
         // Biggest files anywhere below `id`: a min-heap holding the best
         // `top_n` seen so far, so the subtree is scanned once without
-        // collecting it.
-        let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> = BinaryHeap::new();
+        // collecting it. Of equal sizes a name that counts is better than one that
+        // does not, then the earlier one: they come in the order of their paths.
+        let mut heap: BinaryHeap<Reverse<(u64, bool, Reverse<usize>)>> = BinaryHeap::new();
+        let mut places: HashMap<usize, (usize, usize)> = HashMap::new();
         if top_n > 0 {
-            for i in self.subtree(id) {
-                for (j, f) in self.nodes[i].files.iter().enumerate() {
-                    if heap.len() < top_n {
-                        heap.push(Reverse((f.size, i, j)));
-                    } else if heap.peek().is_some_and(|Reverse(min)| f.size > min.0) {
-                        heap.pop();
-                        heap.push(Reverse((f.size, i, j)));
+            let mut nth = 0;
+            self.files_by_path(id, &mut |i, j, f| {
+                let this = (f.size, !f.shared.again());
+                if heap.len() >= top_n {
+                    match heap.peek() {
+                        Some(Reverse(least)) if this > (least.0, least.1) => {
+                            let out = heap.pop();
+                            out.map(|Reverse((.., Reverse(n)))| places.remove(&n));
+                        }
+                        _ => return,
                     }
                 }
-            }
+                heap.push(Reverse((this.0, this.1, Reverse(nth))));
+                places.insert(nth, (i, j));
+                nth += 1;
+            });
         }
-        let top: Vec<(u64, usize, usize)> = heap.into_iter().map(|Reverse(x)| x).collect();
-        let mut top_files: Vec<FileEntry> = top
-            .into_iter()
-            .map(|(_, i, j)| {
+        let mut top_files: Vec<FileEntry> = places
+            .into_values()
+            .map(|(i, j)| {
                 let f = &self.nodes[i].files[j];
                 FileEntry {
                     path: self.path_of(i).join(&*f.name),
@@ -837,8 +844,11 @@ impl ScanTree {
                 }
             })
             .collect();
-        // Biggest first; equal sizes by path, so the list never reshuffles.
-        top_files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        // Biggest first; equal sizes in that same order, so the list never reshuffles.
+        top_files.sort_by(|a, b| {
+            let by_size = (b.size, b.counted).cmp(&(a.size, a.counted));
+            by_size.then_with(|| a.path.cmp(&b.path))
+        });
 
         ScanReport {
             not_entered: self.not_entered(&base),
@@ -856,6 +866,33 @@ impl ScanTree {
             disk_free: self.disk_free,
             cancelled: self.cancelled,
             complete: node.complete,
+        }
+    }
+
+    /// Every file at or below `id`, in the order of their paths, with its node and
+    /// its place there.
+    fn files_by_path(&self, id: usize, each: &mut dyn FnMut(usize, usize, &FileRec)) {
+        // (node, how many of its folders and of its files were passed)
+        let mut todo = vec![(id, 0, 0)];
+        while let Some((at, mut dirs, mut files)) = todo.pop() {
+            let node = &self.nodes[at];
+            loop {
+                let dir = node.children.get(dirs).copied();
+                let file = node.files.get(files);
+                let dir_first = match (dir, file) {
+                    (Some(d), Some(f)) => cmp_name(&self.nodes[d].name, &f.name).is_le(),
+                    (dir, _) => dir.is_some(),
+                };
+                if let Some(d) = dir.filter(|_| dir_first) {
+                    dirs += 1;
+                    todo.push((at, dirs, files));
+                    todo.push((d, 0, 0));
+                    break;
+                }
+                let Some(f) = file else { break };
+                each(at, files, f);
+                files += 1;
+            }
         }
     }
 
@@ -1316,6 +1353,10 @@ mod tests {
             );
             let e = d.join("b/own.txt");
             assert_eq!(names, [(&a, true), (&b, false), (&c, false), (&e, true)]);
+            for top in 1..4 {
+                let fewer = tree.root_report(top).top_files;
+                assert_eq!(fewer, r.top_files[..top], "the same, only shorter");
+            }
             assert_eq!(r.other_names, 2);
             // The types and the folder's own files alike.
             let s = tree.file_stats(&d).unwrap();
@@ -1370,6 +1411,56 @@ mod tests {
         assert_eq!(shown(&tree, root), shown(&walked, &d));
         assert_eq!(tree.root_report(0).total_size, big + own);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_biggest_files_show_the_name_that_counts() {
+        // Read in this order, the counting name is the last to come, and among
+        // files of one size the first by path is.
+        let root = PathBuf::from("/r");
+        let file = |p: &str| FileEntry {
+            path: root.join(p),
+            size: 9,
+            logical_size: 9,
+            counted: true,
+        };
+        let known = |by_link| crate::names::Known {
+            id: (1, 7),
+            by_link,
+        };
+        let mut b = builder(&root);
+        b.add(Batch {
+            subdirs: ["z", "m", "a"].map(|d| root.join(d)).into(),
+            files: vec![file("n.bin")],
+            known: vec![None],
+            ..Batch::new(root.clone())
+        });
+        for (dir, name, known) in [
+            ("z", "z/3.bin", Some(known(false))),
+            ("m", "m/2.bin", Some(known(false))),
+            ("a", "a/1.bin", Some(known(true))),
+        ] {
+            b.add(Batch {
+                files: vec![file(name)],
+                known: vec![known],
+                ..Batch::new(root.join(dir))
+            });
+        }
+        let tree = b.finish(false);
+        let listed = |top| -> Vec<(PathBuf, bool)> {
+            let files = tree.root_report(top).top_files.into_iter();
+            files.map(|f| (f.path, f.counted)).collect()
+        };
+        let all = [
+            ("m/2.bin", true),
+            ("n.bin", true),
+            ("a/1.bin", false),
+            ("z/3.bin", false),
+        ];
+        let all = all.map(|(p, c)| (root.join(p), c));
+        for top in 1..=4 {
+            assert_eq!(listed(top), all[..top]);
+        }
     }
 
     #[test]
