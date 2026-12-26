@@ -28,8 +28,10 @@ use crate::snapshot::{get_varint, put_varint};
 
 const FILES: &str = "files";
 const MORE: &str = "more";
-/// Its number comes next, [`NUMBER`] bytes long.
-const FILES_MAGIC: &[u8; 8] = b"DGDRIVE2";
+/// Its number comes next, [`NUMBER`] bytes long, and what that is held against: with
+/// another number all of `more` would belong to other `files`. No turned bit makes the
+/// next one of it.
+const FILES_MAGIC: &[u8; 8] = b"DGDRIVE4";
 /// Of version 0.15.0: no number, and the pieces in `more` are bound to nothing.
 const FILES_MAGIC_1: &[u8; 8] = b"DGDRIVE1";
 const NUMBER: usize = 16;
@@ -486,17 +488,26 @@ fn there<T>(what: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// What stands behind the number of `files`.
+fn check_of(number: &[u8]) -> [u8; 8] {
+    mark(number, FILES_MAGIC)
+}
+
 /// The number of `files`, which is read from its beginning; empty where it has none.
 fn number_of(files: &mut File) -> Result<Vec<u8>> {
     let mut magic = [0; 8];
     files.read_exact(&mut magic)?;
-    let mut number = match &magic {
-        FILES_MAGIC => vec![0; NUMBER],
-        FILES_MAGIC_1 => Vec::new(),
-        _ => return Err(damaged()),
-    };
-    files.read_exact(&mut number)?;
-    Ok(number)
+    match &magic {
+        FILES_MAGIC => {
+            let (mut number, mut check) = (vec![0; NUMBER], [0; 8]);
+            files.read_exact(&mut number)?;
+            files.read_exact(&mut check)?;
+            let whole = check == check_of(&number);
+            whole.then_some(number).ok_or_else(damaged)
+        }
+        FILES_MAGIC_1 => Ok(Vec::new()),
+        _ => Err(damaged()),
+    }
 }
 
 /// How much there was in `more`, and which `files` that belonged to.
@@ -603,10 +614,12 @@ fn work_in(dir: &Path, piece: &[u8]) -> Result<u64> {
     all.pieces
         .push(Piece::new(Box::new(std::io::Cursor::new(piece.to_vec())))?);
     let number = all.number.update(piece).finalize();
+    let number = &number.as_bytes()[..NUMBER];
     let mut count = 0;
     replace_with(&dir.join(FILES), |file| {
         file.write_all(FILES_MAGIC)?;
-        file.write_all(&number.as_bytes()[..NUMBER])?;
+        file.write_all(number)?;
+        file.write_all(&check_of(number))?;
         let mut out = Writer::new(std::io::BufWriter::with_capacity(1 << 18, file))?;
         while let Some((folder, name, facts)) = all.next()? {
             out.put(folder, name, Some(&facts))?;

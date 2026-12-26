@@ -470,6 +470,21 @@ fn what_was_learned_last_does_not_vanish() {
         assert_eq!(find(), (2, 0), "{nth}");
     }
 
+    // Another number of the large file is no newer one: any bit of its beginning.
+    begin();
+    let files = dir.join("files");
+    let whole = std::fs::read(&files).unwrap();
+    for bit in 0..32 * 8 {
+        let mut other = whole.clone();
+        other[bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(&files, other).unwrap();
+        assert!(damaged(), "{bit}");
+    }
+    assert_eq!(find(), (0, 1));
+    c.scan(&c.root, &Options::default());
+    assert!(!damaged() && c.known().len() == 401);
+    assert_eq!(find(), (2, 0));
+
     // Stopped after the second piece, and before that was written down; or while it
     // was being added.
     let ((_, said), two) = begin();
