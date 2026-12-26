@@ -255,7 +255,17 @@ pub(crate) struct Held {
     /// What was written and may not be on the disk yet: the end of the journal.
     unsure: Vec<u8>,
     by_place: HashMap<u64, u32>,
-    lock: File,
+    lock: Lock,
+}
+
+/// The locked file. A program that is started while it is held has the file open too
+/// for a moment, and with it the lock: so it is not left to the closing to let go.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self.0);
+    }
 }
 
 impl Held {
@@ -281,14 +291,14 @@ impl Held {
             if let Some(between) = tests::BEFORE_LOCKING.take() {
                 between();
             }
-            match fs4::FileExt::try_lock(&lock) {
-                Ok(()) => {}
+            let lock = match fs4::FileExt::try_lock(&lock) {
+                Ok(()) => Lock(lock),
                 Err(fs4::TryLockError::WouldBlock) => return Err(busy()),
                 Err(fs4::TryLockError::Error(e)) => return Err(bad(e)),
-            }
+            };
             // A run that ended meanwhile took the file away: who comes next would
             // lock another one, and be let in beside this.
-            if is_at(&lock, &dir.join(LOCK)) {
+            if is_at(&lock.0, &dir.join(LOCK)) {
                 break lock;
             }
             tries += 1;
@@ -762,6 +772,21 @@ pub(crate) mod tests {
         assert!(second.close(asked).unwrap());
         assert!(take().unwrap().close(|| {}).unwrap());
         assert!(!dir.join(LOCK).exists() && dir.join("mine").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A program that was started meanwhile has the file open for a moment.
+    #[test]
+    fn a_run_that_ended_holds_nothing() {
+        let d = crate::careful::tests::tmpdir("lock-child");
+        let dir = d.join(crate::HELD_DIR).join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = Held::take(&dir, &d, "p", 1).unwrap();
+        let childs = held.lock.0.try_clone().unwrap();
+        assert!(Held::take(&dir, &d, "p", 1).is_err());
+        drop(held);
+        let again = Held::take(&dir, &d, "p", 1).expect("nobody is at work in it");
+        drop((again, childs));
         std::fs::remove_dir_all(&d).ok();
     }
 }
