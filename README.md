@@ -449,14 +449,9 @@ node --test gui/src-tauri/ui/lib.test.js
 
 Found a bug or have an idea? [Open an issue](https://github.com/kingchenc/diskghost/issues).
 
-## Contributors
+## Thanks
 
-<table>
-  <tr>
-    <td align="center"><a href="https://github.com/kingchenc"><img src="https://avatars.githubusercontent.com/u/14137153?s=128" width="64" height="64" alt="kingchenc"><br><b>kingchenc</b></a></td>
-    <td align="center"><a href="https://github.com/bepcyc"><img src="https://avatars.githubusercontent.com/u/1011700?s=128" width="64" height="64" alt="bepcyc"><br><b>bepcyc</b></a></td>
-  </tr>
-</table>
+To [bepcyc](https://github.com/bepcyc), whose work and ideas are in the exact counting of files with several names, the duplicate search and the server for AI assistants.
 
 ## License
 
