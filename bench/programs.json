@@ -1,0 +1,93 @@
+{
+  "method": 1,
+  "programs": {
+    "diskghost": {
+      "name": "Diskghost",
+      "repo": "kingchenc/diskghost",
+      "ours": true,
+      "licence": "MIT",
+      "files": {
+        "linux": "diskghost-x86_64-unknown-linux-gnu",
+        "windows": "diskghost-x86_64-pc-windows-msvc\\.exe",
+        "macos": "diskghost-aarch64-apple-darwin"
+      }
+    },
+    "dust": {
+      "name": "dust",
+      "repo": "bootandy/dust",
+      "licence": "Apache-2.0",
+      "files": {
+        "linux": "dust-v[\\d.]+-x86_64-unknown-linux-gnu\\.tar\\.gz",
+        "windows": "dust-v[\\d.]+-x86_64-pc-windows-msvc\\.zip",
+        "macos": "dust-v[\\d.]+-aarch64-apple-darwin\\.tar\\.gz"
+      }
+    },
+    "dua": {
+      "name": "dua",
+      "repo": "Byron/dua-cli",
+      "licence": "MIT",
+      "files": {
+        "linux": "dua-v[\\d.]+-x86_64-unknown-linux-musl\\.tar\\.gz",
+        "windows": "dua-v[\\d.]+-x86_64-pc-windows-msvc\\.zip",
+        "macos": "dua-v[\\d.]+-aarch64-apple-darwin\\.tar\\.gz"
+      }
+    },
+    "gdu": {
+      "name": "gdu",
+      "repo": "dundee/gdu",
+      "licence": "MIT",
+      "files": {
+        "linux": "gdu_linux_amd64\\.tgz",
+        "windows": "gdu_windows_amd64\\.exe\\.zip",
+        "macos": "gdu_darwin_arm64\\.tgz"
+      }
+    },
+    "pdu": {
+      "name": "pdu",
+      "repo": "KSXGitHub/parallel-disk-usage",
+      "licence": "Apache-2.0",
+      "files": {
+        "linux": "pdu-x86_64-unknown-linux-gnu",
+        "windows": "pdu-x86_64-pc-windows-msvc\\.exe",
+        "macos": "pdu-x86_64-apple-darwin"
+      },
+      "remarks": {
+        "macos": "only released for Intel: it ran translated (Rosetta), which costs it time"
+      }
+    },
+    "czkawka": {
+      "name": "czkawka",
+      "repo": "qarmin/czkawka",
+      "licence": "MIT",
+      "files": {
+        "linux": "linux_czkawka_cli_x86_64",
+        "windows": "windows_czkawka_cli\\.exe",
+        "macos": "mac_czkawka_cli_arm64"
+      }
+    },
+    "fclones": {
+      "name": "fclones",
+      "repo": "pkolaczk/fclones",
+      "licence": "MIT",
+      "files": {
+        "linux": "fclones-[\\d.]+-linux-glibc-x86_64\\.tar\\.gz",
+        "windows": "fclones-[\\d.]+-windows-x86_64\\.zip",
+        "macos": null
+      }
+    }
+  },
+  "usage": [
+    { "id": "diskghost", "program": "diskghost", "name": "Diskghost scan", "args": ["scan", "{folder}", "--json"], "reads": "diskghost_scan" },
+    { "id": "diskghost-du", "program": "diskghost", "name": "Diskghost du", "args": ["du", "{folder}", "--json"], "reads": "diskghost_du" },
+    { "id": "diskghost-mft", "program": "diskghost", "name": "Diskghost scan --mft", "args": ["scan", "{folder}", "--json", "--mft"], "reads": "diskghost_mft", "only": ["windows"] },
+    { "id": "dust", "program": "dust", "args": ["--apparent-size", "--depth", "0", "--output-json", "--output-format", "b", "--no-progress", "{folder}"], "reads": "dust" },
+    { "id": "dua", "program": "dua", "args": ["--apparent-size", "--format", "bytes", "aggregate", "{folder}"], "reads": "first_number" },
+    { "id": "gdu", "program": "gdu", "args": ["--non-interactive", "--no-progress", "--no-color", "--summarize", "--show-apparent-size", "--no-prefix", "{folder}"], "reads": "first_number" },
+    { "id": "pdu", "program": "pdu", "args": ["--quantity", "apparent-size", "--max-depth", "1", "--json-output", "{folder}"], "reads": "pdu" }
+  ],
+  "duplicates": [
+    { "id": "diskghost", "program": "diskghost", "name": "Diskghost dupes", "args": ["dupes", "{folder}", "--min-mb", "0", "--json"], "reads": "diskghost_dupes" },
+    { "id": "czkawka", "program": "czkawka", "args": ["dup", "--directories", "{folder}", "--minimal-file-size", "1", "--disable-cache", "--do-not-print-results", "--ignore-error-code-on-found", "--compact-file-to-save", "{out}"], "reads": "czkawka" },
+    { "id": "fclones", "program": "fclones", "args": ["group", "{folder}", "--min", "1", "--format", "json"], "reads": "fclones" }
+  ]
+}

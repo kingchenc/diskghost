@@ -1,0 +1,6 @@
+__pycache__/
+/plan.json
+/loaded/
+/linux.json
+/windows.json
+/macos.json
