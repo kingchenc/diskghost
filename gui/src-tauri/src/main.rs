@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, disk_space, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport,
-    DirSize, DupGroup, FileStats, HashCache, NotEntered, Options, Progress, ReclaimAction,
-    ReclaimReport, RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
+    diff, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport, DirSize,
+    DupGroup, FileStats, HashCache, NotEntered, Options, Progress, ReclaimAction, ReclaimReport,
+    RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
 use tauri_plugin_dialog::DialogExt;
 
+mod drives;
 mod helper;
 mod path_env;
 
@@ -748,145 +749,11 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// A drive / mounted volume that can be scanned as a whole.
-#[derive(Serialize)]
-struct Drive {
-    /// Root path to scan (`C:\`, `/`, `/Volumes/Backup`).
-    path: String,
-    /// Volume label, if it has one.
-    label: String,
-    /// Filesystem (`NTFS`, …), if known.
-    fs: String,
-    /// `fixed`, `removable`, `network` or `other`.
-    kind: String,
-    total: u64,
-    free: u64,
-}
-
-/// Every drive with a readable filesystem, in drive-letter / mount order.
-/// Off the UI thread: a sleeping network drive can take seconds to answer.
+/// Every drive, in drive-letter / mount order. Off the UI thread: a sleeping
+/// network drive can take seconds to answer.
 #[tauri::command]
-async fn list_drives() -> Result<Vec<Drive>, String> {
-    blocking(|| Ok(drives().into_iter().filter(|d| d.total > 0).collect())).await
-}
-
-#[cfg(windows)]
-fn drives() -> Vec<Drive> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetLogicalDrives() -> u32;
-        fn GetDriveTypeW(root: *const u16) -> u32;
-        fn GetVolumeInformationW(
-            root: *const u16,
-            name: *mut u16,
-            name_len: u32,
-            serial: *mut u32,
-            max_component: *mut u32,
-            flags: *mut u32,
-            fs_name: *mut u16,
-            fs_name_len: u32,
-        ) -> i32;
-    }
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
-    const DRIVE_REMOTE: u32 = 4;
-    const DRIVE_CDROM: u32 = 5;
-
-    let mask = unsafe { GetLogicalDrives() };
-    let mut out = Vec::new();
-    for i in 0..26u8 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let path = format!("{}:\\", (b'A' + i) as char);
-        let wide: Vec<u16> = std::ffi::OsStr::new(&path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let kind = match unsafe { GetDriveTypeW(wide.as_ptr()) } {
-            DRIVE_CDROM => continue,
-            DRIVE_FIXED => "fixed",
-            DRIVE_REMOVABLE => "removable",
-            DRIVE_REMOTE => "network",
-            _ => "other",
-        };
-        let mut name = [0u16; 261];
-        let mut fs = [0u16; 261];
-        let ok = unsafe {
-            GetVolumeInformationW(
-                wide.as_ptr(),
-                name.as_mut_ptr(),
-                name.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                fs.as_mut_ptr(),
-                fs.len() as u32,
-            )
-        } != 0;
-        let text = |buf: &[u16]| {
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            String::from_utf16_lossy(&buf[..end])
-        };
-        let (total, free) = disk_space(Path::new(&path));
-        out.push(Drive {
-            label: if ok { text(&name) } else { String::new() },
-            fs: if ok { text(&fs) } else { String::new() },
-            kind: kind.into(),
-            path,
-            total,
-            free,
-        });
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn drives() -> Vec<Drive> {
-    let mut roots = vec![PathBuf::from("/")];
-    let user = std::env::var("USER").unwrap_or_default();
-    for parent in [
-        PathBuf::from("/Volumes"),
-        PathBuf::from("/media"),
-        PathBuf::from("/media").join(&user),
-        PathBuf::from("/run/media").join(&user),
-        PathBuf::from("/mnt"),
-    ] {
-        let Ok(entries) = std::fs::read_dir(&parent) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            // Skip symlinks (macOS links the boot volume back to `/`) and
-            // the per-user folders that only hold the real mounts.
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() && e.file_name().to_string_lossy() != user {
-                roots.push(e.path());
-            }
-        }
-    }
-    roots
-        .into_iter()
-        .map(|p| {
-            let (total, free) = disk_space(&p);
-            Drive {
-                label: p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                fs: String::new(),
-                kind: if p == Path::new("/") {
-                    "fixed"
-                } else {
-                    "other"
-                }
-                .into(),
-                path: p.to_string_lossy().into_owned(),
-                total,
-                free,
-            }
-        })
-        .collect()
+async fn list_drives() -> Result<Vec<drives::Drive>, String> {
+    blocking(|| Ok(drives::drives())).await
 }
 
 /// Where the UI's settings are kept.

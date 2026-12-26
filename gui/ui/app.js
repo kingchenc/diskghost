@@ -32,6 +32,7 @@ const I18N = {
     excludesNone: "No excludes", excludesOn: "excludes active",
     free: "free", of: "of", used: "used",
     kindFixed: "Local disk", kindRemovable: "Removable", kindNetwork: "Network drive", kindOther: "Volume",
+    noAnswer: "does not answer",
     stQueued: "Queued", stRunning: "Scanning", stSearching: "Searching duplicates", stDone: "Done",
     stCancelled: "Cancelled — partial", stError: "Error", stLoading: "Loading",
     queuedPos: "Waiting in queue — position", queuedWhy: "Scans running at the same time:",
@@ -144,6 +145,7 @@ const I18N = {
     excludesNone: "Keine Ausschlüsse", excludesOn: "Ausschlüsse aktiv",
     free: "frei", of: "von", used: "belegt",
     kindFixed: "Lokale Festplatte", kindRemovable: "Wechseldatenträger", kindNetwork: "Netzlaufwerk", kindOther: "Volume",
+    noAnswer: "antwortet nicht",
     stQueued: "Wartet", stRunning: "Scannt", stSearching: "Sucht Duplikate", stDone: "Fertig",
     stCancelled: "Abgebrochen — unvollständig", stError: "Fehler", stLoading: "Lädt",
     queuedPos: "Wartet in der Warteschlange — Position", queuedWhy: "Gleichzeitig laufende Scans:",
@@ -515,12 +517,17 @@ const driveIcon = (k) => ({ removable: "🔌", network: "🌐" }[k] || "💽");
 
 function driveButton(d) {
   const used = d.total - d.free;
+  const silent = !d.total; // a network drive that did not answer
   const name = d.label ? `${d.path.replace(/\\$/, "")} ${d.label}` : d.path;
   const btn = el("button", { type: "button", class: "drive", onclick: () => enqueue("scan", d.path) },
     el("span", { class: "dicon", text: driveIcon(d.kind) }),
     el("span", { class: "dname", text: name }),
-    el("span", { class: "dsub", text: `${human(d.free)} ${t("free")} ${t("of")} ${human(d.total)}` }),
-    el("span", { class: "meter" }, el("span", { class: used / d.total > 0.9 ? "hot" : "used", style: { width: `${(100 * used) / d.total}%` } })));
+    el("span", { class: "dsub", text: silent ? t("noAnswer") : `${human(d.free)} ${t("free")} ${t("of")} ${human(d.total)}` }),
+    silent ? null : el("span", { class: "meter" }, el("span", { class: used / d.total > 0.9 ? "hot" : "used", style: { width: `${(100 * used) / d.total}%` } })));
+  if (silent) {
+    tip(btn, () => [el("b", { text: name }), tipRow(kindLabel(d.kind), t("noAnswer"))]);
+    return btn;
+  }
   tip(btn, () => [el("b", { text: name }),
     tipRow(kindLabel(d.kind), d.fs || ""),
     tipRow(t("used"), `${human(used)} (${pct(used, d.total)})`),
@@ -1768,7 +1775,7 @@ $("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.
 $("btn-browse").addEventListener("click", browse);
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-excludes").addEventListener("click", () => openSettings(true));
-$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
+$("btn-scan-all").addEventListener("click", () => drives.filter((d) => d.total).forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
 $("btn-drives-refresh").addEventListener("click", loadDrives);
 $("btn-clear-done").addEventListener("click", () => {
   for (const j of jobs.filter((x) => ["done", "cancelled", "error"].includes(x.state) && !x.loading)) closeJob(j);

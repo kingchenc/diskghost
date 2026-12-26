@@ -217,7 +217,9 @@ Perfect for wiring into an automation/agent that decides what to clean.
 A modern Tauri UI lives in `gui/`:
 
 - **Many scans at once** — drop any number of folders onto the window, pick
-  several with **Browse**, click a drive, or **Scan all drives**. Each scan gets
+  several with **Browse**, click a drive, or **Scan all drives** (real drives
+  only: a disk once however often it is mounted, no plain folder, no memory disk,
+  no folder that `subst` gave a letter). Each scan gets
   its own entry in the sidebar with live progress (drive scans show an estimate
   against the drive's used space); a configurable number run in parallel, the
   rest wait in a queue — drives nothing is reading yet go first, so "Scan all
