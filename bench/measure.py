@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -310,6 +311,13 @@ class Memory(ctypes.Structure):
     ]
 
 
+def stop(p):
+    """End what was started, and what that started."""
+    tree = ["taskkill", "/F", "/T", "/PID", str(p.pid)]
+    subprocess.run(tree if WINDOWS else ["pkill", "-KILL", "-P", str(p.pid)], capture_output=True)
+    p.kill()
+
+
 def run(command, env, out):
     """One run: seconds, most memory at once in bytes, what it said."""
     said, wrong = out / "said", out / "wrong"
@@ -328,19 +336,14 @@ def run(command, env, out):
             )
         except OSError as why:
             raise Failed(f"it does not start: {why}") from why
-        try:
-            code = p.wait(timeout=TIME_LIMIT)
-        except subprocess.TimeoutExpired:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(p.pid)]
-                if WINDOWS
-                else ["pkill", "-KILL", "-P", str(p.pid)],
-                capture_output=True,
-            )
-            p.kill()
-            p.wait()
-            raise Failed(f"it was not done after {TIME_LIMIT} seconds") from None
+        # Not by `wait(timeout=...)`: that only looks every 50 milliseconds.
+        late = threading.Timer(TIME_LIMIT, stop, (p,))
+        late.start()
+        code = p.wait()
         seconds = time.perf_counter() - began
+        late.cancel()
+    if seconds >= TIME_LIMIT:
+        raise Failed(f"it was not done after {TIME_LIMIT} seconds")
     if code:
         words = wrong.read_text(encoding="utf-8", errors="replace").strip()
         words = words or said.read_text(encoding="utf-8", errors="replace").strip()
@@ -398,6 +401,12 @@ def first_number(said, known):
     return says_bytes(int(found[0]), known)
 
 
+def dua(said, known):
+    """What lies in the folder a line each, and in one line all of it."""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", said)
+    return says_bytes(max(int(n) for n in re.findall(r"^\s*(\d+) b\b", clean, re.M)), known)
+
+
 def diskghost_mft(said, known):
     j = json.loads(said)
     if j["engine"] != "mft":
@@ -445,6 +454,7 @@ READS = {
     ),
     "pdu": lambda said, known: says_bytes(json.loads(said)["tree"]["size"], known),
     "first_number": first_number,
+    "dua": dua,
     "diskghost_dupes": diskghost_dupes,
     "czkawka": czkawka,
     "fclones": fclones,
@@ -511,8 +521,8 @@ def machine(folder):
 
         def drive():
             kind = "SSD" if re.search(r"Solid State:\s*Yes", info) else "kind unknown"
-            name = re.search(r"Device / Media Name:\s*(.+)", info)
-            how = re.search(r"Protocol:\s*(.+)", info)
+            name = re.search(r"Device / Media Name:[ \t]*(\S.*)", info)
+            how = re.search(r"Protocol:[ \t]*(\S.*)", info)
             return ", ".join(filter(None, (name and name[1], how and how[1], kind)))
 
         look("drive", drive)
@@ -583,6 +593,9 @@ def measure(defined, plan, base, small, load=load):
             result["sets"][name] = known
             print(f"{name}: {known} in {time.perf_counter() - began:.1f} s", flush=True)
         result["machine"] = machine(place.root)
+        if place.cold is None:
+            # What was just written is still on its way to the drive: that ends here.
+            place.forget()
 
         for name, kind, _ in SETS:
             known, tasks = result["sets"][name], []

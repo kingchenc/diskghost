@@ -81,7 +81,7 @@
     { "id": "diskghost-du", "program": "diskghost", "name": "Diskghost du", "args": ["du", "{folder}", "--json"], "reads": "diskghost_du" },
     { "id": "diskghost-mft", "program": "diskghost", "name": "Diskghost scan --mft", "args": ["scan", "{folder}", "--json", "--mft"], "reads": "diskghost_mft", "only": ["windows"] },
     { "id": "dust", "program": "dust", "args": ["--apparent-size", "--depth", "0", "--output-json", "--output-format", "b", "--no-progress", "{folder}"], "reads": "dust" },
-    { "id": "dua", "program": "dua", "args": ["--apparent-size", "--format", "bytes", "aggregate", "{folder}"], "reads": "first_number" },
+    { "id": "dua", "program": "dua", "args": ["--apparent-size", "--format", "bytes", "aggregate", "{folder}"], "reads": "dua" },
     { "id": "gdu", "program": "gdu", "args": ["--non-interactive", "--no-progress", "--no-color", "--summarize", "--show-apparent-size", "--no-prefix", "{folder}"], "reads": "first_number" },
     { "id": "pdu", "program": "pdu", "args": ["--quantity", "apparent-size", "--max-depth", "1", "--json-output", "{folder}"], "reads": "pdu" }
   ],

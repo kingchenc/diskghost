@@ -42,7 +42,7 @@ if name.startswith("diskghost"):
     elif "du" in args: print(json.dumps({"paths": [{"length": size}]}))
     else: print(json.dumps({"groups": [{"files": g, "size": os.path.getsize(g[0])} for g in groups]}))
 elif name == "dust": print("error: unexpected argument '--output-json' found", file=sys.stderr); sys.exit(2)
-elif name == "dua": print(f"\x1b[32m  {size} b\x1b[39m {folder}")
+elif name == "dua": print(f"\x1b[32m  5 b\x1b[39m {folder}/one\n\x1b[32m  {size} b\x1b[39m total")
 elif name == "gdu": print(size - 7, folder)
 elif name == "pdu": time.sleep(60)
 elif name == "czkawka": open(args[args.index("--compact-file-to-save") + 1], "w").write("another form")
@@ -188,6 +188,13 @@ class Whole(unittest.TestCase):
         said = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn(f"archived/{into.name}/README.md", said)
         self.assertIn("over-time-linux", said)
+        # What is committed: the page, the new result, the old one at its new place.
+        git = lambda *a: write.git(root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=", *a)
+        git("init", "-q")
+        self.assertEqual((len(write.changes(root)[0]), write.changes(root)[1]), (1 + 19 + 14, []))
+        git("-c", "commit.gpgsign=false", "commit", "-qm", "x")
+        (root / "result/time-linux-dark.svg").unlink()
+        self.assertEqual(write.changes(root), ([], [{"path": "result/time-linux-dark.svg"}]))
         # A third of the same moment is put beside, never over.
         write.write(root, DEFINED, self.plan, raws)
         write.write(root, DEFINED, self.plan, raws)

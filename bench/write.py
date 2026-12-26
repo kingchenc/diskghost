@@ -152,10 +152,12 @@ def against_before(result, defined):
                         continue
                     row = {"system": system, "set": name, "mode": mode, "task": says}
                     for what in ("seconds", "memory"):
-                        if not new[what] or not old[what]:
+                        # What they need is the same however the folder is read.
+                        if not new[what] or not old[what] or (what == "memory" and mode != "warm"):
                             continue
                         a, b = middle(old, what), middle(new, what)
-                        apart = max(wide(new[what]), wide(old[what]), 0.05 * a)
+                        least = {"seconds": 0.002, "memory": 1 << 20}[what]
+                        apart = max(wide(new[what]), wide(old[what]), 0.05 * a, least)
                         row[what] = {
                             "before": a,
                             "now": b,
@@ -244,7 +246,7 @@ def specs(one):
     m = one["machine"]
     size = lambda v: f"{number(v) / 1e9:,.0f} GB" if number(v) else UNKNOWN
     memory = f"{number(m.get('memory')) / (1 << 30):.1f} GB" if number(m.get("memory")) else UNKNOWN
-    cores = f"{m['cores']}" if m.get("cores") else UNKNOWN
+    cores = f"{m['cores']} for this run" if m.get("cores") else UNKNOWN
     rows = [
         ["Processor", f"{words(m.get('processor'))} ({words(m.get('architecture'))})"],
         ["Cores", cores],
@@ -302,7 +304,7 @@ def before_part(result, defined):
         for what, say, worse in (("seconds", seconds, "slower"), ("memory", megabytes, "more")):
             v = r.get(what)
             if not v:
-                cells.append(UNKNOWN)
+                cells.append("–")
                 continue
             text = f"{say(v['before'])} → {say(v['now'])}"
             if v["is"] == "same":
@@ -395,7 +397,8 @@ def page(root, result, defined, drawn, past):
     if slower:
         out.append(
             f"> [!WARNING]\n> **Diskghost {words(now)} is worse than {words(old)} in {len(slower)} of "
-            "the measurements:**\n" + "\n".join(f"> - {s}" for s in slower)
+            "the measurements:**\n" + "\n".join(f"> - {s}" for s in slower[:8])
+            + (f"\n> - and {len(slower) - 8} more, all of them in the table below" if len(slower) > 8 else "")
         )
     elif before:
         out.append(f"> Diskghost {words(now)} is nowhere slower than {words(old)}, and needs nowhere more memory.")
@@ -470,7 +473,7 @@ def page(root, result, defined, drawn, past):
         "- **The same question to all**: how long are the files in this folder together, and which files are "
         "equal by content. What a program answers is held against what was written; one that is wrong is marked ⚠.\n"
         "- **Not the same work**: `diskghost scan` also finds the largest folders and files, dua and "
-        "`diskghost du` only add up. Each does more than is asked here.\n"
+        "`diskghost du` only add up. None of them is shown here with all it can do.\n"
         "- **The programs** are the files of their own releases, held against the checksum GitHub has of them.",
         f"<details>\n<summary><b>The commands</b></summary>\n\n{commands(defined)}\n\n</details>",
         "## The other programs",
@@ -548,10 +551,10 @@ def git(root, *args):
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
 
 
-def commit(root, branch, repo, message):
-    """All that changed as one commit made by GitHub, on top of what was read."""
-    # Only what a result is made of: nothing else in here is written by a workflow.
-    git(root, "add", "--", "README.md", "result", "archived")
+def changes(root):
+    """What is new or other, and what is gone. Only what a result is made of: nothing
+    else in here is written by a workflow."""
+    git(root, "add", "--", *(n for n in ("README.md", "result", "archived") if (root / n).exists()))
     names = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z").decode("utf-8").split("\0")
     add, take = [], []
     for state, name in zip(names[::2], names[1::2]):
@@ -560,6 +563,12 @@ def commit(root, branch, repo, message):
         else:
             content = base64.b64encode((root / name).read_bytes()).decode("ascii")
             add.append({"path": name, "contents": content})
+    return add, take
+
+
+def commit(root, branch, repo, message):
+    """All that changed as one commit made by GitHub, on top of what was read."""
+    add, take = changes(root)
     query = "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid } } } }"
     head, _, body = message.partition("\n")
     asked = {
