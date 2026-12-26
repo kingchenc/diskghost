@@ -406,6 +406,141 @@ fn a_damaged_drive_does_not_vanish() {
     c.done();
 }
 
+/// What was learned since the large file was written lies beside it. Without a part of
+/// that the older facts would stand again: that is said. A piece that was being added
+/// when the program was stopped is no damage, nor is anything that lies there newly.
+#[test]
+fn what_was_learned_last_does_not_vanish() {
+    let c = Case::new("last");
+    for i in 0..400 {
+        c.put(&format!("{i}"), &[1; 100]);
+    }
+    c.scan(&c.root, &Options::default());
+    let (dir, id) = (c.drive().dir, c.drive().id);
+    let (about, more) = (dir.join(ABOUT), dir.join("more"));
+    // A drive with two pieces beside its large file: the first one says that "new" came
+    // and "7" is gone, the second that "newer" came. What was there after the first, and
+    // after both.
+    let begin = || {
+        for name in ["new", "newer"] {
+            let _ = std::fs::remove_file(c.root.join(name));
+        }
+        c.put("7", &[1; 100]);
+        forget_drive(&c.data, &id).unwrap();
+        c.scan(&c.root, &Options::default());
+        c.put("new", &[1; 100]);
+        std::fs::remove_file(c.root.join("7")).unwrap();
+        c.scan(&c.root, &Options::default());
+        let read = |file| std::fs::read(file).unwrap();
+        let one = (read(&more), read(&about));
+        c.put("newer", &[1; 100]);
+        c.scan(&c.root, &Options::default());
+        let two = read(&more);
+        assert!(two.len() > one.0.len() && c.known().len() == 401);
+        (one, two)
+    };
+    let damaged = || c.drive().unreadable.is_some_and(|u| u.damaged);
+    let query = crate::Query {
+        pattern: "new".into(),
+        ..crate::Query::default()
+    };
+    let find = || {
+        let found = crate::find_everywhere(&c.data, &query, &Progress::default()).unwrap();
+        (found.files, found.unreadable.len())
+    };
+    type Left = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+    let left: [Left; 5] = [
+        |_, two| Some(vec![0; two.len()]),
+        |_, _| Some(Vec::new()),
+        |_, two| Some(two[..two.len() / 2].to_vec()),
+        |one, _| Some(one.to_vec()),
+        |_, _| None,
+    ];
+    for (nth, left) in left.into_iter().enumerate() {
+        let ((one, _), two) = begin();
+        assert_eq!(find(), (2, 0), "{nth}");
+        match left(&one, &two) {
+            Some(left) => std::fs::write(&more, left).unwrap(),
+            None => std::fs::remove_file(&more).unwrap(),
+        }
+        assert!(damaged(), "{nth}");
+        assert_eq!(find(), (0, 1), "{nth}");
+        c.scan(&c.root, &Options::default());
+        assert!(!damaged() && c.known().len() == 401, "{nth}");
+        assert_eq!(find(), (2, 0), "{nth}");
+    }
+
+    // Stopped after the second piece, and before that was written down; or while it
+    // was being added.
+    let ((_, said), two) = begin();
+    std::fs::write(&about, &said).unwrap();
+    assert!(!damaged());
+    assert_eq!(find(), (2, 0));
+    std::fs::write(&more, &two[..two.len() - 1]).unwrap();
+    assert!(!damaged());
+    assert_eq!(find(), (1, 0));
+    // The next scan says what lies there, also where it finds nothing new: from then on
+    // the second piece is missed too.
+    let ((one, said), two) = begin();
+    std::fs::write(&about, &said).unwrap();
+    c.scan(&c.root, &Options::default());
+    assert_eq!(std::fs::read(&more).unwrap(), two);
+    std::fs::write(&more, &one).unwrap();
+    assert!(damaged());
+    assert_eq!(find(), (0, 1));
+    // What a search has read is written down the same way.
+    begin();
+    let (plan, opts) = (c.d.join("plan"), PlanOptions::default());
+    let progress = Progress::default();
+    let bytes = || About::read(&dir).unwrap().unwrap().more.unwrap();
+    let before = bytes();
+    for name in ["1", "2"] {
+        c.put(name, &[3; 2_000_000]);
+    }
+    c.scan(&c.root, &Options::default());
+    let scanned = bytes();
+    find_duplicates_everywhere(&c.data, &plan, &opts, &progress, None).unwrap();
+    assert!(before != scanned && scanned != bytes());
+    assert_eq!(bytes(), memory::beside(&dir).unwrap());
+    begin();
+    // What 0.15.0 wrote does not say it, and is taken as it is.
+    c.about(|a| a.more = None);
+    std::fs::remove_file(&more).unwrap();
+    assert!(!damaged());
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.known().len(), 401);
+    assert!(About::read(&dir).unwrap().unwrap().more.is_some());
+    c.done();
+}
+
+/// Stopped after the files were written, and before what is said of them: the number
+/// of files is right again after the next scan, also where that finds nothing new.
+#[test]
+fn the_number_of_files_is_counted() {
+    let c = Case::new("counted");
+    for i in 0..400 {
+        c.put(&format!("{i}"), &[1; 100]);
+    }
+    c.scan(&c.root, &Options::default());
+    let about = c.drive().dir.join(ABOUT);
+    let before = std::fs::read(&about).unwrap();
+    for i in 400..800 {
+        c.put(&format!("{i}"), &[1; 100]);
+    }
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.drive().files, 800);
+    std::fs::write(&about, before).unwrap();
+    assert_eq!((c.drive().files, c.drive().unreadable), (400, None));
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.known().len(), 800);
+    // One of them gone and one new, once more with an older word.
+    std::fs::remove_file(c.root.join("3")).unwrap();
+    c.about(|a| a.files = 5);
+    c.scan(&c.root, &Options::default());
+    assert_eq!(c.known().len(), 799);
+    c.done();
+}
+
 /// What cannot be read now, and is not damaged, is said with its own reason, and a
 /// scan does not throw it away. A folder in the place of a file cannot be read by
 /// anybody, on any system.
@@ -443,8 +578,10 @@ fn what_is_only_not_to_be_had_is_not_called_damaged() {
             assert_eq!(said, &[format!("{}: {}", drives[0].name(), bad.why)]);
         }
         let listed = c.drive();
-        // That the pieces beside the files cannot be read is seen when they are.
-        assert_eq!(listed.unreadable.is_some(), file != "more", "{file}");
+        assert!(
+            listed.unreadable.as_ref().is_some_and(|u| !u.damaged),
+            "{file}"
+        );
         assert_eq!(listed.id, whole.id);
         let known = |d: &Drive| (d.at.clone(), d.state, d.files, d.folders.clone());
         assert_eq!(known(&listed) == known(&whole), named, "{file}: {listed:?}");

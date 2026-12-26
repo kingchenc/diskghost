@@ -12,6 +12,14 @@ on:
 permissions:
   contents: write # the branch `badges`
 
+cache-mode: none
+
+env:
+  # The name git gives a first branch: where none is set, it asks for one at each checkout.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 concurrency: downloads
 
 jobs:
@@ -19,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: badges
           persist-credentials: false

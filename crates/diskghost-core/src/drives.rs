@@ -23,8 +23,8 @@ use crate::careful::Why;
 use crate::dupes::{id_now, replace_file, replace_with};
 use crate::ignore::Rules;
 use crate::memory::{
-    self, add, bytes_of, get_facts, is_within, joined, key_of, path_of, put_facts, Memory, Past,
-    Writer,
+    self, add, bytes_of, get_facts, is_within, joined, key_of, path_of, put_facts, Beside, Memory,
+    Past, Writer,
 };
 use crate::plan::{failed, Place, PlanError};
 use crate::snapshot::{get_varint, put_varint};
@@ -194,6 +194,9 @@ struct About {
     last_seen: u64,
     files: u64,
     folders: Vec<Folder>,
+    /// What was there beside the large file when this was written. 0.15.0 did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    more: Option<Beside>,
 }
 
 impl About {
@@ -216,7 +219,7 @@ impl About {
     fn with_files(dir: &Path) -> std::io::Result<Option<(About, std::io::Result<()>)>> {
         match About::read(dir)? {
             Some(about) => {
-                let files = memory::look(dir, about.files);
+                let files = memory::look(dir, about.files, about.more.as_ref());
                 Ok(Some((about, files)))
             }
             None if memory::is_any(dir)? => Err(memory::damaged()),
@@ -885,30 +888,30 @@ impl<'a> Part<'a> {
         if about.is_none() {
             memory::drop_all(dir)?;
         }
-        let mut known = about.as_ref().map_or(0, |a| a.files);
         let news = match self.news(dir, rules, hide_held) {
             Err(e) if is_damage(&e) => {
                 memory::drop_all(dir)?;
-                (about, known) = (None, 0);
+                about = None;
                 self.news(dir, rules, hide_held)?
             }
             news => news?,
         };
-        let mut files = (known + news.new).saturating_sub(news.gone);
         if news.any {
-            if let Some(counted) = add(dir, &news.piece)? {
-                files = counted;
-            }
+            add(dir, &news.piece)?;
         }
         let mut about = about.unwrap_or(About {
             diskghost_drive: FORM,
             volume: self.volume.clone(),
             label: String::new(),
             last_seen: 0,
-            files,
+            files: 0,
             folders: Vec::new(),
+            more: None,
         });
-        about.files = files;
+        // Both as it is now, and not reckoned from what was written here before: stopped
+        // after the files and before this, that was something else.
+        about.files = news.old + news.new - news.gone;
+        about.more = Some(memory::beside(dir)?);
         about.volume = self.volume.clone();
         about.label = crate::volume::label(&self.root);
         about.last_seen = now();
@@ -946,6 +949,7 @@ impl<'a> Part<'a> {
         let mut next = new.next();
         let mut last: Option<(Vec<u8>, Silent)> = None;
         while let Some((folder, name, was)) = old.next()? {
+            news.old += 1;
             while let Some((f, n, p)) = next.filter(|(f, n, _)| (*f, *n) < (folder, name)) {
                 news.put(f, n, &p)?;
                 next = new.next();
@@ -1013,6 +1017,8 @@ struct News {
     out: Writer<Vec<u8>>,
     piece: Vec<u8>,
     any: bool,
+    /// How many files were known before; how many of them are gone, and how many new.
+    old: u64,
     new: u64,
     gone: u64,
 }
@@ -1023,6 +1029,7 @@ impl News {
             out: Writer::new(Vec::new())?,
             piece: Vec::new(),
             any: false,
+            old: 0,
             new: 0,
             gone: 0,
         })
@@ -1058,12 +1065,12 @@ pub(crate) fn learn(
         return Ok(());
     }
     alone(data, || {
-        match About::with_files(&drive.dir) {
-            Ok(Some((_, Ok(())))) => {}
+        let mut about = match About::with_files(&drive.dir) {
+            Ok(Some((about, Ok(())))) => about,
             Ok(Some((_, Err(e)))) | Err(e) if !is_damage(&e) => return Err(e),
             // Forgotten in between, or damaged: a search has said that.
             _ => return Ok(()),
-        }
+        };
         let mut old = Memory::open(&drive.dir)?;
         let mut news = News::new()?;
         let mut read = read.iter().peekable();
@@ -1096,6 +1103,8 @@ pub(crate) fn learn(
         let news = news.finish()?;
         if news.any {
             add(&drive.dir, &news.piece)?;
+            about.more = Some(memory::beside(&drive.dir)?);
+            about.write(&drive.dir)?;
         }
         Ok(())
     })

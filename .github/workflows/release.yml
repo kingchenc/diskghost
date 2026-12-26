@@ -1,13 +1,37 @@
 name: Release
 
+# A tag makes the release. A request that changes how it is made builds all of it too, and
+# stops before anything is uploaded: the files lie at that run for a few days.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/tool.sh
+      - .github/linux.sh
+      - gui/src-tauri/tauri.conf.json
+      - gui/src-tauri/scripts/**
+      - gui/src-tauri/windows/**
 
+# What builds can write nowhere; only the job `files` can, and it builds nothing.
 permissions:
-  contents: write # create the GitHub Release + upload assets
-  id-token: write # provenance attestation
-  attestations: write
+  contents: read
+
+# The build caches are main's, read here and never written: main's own checks alone fill them.
+cache-mode: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The name git gives a first branch: where none is set, it asks for one at each checkout.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  # As in ci.yml, or its cache is not found.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   cli:
@@ -30,11 +54,15 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
           - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
+      - name: The target's standard library
+        run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+          shared-key: workspace
+          save-if: false
 
       # Cross-compilation toolchains for the non-native Linux targets.
       # aarch64 needs a cross gcc as the linker; musl needs musl-tools.
@@ -43,13 +71,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          sudo apt-get update
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu
+            bash .github/linux.sh gcc-aarch64-linux-gnu
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
           fi
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            sudo apt-get install -y musl-tools
+            bash .github/linux.sh musl-tools
           fi
 
       - name: Build CLI (release)
@@ -67,15 +94,12 @@ jobs:
             shasum -a 256 "$name" > "$name.sha256"
           fi
 
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: diskghost-${{ matrix.target }}${{ matrix.ext }}
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
+          name: cli-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 5
+          path: |
             diskghost-${{ matrix.target }}${{ matrix.ext }}
             diskghost-${{ matrix.target }}${{ matrix.ext }}.sha256
 
@@ -96,28 +120,25 @@ jobs:
           - { os: macos-latest,   name: macos-arm64, target: aarch64-apple-darwin }
           - { os: macos-latest,   name: macos-x64,   target: x86_64-apple-darwin }
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
+      - name: The target's standard library
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
       - name: Install Tauri system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev
-      - uses: Swatinem/rust-cache@v2
+        run: bash .github/linux.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: false
           workspaces: |
             gui/src-tauri -> target
             . -> target
 
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2.0" --locked
+      - name: Fetch tauri-cli
+        shell: bash
+        run: bash .github/tool.sh cargo-tauri
 
       # beforeBuildCommand builds the CLI for the same target first; every
       # bundle carries it (bundle.externalBin).
@@ -139,39 +160,70 @@ jobs:
             -exec cp {} dist/ \;
           ls -la dist
 
-      - name: Attest bundle provenance
-        uses: actions/attest-build-provenance@v1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: dist/*
+          name: gui-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 5
+          path: dist/*
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+  # All files of the release at once, or none: it is a draft until the last one is up.
+  files:
+    name: files of the release
+    needs: [cli, gui]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    cache-mode: none
+    permissions:
+      actions: read # the files the jobs above left
+      contents: write # the release
+      id-token: write # provenance attestation
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Fetch them
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir loaded
+          mkdir dist
+          mv loaded/*/* dist/
+          ls -la dist
+          cd dist
+          sha256sum --check ./*.sha256
+      - name: Attest where they were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          files: dist/*
+          subject-path: |
+            dist/*
+            !dist/*.sha256
+      # Run again, it goes on where it stood.
+      - name: Upload to the release
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes ""
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false
 
   # Last, and only when every file above is up: what crates.io has once stays
   # there for good. What it has already is passed over, so this can be run again.
   crates:
     name: crates.io
-    needs: [cli, gui]
-    if: github.ref_type == 'tag'
+    needs: files
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       id-token: write # trusted publishing
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - name: Install Tauri system dependencies (Linux)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev
+        run: bash .github/linux.sh
       # All that is built is built here, before there is a key.
       - name: Pack and build
         run: bash .github/crates.sh check
@@ -184,7 +236,7 @@ jobs:
       - name: Ask crates.io for a key
         id: trusted
         if: vars.CRATES_IO_TRUSTED == 'true'
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.trusted.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}

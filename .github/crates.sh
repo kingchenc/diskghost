@@ -37,8 +37,8 @@ case ${1:-} in
     cargo package --list -p diskghost-core
     cargo package --list -p diskghost
     cargo package --list --manifest-path $app
-    cargo publish --dry-run --workspace
-    cargo publish --dry-run --manifest-path $app --config "$here"
+    cargo package --workspace
+    cargo package --manifest-path $app --config "$here"
     ;;
   publish)
     if [ "${2:-}" != "v$version" ]; then

@@ -21,6 +21,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::dupes::replace_with;
 use crate::snapshot::{get_varint, put_varint};
 
@@ -497,14 +499,39 @@ fn number_of(files: &mut File) -> Result<Vec<u8>> {
     Ok(number)
 }
 
+/// How much there was in `more`, and which `files` that belonged to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Beside {
+    files: String,
+    bytes: u64,
+}
+
+pub(crate) fn beside(dir: &Path) -> Result<Beside> {
+    // This one first, as `Memory::open` does it.
+    let more = there(std::fs::read(dir.join(MORE)))?.unwrap_or_default();
+    let number = match there(File::open(dir.join(FILES)))? {
+        Some(mut files) => number_of(&mut files)?,
+        None => Vec::new(),
+    };
+    Ok(Beside {
+        files: number.iter().map(|b| format!("{b:02x}")).collect(),
+        bytes: parts(&more, &number).1 as u64,
+    })
+}
+
 /// Whether the files of a drive that has so many can be read from `dir`, as far as
-/// that is seen from their beginning.
-pub(crate) fn look(dir: &Path, count: u64) -> Result<()> {
-    match there(File::open(dir.join(FILES)))? {
-        Some(mut files) => number_of(&mut files).map(|_| ()),
-        None if count == 0 => Ok(()),
-        None => Err(damaged()),
+/// that is seen from the beginning of `files`, and `more` has all it had `last`. More
+/// is right: a piece came to it, and the program was stopped before that was written
+/// down. So are other `files`: what was in `more` is worked into them.
+pub(crate) fn look(dir: &Path, count: u64, last: Option<&Beside>) -> Result<()> {
+    if count > 0 && !dir.join(FILES).try_exists()? {
+        return Err(damaged());
     }
+    let now = beside(dir)?;
+    if last.is_some_and(|last| last.files == now.files && last.bytes > now.bytes) {
+        return Err(damaged());
+    }
+    Ok(())
 }
 
 /// Whether anything is kept in `dir`, readable or not.

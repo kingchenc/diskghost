@@ -1,0 +1,20 @@
+# Tells of newer versions of the actions that the workflows use, in one request a month. The
+# finished programs in tool.sh it does not know.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  # The benchmark lies in a branch of its own.
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: benchmark
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

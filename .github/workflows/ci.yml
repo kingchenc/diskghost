@@ -8,20 +8,42 @@ on:
 permissions:
   contents: read
 
+# A new push to a request ends the run of the one before: nobody waits for that any
+# more. On main every commit is checked to its end.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The name git gives a first branch: where none is set, it asks for one at each checkout.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  # What is built for the tests is kept in the build cache: without debug information it is
+  # much smaller. release.yml sets the same, or it would not find that cache.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+# Build caches: only main saves one, and every run reads it. What a request saved no other
+# run could read, and it would push main's out of the store. Old ones go by caches.yml.
+
+# Each job has a limit, two times its slowest good run and more: without one a test that
+# hangs holds the machine for six hours.
 jobs:
   workspace:
     name: core+cli • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
@@ -36,10 +58,13 @@ jobs:
           DISKGHOST_TESTS_AS_ROOT: 1
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=DISKGHOST_TESTS_AS_ROOT
         run: |
-          sudo apt-get update
-          sudo apt-get install -y dosfstools exfatprogs ntfs-3g
+          bash .github/linux.sh dosfstools exfatprogs ntfs-3g
           cargo test -p diskghost-core --lib as_root
+      # Only that they do: what makes a program fast is left out here, it takes a minute.
       - name: Benches compile
+        env:
+          CARGO_PROFILE_BENCH_LTO: "off"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: 16
         run: cargo bench --workspace --no-run
       - name: Build (release)
         run: cargo build --workspace --release
@@ -56,29 +81,23 @@ jobs:
   gui:
     name: gui (tauri) • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       # Tauri needs GTK/WebKit dev headers only on Linux; Windows ships
       # WebView2 and macOS ships WKWebView, so no system deps there.
       - name: Install Tauri system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev
-      - uses: Swatinem/rust-cache@v2
+        run: bash .github/linux.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             gui/src-tauri -> target
             . -> target
@@ -100,24 +119,19 @@ jobs:
   lowest:
     name: lowest Rust • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Tauri system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev
-      - uses: Swatinem/rust-cache@v2
+        run: bash .github/linux.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             gui/src-tauri -> target
             . -> target
@@ -136,20 +150,16 @@ jobs:
   packages:
     name: packages (crates.io, dry run)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The newest Rust
+        run: rustup toolchain install stable --component clippy,rustfmt --no-self-update
       - name: Install Tauri system dependencies (Linux)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev
-      - uses: Swatinem/rust-cache@v2
+        run: bash .github/linux.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             gui/src-tauri -> target
             . -> target
@@ -159,13 +169,15 @@ jobs:
   deny:
     name: cargo-deny (supply chain)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories bans sources
-      # The app has a lock file of its own.
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories bans sources
-          manifest-path: gui/src-tauri/Cargo.toml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch cargo-deny
+        run: bash .github/tool.sh cargo-deny
+      # The app has a lock file of its own. The machine's Rust is enough: nothing is built.
+      - name: Check both lock files
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          cargo deny --all-features check advisories bans sources
+          cargo deny --all-features --manifest-path gui/src-tauri/Cargo.toml check advisories bans sources
