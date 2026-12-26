@@ -27,6 +27,7 @@ use rayon::prelude::*;
 
 use crate::ignore::Rules;
 use crate::names::Known;
+use crate::pages::Pages;
 use crate::walk::Batch;
 use crate::{FileEntry, Options, Progress};
 
@@ -139,6 +140,12 @@ fn records(letter: char) -> Option<u64> {
     // The length of a record in bytes, and of all of the table that is in use.
     let (record, table) = (data[6] & 0xFFFF_FFFF, data[7]);
     (done != 0 && got as usize >= 64 && record > 0).then(|| table / record)
+}
+
+/// The same for the drive that `path` lies on.
+#[cfg(test)]
+pub(crate) fn records_of(path: &Path) -> Option<u64> {
+    drive_letter(path).and_then(records)
 }
 
 /// The volume itself, which only an administrator can open. It stays usable.
@@ -516,8 +523,8 @@ fn read_tags(volumes: &[File], cluster: u64, mut records: Vec<&mut Rec>) -> std:
         .try_for_each(|(i, group)| {
             let first = place(group[0]);
             let last = place(group[group.len() - 1]);
-            let mut buf = Aligned::new(((last - first + 1) * cluster) as usize);
-            let buf = buf.as_mut();
+            let mut buf = Pages::new(((last - first + 1) * cluster) as usize);
+            let buf = &mut *buf;
             let got = read_at(&volumes[i % volumes.len()], buf, first * cluster)?;
             for r in group {
                 let at = ((place(r) - first) * cluster) as usize;
@@ -559,24 +566,6 @@ impl Trace {
     }
 }
 
-/// A zeroed, page-aligned buffer (volume reads must be sector-aligned).
-struct Aligned {
-    buf: Vec<u8>,
-    start: usize,
-    len: usize,
-}
-
-impl Aligned {
-    fn new(len: usize) -> Aligned {
-        let buf = vec![0u8; len + 4096];
-        let start = buf.as_ptr().align_offset(4096);
-        Aligned { buf, start, len }
-    }
-    fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[self.start..self.start + self.len]
-    }
-}
-
 /// Volume handles read from in parallel: synchronous reads on one handle are
 /// served one after another, so each reader thread gets its own.
 const HANDLES: usize = 4;
@@ -596,14 +585,14 @@ fn read_table(
     let volume = open()?;
     trace.mark("open volume");
 
-    let mut boot = Aligned::new(4096);
-    volume.seek_read(boot.as_mut(), 0)?;
-    let g = geometry(boot.as_mut())?;
+    let mut boot = Pages::new(4096);
+    volume.seek_read(&mut boot, 0)?;
+    let g = geometry(&boot)?;
 
     // Record 0 describes the MFT itself: where its pieces are on the volume.
-    let mut first_buf = Aligned::new(g.record.max(g.cluster).max(4096) as usize);
-    volume.seek_read(first_buf.as_mut(), g.mft_lcn * g.cluster)?;
-    let first = &mut first_buf.as_mut()[..g.record as usize];
+    let mut first_buf = Pages::new(g.record.max(g.cluster).max(4096) as usize);
+    volume.seek_read(&mut first_buf, g.mft_lcn * g.cluster)?;
+    let first = &mut first_buf[..g.record as usize];
     if !fixup(first) {
         return Err(MftError::NotNtfs("unreadable $MFT record"));
     }
@@ -658,8 +647,8 @@ fn read_table(
             let volume = &handles[c % HANDLES];
             // Whole clusters (the table may end mid-cluster).
             let len = n.div_ceil(g.cluster) * g.cluster;
-            let mut buf = Aligned::new(len as usize);
-            let buf = buf.as_mut();
+            let mut buf = Pages::new(len as usize);
+            let buf = &mut *buf;
             let got = read_at(volume, buf, off)?.min(n as usize);
             let mut out = Vec::with_capacity(got / record);
             for (i, rec) in buf[..got].chunks_exact_mut(record).enumerate() {

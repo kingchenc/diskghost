@@ -46,6 +46,7 @@ mod mounts;
 mod names;
 mod original;
 mod owner;
+mod pages;
 mod plan;
 mod preview;
 mod snapshot;

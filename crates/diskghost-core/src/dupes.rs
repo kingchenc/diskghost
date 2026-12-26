@@ -36,6 +36,7 @@ use crate::disk::with_threads;
 use crate::ignore::{LeftOut, Rules};
 use crate::memory::{Hash, Past};
 use crate::names::{numbered, Id};
+use crate::pages::Pages;
 use crate::snapshot::{get_varint, put_varint};
 use crate::walk::walk;
 use crate::{phase, DupGroup, Options, Progress, Why};
@@ -98,7 +99,7 @@ fn first_read(size: u64) -> u64 {
 struct Buffers {
     /// How large each is.
     piece: usize,
-    free: Mutex<Vec<Vec<u8>>>,
+    free: Mutex<Vec<Pages>>,
     /// For how many files more there are several threads each.
     by_threads: Mutex<usize>,
 }
@@ -138,7 +139,7 @@ impl Buffers {
         let mut all = self.free.lock().unwrap_or_else(|e| e.into_inner());
         let free = all.pop();
         drop(all);
-        let mut buffer = free.unwrap_or_else(|| vec![0u8; self.piece]);
+        let mut buffer = free.unwrap_or_else(|| Pages::new(self.piece));
         let done = job(&mut buffer);
         let mut all = self.free.lock().unwrap_or_else(|e| e.into_inner());
         all.push(buffer);
@@ -766,7 +767,7 @@ fn full_hash(f: &mut std::fs::File, piece: &mut [u8], progress: &Progress) -> Op
 /// [`full_hash`] by several threads: one reads on while the others hash.
 fn hash_by_threads(f: &mut std::fs::File, progress: &Progress) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    let (mut now, mut next) = (vec![0u8; PIECE_BY_THREADS], vec![0u8; PIECE_BY_THREADS]);
+    let (mut now, mut next) = (Pages::new(PIECE_BY_THREADS), Pages::new(PIECE_BY_THREADS));
     let mut n = fill(f, &mut now)?;
     while n > 0 {
         if progress.cancelled() {

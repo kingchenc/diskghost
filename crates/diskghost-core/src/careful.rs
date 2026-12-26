@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::pages::Pages;
 use crate::Progress;
 
 /// Why a file was left as it was.
@@ -470,7 +471,7 @@ fn hash_of(file: &mut File, facts: &Facts, progress: &Progress) -> Result<[u8; 3
         return Err(Why::Changed);
     }
     let mut hash = blake3::Hasher::new();
-    let mut piece = vec![0u8; 4 << 20];
+    let mut piece = Pages::new(4 << 20);
     loop {
         match file.read(&mut piece) {
             Ok(0) => break,
@@ -501,7 +502,7 @@ fn equal(kept: &mut File, copy: &mut File, length: u64) -> Result<bool, Why> {
     // Pieces so big that the head of a hard disk is not sent to and fro.
     const PIECE: usize = 4 << 20;
     let piece = PIECE.min(usize::try_from(length).unwrap_or(PIECE)).max(1);
-    let (mut x, mut y) = (vec![0u8; piece], vec![0u8; piece]);
+    let (mut x, mut y) = (Pages::new(piece), Pages::new(piece));
     let mut left = length;
     while left > 0 {
         let n = piece.min(usize::try_from(left).unwrap_or(piece));
