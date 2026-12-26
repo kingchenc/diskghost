@@ -127,26 +127,25 @@ struct Part {
 #[derive(Clone, Copy)]
 struct Counted {
     apparent: u64,
-    /// In KB, which allocations are rounded to; of 4 TB and more nothing is known.
+    /// The allocation in KB, which it is rounded to. [`Counted::LARGE`]: 4 TB or more, and
+    /// how much stands in [`Seen::large`].
     kilobytes: u32,
     /// The part it was counted in, and whether the figures are sure (the lowest bit).
     part: u32,
 }
 
 impl Counted {
+    const LARGE: u32 = u32::MAX;
+
     fn new(item: &Item, part: u32) -> Counted {
         Counted {
             apparent: item.apparent,
-            kilobytes: u32::try_from(item.allocated / 1024).unwrap_or(u32::MAX),
+            kilobytes: u32::try_from(item.allocated / 1024).unwrap_or(Self::LARGE),
             part: part << 1 | u32::from(item.sure),
         }
     }
     fn sure(self) -> bool {
         self.part & 1 != 0
-    }
-    fn differs(self, from: Counted) -> bool {
-        let known = self.kilobytes.max(from.kilobytes) < u32::MAX;
-        known && (self.kilobytes, self.apparent) != (from.kilobytes, from.apparent)
     }
 }
 
@@ -161,6 +160,8 @@ struct Mend {
 /// rarely wait for each other.
 struct Seen {
     pieces: Vec<Mutex<HashMap<Id, Counted>>>,
+    /// The allocation of the few files that are too large for a [`Counted`].
+    large: Mutex<HashMap<Id, u64>>,
     shared: AtomicU64,
     mends: Mutex<Vec<Mend>>,
 }
@@ -169,10 +170,21 @@ impl Seen {
     fn new() -> Self {
         Self {
             pieces: (0..64).map(|_| Mutex::default()).collect(),
+            large: Mutex::default(),
             shared: AtomicU64::new(0),
             mends: Mutex::default(),
         }
     }
+
+    /// The allocation and the length that were counted of file `id`.
+    fn figures(&self, id: Id, of: Counted) -> (u64, u64) {
+        let allocated = match of.kilobytes {
+            Counted::LARGE => lock(&self.large).get(&id).copied().unwrap_or_default(),
+            kilobytes => u64::from(kilobytes) * 1024,
+        };
+        (allocated, of.apparent)
+    }
+
     /// Whether the file is counted here: its first name. Where another name says
     /// something else of it than was counted, the file itself is asked.
     fn first(&self, item: &Item, part: u32) -> bool {
@@ -180,9 +192,12 @@ impl Seen {
             return true;
         };
         let piece = &self.pieces[(id.1 % self.pieces.len() as u64) as usize];
-        let new = Counted::new(item, part);
         let was = match lock(piece).entry(id) {
             Entry::Vacant(v) => {
+                let new = Counted::new(item, part);
+                if new.kilobytes == Counted::LARGE {
+                    lock(&self.large).insert(id, item.allocated);
+                }
                 v.insert(new);
                 return true;
             }
@@ -191,35 +206,26 @@ impl Seen {
         if was.part >> 1 != part {
             self.shared.fetch_add(1, Relaxed);
         }
-        if was.sure() || !was.differs(new) {
+        let mut now = (item.allocated, item.apparent);
+        if was.sure() || self.figures(id, was) == now {
             return false;
         }
-        let now = if new.sure() {
-            new
-        } else {
+        if !item.sure {
             let Some((apparent, allocated)) = ask(&item.path) else {
                 return false;
             };
-            let kilobytes = u32::try_from(allocated / 1024).unwrap_or(u32::MAX);
-            Counted {
-                apparent,
-                kilobytes,
-                ..new
-            }
-        };
+            now = (allocated, apparent);
+        }
         // Another thread may have been here meanwhile.
         if let Some(counted) = lock(piece).get_mut(&id).filter(|c| !c.sure()) {
-            if counted.differs(now) {
-                lock(&self.mends).push(Mend {
-                    part: counted.part >> 1,
-                    allocated: (i64::from(now.kilobytes) - i64::from(counted.kilobytes)) * 1024,
-                    apparent: now.apparent as i64 - counted.apparent as i64,
-                });
-            }
-            *counted = Counted {
-                part: counted.part | 1,
-                ..now
-            };
+            let was = self.figures(id, *counted);
+            lock(&self.mends).push(Mend {
+                part: counted.part >> 1,
+                allocated: now.0 as i64 - was.0 as i64,
+                apparent: now.1 as i64 - was.1 as i64,
+            });
+            // What it is now is in the sums, and nobody asks for it again.
+            counted.part |= 1;
         }
         false
     }
@@ -775,6 +781,58 @@ mod tests {
         assert!(!apart.shared);
         assert_eq!((apart.paths[0].files, apart.paths[0].length), (1, 100_000));
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Every size alike, also of 4 TB and more, which are kept apart: the first name says
+    /// one thing, the second what is so.
+    #[test]
+    fn a_file_of_any_size_is_put_right() {
+        const KB: u64 = 1024;
+        const TB: u64 = 1 << 40;
+        let edge = u64::from(u32::MAX) * KB;
+        let sizes = [
+            0,
+            10 * KB,
+            3 * TB,
+            edge - KB,
+            edge,
+            edge + KB,
+            5 * TB,
+            9 * TB,
+        ];
+        for (n, (first, then)) in sizes
+            .iter()
+            .flat_map(|a| sizes.iter().map(move |b| (*a, *b)))
+            .enumerate()
+        {
+            let seen = Seen::new();
+            let item = |allocated: u64, sure: bool| Item {
+                path: PathBuf::from("no such file"),
+                kind: ItemKind::File,
+                length: allocated + 7,
+                apparent: allocated + 7,
+                allocated,
+                sure,
+                id: Some((1, n as u64)),
+            };
+            assert!(seen.first(&item(first, false), 3));
+            // One that is not sure either, and cannot be asked, changes nothing.
+            assert!(!seen.first(&item(then, false), 3));
+            assert!(lock(&seen.mends).is_empty());
+            assert!(!seen.first(&item(then, true), 4));
+            // What is sure is not asked for again.
+            assert!(!seen.first(&item(first, true), 4));
+            let mends = lock(&seen.mends);
+            let sum = |of: fn(&Mend) -> i64| mends.iter().map(of).sum::<i64>();
+            let want = then as i64 - first as i64;
+            assert_eq!(
+                (sum(|m| m.allocated), sum(|m| m.apparent)),
+                (want, want),
+                "{first} then {then}"
+            );
+            assert_eq!(mends.len(), usize::from(first != then));
+            assert!(mends.iter().all(|m| m.part == 3), "where it was counted");
+        }
     }
 
     /// All times of the file, by this name of it, far back: then its listing is believed.
