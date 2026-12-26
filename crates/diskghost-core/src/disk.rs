@@ -204,7 +204,9 @@ mod sysfs {
             .iter()
             .any(|p| name.starts_with(p))
             || model.to_lowercase().contains("virtual")
-            || model.starts_with("QEMU");
+            || ["QEMU", "VBOX"]
+                .iter()
+                .any(|maker| model.starts_with(maker));
         match std::fs::read_to_string(disk.join("queue/rotational")) {
             Ok(said) if said.trim() == "0" => Some(false),
             Ok(said) if said.trim() == "1" && !virtual_disk => Some(true),
@@ -384,6 +386,11 @@ mod tests {
             ("device/model", "Virtual Disk\n"),
         ];
         device("sdd", "8:48", "", &lent);
+        let vbox = [
+            ("queue/rotational", "1\n"),
+            ("device/model", "VBOX HARDDISK   \n"),
+        ];
+        device("sde", "8:64", "", &vbox);
         made_of("dm-0", "252:0", &["sda1"]);
         made_of("dm-1", "252:1", &["nvme0n1p2"]);
         made_of("dm-2", "252:2", &["dm-0"]);
@@ -396,6 +403,7 @@ mod tests {
             ("259:2", Some(false)),
             ("253:0", None),
             ("8:48", None),
+            ("8:64", None),
             ("252:0", Some(true)),
             ("252:1", Some(false)),
             ("252:2", Some(true)),
