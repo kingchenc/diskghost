@@ -5,7 +5,7 @@
 //! itself is not touched: where its server is gone, a look at it hangs, and no
 //! cancel reaches a program that hangs in the system.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,12 @@ pub enum Reason {
     FirstUse,
     /// A network drive that shows the same folders inside each other for ever.
     Loop,
+    /// The same folder is measured at another place below the root: the data
+    /// volume of a Mac shows its folders there and in `/`.
+    ShownElsewhere,
+    /// Copies a clean-up plan put aside wait in it, and the walk was to leave
+    /// those out.
+    Held,
 }
 
 impl std::fmt::Display for Reason {
@@ -35,6 +41,8 @@ impl std::fmt::Display for Reason {
             Reason::OtherFileSystem => "on another file system",
             Reason::FirstUse => "mounted when first used",
             Reason::Loop => "the same folders over and over",
+            Reason::ShownElsewhere => "measured where it is shown first",
+            Reason::Held => "a clean-up plan's holding folder",
         })
     }
 }
@@ -77,13 +85,19 @@ pub(crate) struct Bounds {
     root_on_network: bool,
     /// The devices the walk is to stay on; empty: any.
     devices: Vec<u64>,
+    /// Folders the walk meets at another place too, spelled as `network` is.
+    again: HashSet<PathBuf>,
+    firmlinks: Firmlinks,
 }
 
 impl Bounds {
     /// `real`: the root's own path.
     pub(crate) fn new(root: &Path, real: &Path, opts: &Options) -> Bounds {
         let (network, root_on_network) = system::network(root, real, opts.follow_symlinks);
+        let firmlinks = Firmlinks::of_this_machine();
         Bounds {
+            again: firmlinks.met_again(root, real, opts.follow_symlinks),
+            firmlinks,
             network,
             enter: opts.network || root_on_network,
             root_on_network,
@@ -106,6 +120,8 @@ impl Bounds {
             enter,
             root_on_network: false,
             devices: Vec::new(),
+            again: HashSet::new(),
+            firmlinks: Firmlinks::default(),
         }
     }
 
@@ -144,8 +160,12 @@ impl Bounds {
         on_network: bool,
         device: impl FnOnce() -> Option<u64>,
     ) -> Option<Reason> {
+        let at = real.map_or(path, |r| r);
         if on_network && !self.enter {
-            return Some(self.why(real.map_or(path, |r| r)));
+            return Some(self.why(at));
+        }
+        if self.again.contains(at) {
+            return Some(Reason::ShownElsewhere);
         }
         if self.other_device(device) {
             return Some(Reason::OtherFileSystem);
@@ -163,7 +183,7 @@ impl Bounds {
     pub(crate) fn follow(&self, link: &Path) -> Leads {
         let stop = |at: &Path| !self.enter && self.is_network(at);
         let to = match system::target(link, stop, self.enter) {
-            Target::At(to) => to,
+            Target::At(to) => self.firmlinks.as_shown(to),
             Target::Network { folder, at } => {
                 let why = self.why(&at);
                 return Leads::Network { folder, why };
@@ -173,6 +193,85 @@ impl Bounds {
             Ok(meta) => Leads::To(to, meta),
             Err(_) => Leads::Nowhere,
         }
+    }
+}
+
+/// A Mac's start volume is two, shown as one: `/Users` and others are doors
+/// (firmlinks) into the data volume, which is mounted at `/System/Volumes/Data`
+/// too. So all that is behind them can be met twice.
+#[derive(Default)]
+struct Firmlinks(Vec<Firmlink>);
+
+struct Firmlink {
+    /// `/Users`
+    shown: PathBuf,
+    /// `/System/Volumes/Data/Users`
+    data: PathBuf,
+}
+
+impl Firmlinks {
+    #[cfg(not(target_os = "macos"))]
+    fn of_this_machine() -> Firmlinks {
+        Firmlinks::default()
+    }
+
+    /// What the system lists, and what lies on top of the data volume; each only
+    /// where both ways lead to one folder.
+    #[cfg(target_os = "macos")]
+    fn of_this_machine() -> Firmlinks {
+        use std::os::unix::fs::MetadataExt;
+        let data = Path::new("/System/Volumes/Data");
+        let list = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
+        let mut all = Firmlinks::listed(&list, data);
+        for e in std::fs::read_dir(data).into_iter().flatten().flatten() {
+            all.push(Path::new("/").join(e.file_name()), e.path());
+        }
+        let folder = |p: &Path| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            m.is_dir().then(|| (m.dev(), m.ino()))
+        };
+        all.0
+            .retain(|f| folder(&f.shown).is_some_and(|id| folder(&f.data) == Some(id)));
+        all
+    }
+
+    /// The system's own list: a line for each, the path it is shown at, a tab, the
+    /// path on the data volume.
+    #[cfg(any(target_os = "macos", all(unix, test)))]
+    fn listed(list: &str, data: &Path) -> Firmlinks {
+        let mut all = Firmlinks::default();
+        for (shown, at) in list.lines().filter_map(|l| l.split_once('\t')) {
+            all.push(PathBuf::from(shown), data.join(at.trim_start_matches('/')));
+        }
+        all
+    }
+
+    #[cfg(any(target_os = "macos", all(unix, test)))]
+    fn push(&mut self, shown: PathBuf, data: PathBuf) {
+        if self.0.iter().all(|f| f.data != data) {
+            self.0.push(Firmlink { shown, data });
+        }
+    }
+
+    /// The folders of the data volume that a walk of `root` meets where they are
+    /// shown too. Without that second place below the root they are read here.
+    fn met_again(&self, root: &Path, real: &Path, follow: bool) -> HashSet<PathBuf> {
+        let both = |f: &&Firmlink| f.shown.starts_with(real) && f.data != real;
+        let spelled = |f: &Firmlink| {
+            let below = f.data.strip_prefix(real).ok()?;
+            Some(if follow {
+                f.data.clone()
+            } else {
+                root.join(below)
+            })
+        };
+        self.0.iter().filter(both).filter_map(spelled).collect()
+    }
+
+    /// A path into the data volume, as it is shown.
+    fn as_shown(&self, at: PathBuf) -> PathBuf {
+        let way = |f: &Firmlink| Some(f.shown.join(at.strip_prefix(&f.data).ok()?));
+        self.0.iter().find_map(way).unwrap_or(at)
     }
 }
 
@@ -300,7 +399,7 @@ mod system {
 }
 
 #[cfg(windows)]
-pub(crate) use system::device_at;
+pub(crate) use system::{device_at, on_network};
 #[cfg(windows)]
 mod system {
     use super::{Reason, Target};
@@ -311,7 +410,7 @@ mod system {
 
     /// Whether `path` names another machine: `\\server\share`, or a letter that
     /// stands for one.
-    pub(super) fn on_network(path: &Path) -> bool {
+    pub(crate) fn on_network(path: &Path) -> bool {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetDriveTypeW(root: *const u16) -> u32;
@@ -480,6 +579,49 @@ mod tests {
             std::fs::remove_dir(d.join(link)).unwrap();
         }
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_shows_its_data_volume_twice() {
+        let data = Path::new("/System/Volumes/Data");
+        let list =
+            "/Users\tUsers\n/usr/local\tusr/local\n/System/Library/Caches\tSystem/Library/Caches\n";
+        let links = Firmlinks::listed(list, data);
+        let again = |root: &str, real: &str, follow| {
+            let set = links.met_again(Path::new(root), Path::new(real), follow);
+            let mut all: Vec<_> = set
+                .iter()
+                .map(|p| p.to_str().unwrap().to_string())
+                .collect();
+            all.sort();
+            all
+        };
+        let (users, local, caches) = (
+            "/System/Volumes/Data/Users",
+            "/System/Volumes/Data/usr/local",
+            "/System/Volumes/Data/System/Library/Caches",
+        );
+        assert_eq!(again("/", "/", false), [caches, users, local]);
+        assert_eq!(again("/", "/", true), [caches, users, local]);
+        // Here only the caches come at two places.
+        assert_eq!(again("/System", "/System", false), [caches]);
+        // Named by a link: spelled as the walk meets them, or by their own paths.
+        assert_eq!(
+            again("/sys", "/System", false),
+            ["/sys/Volumes/Data/System/Library/Caches"]
+        );
+        assert_eq!(again("/sys", "/System", true), [caches]);
+        for one_place in ["/Users", "/System/Volumes/Data", users] {
+            assert_eq!(again(one_place, one_place, false), [""; 0], "{one_place}");
+        }
+        for (at, shown) in [
+            ("/System/Volumes/Data/Users/me/x", "/Users/me/x"),
+            ("/System/Volumes/Data/Users2", "/System/Volumes/Data/Users2"),
+            ("/tmp/x", "/tmp/x"),
+        ] {
+            assert_eq!(links.as_shown(at.into()), Path::new(shown));
+        }
     }
 
     #[test]

@@ -29,7 +29,8 @@
 
   // The folders a scan left out by intent: how many, and the first ones named.
   function notEnteredText(all, shown = 4) {
-    const paths = (all || []).map((n) => n.path);
+    const left = (all || []).filter((n) => n.reason !== "shown_elsewhere");
+    const paths = left.map((n) => n.path);
     const more = paths.length > shown ? ", …" : "";
     return { count: paths.length, paths: paths.slice(0, shown).join(", ") + more };
   }

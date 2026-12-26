@@ -19,8 +19,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 
 use crate::bounds::{Bounds, Leads, NotEntered, Reason};
+use crate::ignore::{LeftOut, Rules};
 use crate::names::Known;
-use crate::{build_globset, is_excluded, FileEntry, Options, Progress};
+use crate::{FileEntry, Options, Progress};
 use system::{Found, Kind, Volume};
 
 /// What one directory contains.
@@ -45,6 +46,8 @@ pub(crate) struct Batch {
     /// What was not entered by intent: folders that are in `subdirs` too, and
     /// links (then in `others`) of which only their target could say more.
     pub(crate) not_entered: Vec<NotEntered>,
+    /// What the user's ignore list left out: it is in none of the others.
+    pub(crate) ignored: Option<LeftOut>,
     /// Entries (or this directory itself) that could not be read.
     pub(crate) skipped: u64,
 }
@@ -57,6 +60,21 @@ pub(crate) fn default_threads() -> usize {
 }
 
 impl Batch {
+    /// `folder` is there and not entered.
+    pub(crate) fn leave_out(&mut self, folder: PathBuf, reason: Reason) {
+        self.subdirs.push(folder.clone());
+        self.not_entered.push(NotEntered {
+            path: folder,
+            reason,
+        });
+    }
+
+    /// `path` is on the user's ignore list.
+    pub(crate) fn ignore(&mut self, path: PathBuf, folder: bool) {
+        let one = LeftOut::one(path, folder);
+        self.ignored = LeftOut::and(self.ignored.take(), Some(one));
+    }
+
     pub(crate) fn new(dir: PathBuf) -> Batch {
         Batch {
             dir,
@@ -67,6 +85,7 @@ impl Batch {
             links: Vec::new(),
             others: Vec::new(),
             not_entered: Vec::new(),
+            ignored: None,
             skipped: 0,
         }
     }
@@ -84,7 +103,8 @@ struct Dir {
 
 struct Ctx<'a> {
     root: &'a Path,
-    glob: globset::GlobSet,
+    rules: Rules,
+    hide_held: bool,
     max_depth: Option<usize>,
     bounds: &'a Bounds,
     progress: &'a Progress,
@@ -139,6 +159,12 @@ pub(crate) fn walk_dyn(
     progress: &Progress,
     sink: &mut dyn FnMut(Batch),
 ) -> (Engine, Option<String>) {
+    if !opts.ignore.is_empty() && Rules::new(root, opts).root_ignored() {
+        let mut b = Batch::new(root.to_path_buf());
+        b.ignore(root.to_path_buf(), true);
+        sink(b);
+        return (Engine::Walk, None);
+    }
     // Why the MFT was asked for but not used.
     let mut fallback = None;
     if opts.mft {
@@ -175,7 +201,8 @@ fn walk_in(
     let (tx, rx) = mpsc::channel();
     let ctx = Ctx {
         root,
-        glob: build_globset(&opts.exclude),
+        rules: Rules::new(root, opts),
+        hide_held: opts.hide_held,
         max_depth: opts.max_depth,
         bounds,
         progress,
@@ -212,6 +239,11 @@ fn walk_in(
             sink(batch);
         }
     });
+}
+
+/// Whether `folder` has the name of a holding folder.
+pub(crate) fn is_held(folder: &Path) -> bool {
+    folder.file_name().is_some_and(|n| n == crate::HELD_DIR)
 }
 
 /// How a tree was read.
@@ -265,7 +297,7 @@ fn list(
             continue;
         };
         let path = entry.path();
-        if !ctx.glob.is_empty() && is_excluded(&ctx.glob, ctx.root, &path) {
+        if ctx.rules.excluded(&path) {
             continue;
         }
         let Some(kind) = entry.kind() else {
@@ -276,6 +308,10 @@ fn list(
             .real
             .as_ref()
             .and_then(|d| Some(d.join(path.file_name()?)));
+        if matches!(kind, Kind::Dir | Kind::File) && ctx.rules.ignored(&path, real.as_deref()) {
+            b.ignore(path, kind == Kind::Dir);
+            continue;
+        }
         let measured = match kind {
             Kind::Link => {
                 // Only where links are followed is there an own path to go by.
@@ -290,6 +326,10 @@ fn list(
                     }
                     Leads::Network { folder, why } => (folder, Some(why)),
                     Leads::To(to, meta) => {
+                        if ctx.rules.ignored(&path, Some(&to)) || ctx.rules.within_ignored(&to) {
+                            b.ignore(path, meta.is_dir());
+                            continue;
+                        }
                         if ctx.bounds.other_device(|| system::device(&meta, &to)) {
                             (meta.is_dir(), Some(Reason::OtherFileSystem))
                         } else if meta.is_file() {
@@ -335,6 +375,10 @@ fn list(
                     continue;
                 }
                 system::measure_target(&link)
+            }
+            Kind::Dir if ctx.hide_held && is_held(&path) => {
+                b.leave_out(path, Reason::Held);
+                continue;
             }
             Kind::Dir => {
                 let at = real.as_ref().unwrap_or(&path);
@@ -830,6 +874,51 @@ mod tests {
         assert!(walk(false).0.contains(&"shm".to_string()));
     }
 
+    /// `/Users` and `/System/Volumes/Data/Users` are one folder there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_is_walked_once() {
+        use std::os::unix::fs::MetadataExt;
+        let root = Path::new("/");
+        for follow_symlinks in [false, true] {
+            let opts = Options {
+                max_depth: Some(5),
+                follow_symlinks,
+                ..Options::default()
+            };
+            let (dirs, left_out) = walked(root, &opts, &Bounds::new(root, root, &opts));
+            let has = |d: &str| dirs.iter().any(|x| x == d);
+            assert!(has("Users") && has("System/Volumes/Data"));
+            assert!(!has("System/Volumes/Data/Users"));
+            assert!(left_out.contains(&NotEntered {
+                path: "/System/Volumes/Data/Users".into(),
+                reason: Reason::ShownElsewhere
+            }));
+            // Nothing of that volume twice, by the file numbers.
+            let data = std::fs::metadata("/System/Volumes/Data").unwrap().dev();
+            let mut seen = std::collections::HashMap::new();
+            for d in &dirs {
+                let Ok(m) = std::fs::metadata(root.join(d)) else {
+                    continue;
+                };
+                if m.dev() == data {
+                    if let Some(other) = seen.insert(m.ino(), d) {
+                        panic!("{other} and {d} are one folder");
+                    }
+                }
+            }
+            assert!(seen.len() > 100, "{} folders", seen.len());
+        }
+        // Where the walk begins inside, there is only the one way.
+        let data = Path::new("/System/Volumes/Data");
+        let opts = Options {
+            max_depth: Some(2),
+            ..Options::default()
+        };
+        let (dirs, _) = walked(data, &opts, &Bounds::new(data, data, &opts));
+        assert!(dirs.iter().any(|d| d == "Users"));
+    }
+
     #[test]
     fn cancel_is_asked_at_every_entry() {
         let d = tmpdir("cancel");
@@ -840,7 +929,8 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let ctx = Ctx {
             root: &d,
-            glob: build_globset(&[]),
+            rules: Rules::new(&d, &Options::default()),
+            hide_held: false,
             max_depth: None,
             bounds: &bounds,
             progress: &progress,

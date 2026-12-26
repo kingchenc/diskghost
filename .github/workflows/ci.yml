@@ -28,10 +28,30 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # What only an administrator can test: overlays, a drive that is full, files of
+      # another user, and FAT, exFAT and NTFS as a program has it.
+      - name: Test as root (Linux)
+        if: runner.os == 'Linux'
+        env:
+          DISKGHOST_TESTS_AS_ROOT: 1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=DISKGHOST_TESTS_AS_ROOT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dosfstools exfatprogs ntfs-3g
+          cargo test -p diskghost-core --lib as_root
       - name: Benches compile
         run: cargo bench --workspace --no-run
       - name: Build (release)
         run: cargo build --workspace --release
+      # A Mac shows its data volume at two places: a scan of the whole disk that
+      # goes both ways has about twice of what is there.
+      - name: Scan the whole disk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ./target/release/diskghost scan / --json --top 5 > scan.json
+          used=$(df -k / /System/Volumes/Data | awk 'NR > 1 { kb += $3 } END { print kb * 1024 }')
+          jq --argjson used "$used" '{total_size, $used, total_files, skipped, not_entered}' scan.json
+          jq -e --argjson used "$used" '.total_size > $used / 2 and .total_size < $used * 1.5' scan.json
 
   gui:
     name: gui (tauri) • ${{ matrix.os }}

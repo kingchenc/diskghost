@@ -633,6 +633,8 @@ async function runJob(j) {
     } else {
       const found = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
       j.groups = found.groups;
+      // The time each copy had, for the look at it before it goes.
+      j.times = new Map(found.groups.flatMap((g) => g.files.map((f, i) => [f, g.modified[i]])));
       j.notEntered = found.not_entered;
       j.elapsedMs = performance.now() - j.startedAt;
       j.keep = new Map();
@@ -1747,8 +1749,10 @@ async function reclaimShown(j, dryRun) {
   ].filter(Boolean);
   if (!dryRun && !(await ask(t("reclaimConfirm")(label, count), warn, t("ok"), action !== "trash" || touchesProt))) return;
   status(dryRun ? `${t("dryRun")}…` : t("deleting"));
+  const asFound = (path) => ({ path, modified: j.times.get(path) });
+  const asked = reclaimJobs.map(({ keep, remove, size }) => ({ root: j.root, keep: asFound(keep), remove: remove.map(asFound), size }));
   try {
-    const rep = await invoke("reclaim_dupes", { jobs: reclaimJobs.map(({ keep, remove, size }) => ({ keep, remove, size })), action, dryRun });
+    const rep = await invoke("reclaim_dupes", { jobs: asked, action, dryRun });
     const where = action === "trash" ? ` ${t("toTrashNote")}` : "";
     status(`${rep.dry_run ? "DRY-RUN" : "OK"}: ${num(rep.removed)} ${t("files")}, ${human(rep.reclaimed)} ${t("reclaimable")}${rep.dry_run ? "" : where}` +
       (rep.errors.length ? `, ${rep.errors.length} ${t("errors")}: ${rep.errors[0]}` : ""), rep.errors.length > 0);

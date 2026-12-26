@@ -43,6 +43,9 @@ test("a folder left out by intent is no depth cut, and is named", () => {
   assert.equal(lib.cutByDepth({ root: "/", complete: false }), true);
   assert.deepEqual(lib.notEnteredText(undefined), { count: 0, paths: "" });
   assert.deepEqual(lib.notEnteredText([nas]), { count: 1, paths: "/mnt/nas" });
+  // Measured, only at another place: nothing the user has to know.
+  const data = { path: "/System/Volumes/Data/Users", reason: "shown_elsewhere" };
+  assert.deepEqual(lib.notEnteredText([data, nas]), { count: 1, paths: "/mnt/nas" });
   const many = ["/a", "/b", "/c"].map((path) => ({ path, reason: "network" }));
   assert.deepEqual(lib.notEnteredText(many, 2), { count: 3, paths: "/a, /b, …" });
 });
@@ -268,9 +271,9 @@ test("isUnder respects separators and Windows case rules", () => {
 
 test("isProtectedPath tells program and game files from the user's own", () => {
   // By folder (any depth, any case) ...
-  assert.ok(lib.isProtectedPath("G:\\Steam\\steamapps\\common\\Patron\\Data\\Maps\\Map_16\\Forest.bmp"));
+  assert.ok(lib.isProtectedPath("D:\\Games\\steamapps\\common\\Some Game\\Data\\Maps\\Forest.bmp"));
   assert.ok(lib.isProtectedPath("C:\\Program Files\\App\\readme.txt"));
-  assert.ok(lib.isProtectedPath("G:\\Epic Games\\Games\\GTAV\\x64\\metadata.dat"));
+  assert.ok(lib.isProtectedPath("D:\\Epic Games\\Games\\Some Game\\x64\\metadata.dat"));
   assert.ok(lib.isProtectedPath("/home/me/proj/node_modules/a/index.js"));
   // ... or by file type, wherever it sits.
   assert.ok(lib.isProtectedPath("D:\\Downloads\\setup\\libcef.DLL"));
@@ -282,7 +285,7 @@ test("isProtectedPath tells program and game files from the user's own", () => {
 });
 
 test("folderSets groups duplicates by the folders their copies are in", () => {
-  const a = "G:\\Halo\\Sound\\SFX", b = "G:\\Halo\\subgames\\CampaignS1\\Sound\\SFX";
+  const a = "D:\\Some Game\\Sound\\SFX", b = "D:\\Some Game\\Spare\\Sound\\SFX";
   const sets = lib.folderSets([
     { files: [`${a}\\x.pck`, `${b}\\x.pck`], wasted: 100 },
     { files: [`${b}\\y.pck`, `${a}\\y.pck`], wasted: 50 },

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use diskghost_core::{
     diff, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport, DirSize,
     DupGroup, FileStats, HashCache, NotEntered, Options, Progress, ReclaimAction, ReclaimReport,
-    RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
+    RemoveMode, RemoveReport, ScanReport, ScanTree, Seen, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -602,12 +602,31 @@ fn forget_paths(app: &tauri::AppHandle, paths: &[PathBuf]) {
     }
 }
 
-/// One reclaim job: keep `keep`, act on each path in `remove` (all `size` bytes).
+/// One reclaim job: keep `keep`, act on each file in `remove` (all `size` bytes),
+/// all found below `root`.
 #[derive(Deserialize)]
 struct ReclaimJob {
-    keep: String,
-    remove: Vec<String>,
+    root: String,
+    keep: FoundFile,
+    remove: Vec<FoundFile>,
     size: u64,
+}
+
+/// A file as the search found it, with its time as it wrote it.
+#[derive(Deserialize)]
+struct FoundFile {
+    path: String,
+    modified: Option<String>,
+}
+
+impl FoundFile {
+    fn seen(&self) -> Seen {
+        let modified = self.modified.as_ref().and_then(|m| m.parse().ok());
+        Seen {
+            path: PathBuf::from(&self.path),
+            modified: modified.filter(|m| *m != 0),
+        }
+    }
 }
 
 /// Reclaim space across many duplicate groups. `action` is delete/trash/hardlink.
@@ -629,19 +648,20 @@ async fn reclaim_dupes(
         let mut removed = 0usize;
         let mut reclaimed = 0u64;
         let mut errors = Vec::new();
+        let mut left = Vec::new();
         let mut done = Vec::new();
         // One path at a time, so the outcome of each is known exactly: the
         // view drops just those copies instead of searching again.
         for j in jobs {
-            let keep = PathBuf::from(&j.keep);
+            let (root, keep) = (PathBuf::from(&j.root), j.keep.seen());
             for p in j.remove {
-                let path = PathBuf::from(&p);
-                let r = reclaim(&keep, std::slice::from_ref(&path), j.size, act, dry_run);
+                let r = reclaim(&root, &keep, &[p.seen()], j.size, act, dry_run);
                 removed += r.removed;
                 reclaimed += r.reclaimed;
                 errors.extend(r.errors);
+                left.extend(r.left);
                 if r.removed > 0 {
-                    done.push(p);
+                    done.push(p.path);
                 }
             }
         }
@@ -654,6 +674,7 @@ async fn reclaim_dupes(
                 removed,
                 reclaimed,
                 errors,
+                left,
                 dry_run,
             },
             done,
