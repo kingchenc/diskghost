@@ -905,7 +905,6 @@ mod tests {
         let (dirs, _) = walked(&d, &opts, &Bounds::with_network(&[&nas], true));
         // The first of two ways to a folder is the one taken, every time.
         assert_eq!(dirs, ["", "local", "sub", "sub/deep", "whole"]);
-        for d in [d, away] {}
     }
 
     /// As CompactOS keeps programs. A folder's listing does not say it.
