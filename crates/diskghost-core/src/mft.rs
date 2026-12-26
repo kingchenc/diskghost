@@ -361,25 +361,33 @@ fn read_at(volume: &File, buf: &mut [u8], from: u64) -> std::io::Result<usize> {
 /// Look up on the volume what those reparse points are whose record has no room
 /// for it. Taken for a cloud folder, a junction would be followed, and all that
 /// is behind it counted here once more.
-fn read_tags(volume: &File, cluster: u64, mut records: Vec<&mut Rec>) -> std::io::Result<()> {
-    /// Read at once, with what lies between: a package manager makes many of
-    /// them in one go, and they lie side by side.
-    const SPAN: u64 = 1 << 20;
+fn read_tags(volumes: &[File], cluster: u64, mut records: Vec<&mut Rec>) -> std::io::Result<()> {
+    /// Read in one go with the one before where no more than this lies between:
+    /// a package manager makes many of them at once, side by side.
+    const GAP: u64 = 64 << 10;
+    const AT_ONCE: usize = 256;
+    let gap = (GAP / cluster).max(1);
     let place = |r: &Rec| r.tag_at.unwrap_or(0);
     records.sort_unstable_by_key(|r| place(r));
-    let clusters = (SPAN / cluster).max(1);
-    for group in records.chunk_by_mut(|a, b| place(a) / clusters == place(b) / clusters) {
-        let first = place(group[0]);
-        let last = place(group[group.len() - 1]);
-        let mut buf = Aligned::new(((last - first + 1) * cluster) as usize);
-        let buf = buf.as_mut();
-        let got = read_at(volume, buf, first * cluster)?;
-        for r in group {
-            let at = ((place(r) - first) * cluster) as usize;
-            r.surrogate = buf[..got].get(at..).is_some_and(is_surrogate);
-        }
-    }
-    Ok(())
+    let groups: Vec<_> = records
+        .chunk_by_mut(|a, b| place(b) - place(a) <= gap)
+        .flat_map(|near| near.chunks_mut(AT_ONCE))
+        .collect();
+    groups
+        .into_par_iter()
+        .enumerate()
+        .try_for_each(|(i, group)| {
+            let first = place(group[0]);
+            let last = place(group[group.len() - 1]);
+            let mut buf = Aligned::new(((last - first + 1) * cluster) as usize);
+            let buf = buf.as_mut();
+            let got = read_at(&volumes[i % volumes.len()], buf, first * cluster)?;
+            for r in group {
+                let at = ((place(r) - first) * cluster) as usize;
+                r.surrogate = buf[..got].get(at..).is_some_and(is_surrogate);
+            }
+            Ok(())
+        })
 }
 
 /// A merged base record.
@@ -543,9 +551,10 @@ fn read_table(
         return Ok(Vec::new());
     }
     let records = parsed.iter_mut().flatten().map(|(_, r)| r);
-    let long = records.filter(|r| r.tag_at.is_some()).collect();
-    read_tags(&handles[0], g.cluster, long)?;
-    trace.mark("look up long links");
+    let long: Vec<_> = records.filter(|r| r.tag_at.is_some()).collect();
+    let found = long.len();
+    crate::disk::with_threads(threads, || read_tags(&handles, g.cluster, long))?;
+    trace.mark(&format!("look up {found} long links"));
 
     let nodes = merge(parsed.into_iter().flatten(), record_no as usize);
     trace.mark("merge records");
@@ -1030,7 +1039,7 @@ mod tests {
             parsed.push((i, parse(i, &rec).unwrap()));
         }
         let long = parsed.iter_mut().map(|(_, r)| r).collect();
-        read_tags(&File::open(&path).unwrap(), CLUSTER as u64, long).unwrap();
+        read_tags(&[File::open(&path).unwrap()], CLUSTER as u64, long).unwrap();
         std::fs::remove_file(&path).unwrap();
         let nodes = merge(parsed.into_iter(), 64);
         let seen: Vec<_> = nodes.iter().flatten().collect();
