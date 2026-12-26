@@ -510,6 +510,15 @@ class Said(unittest.TestCase):
         self.assertEqual(seen[0], seen[1])
         self.assertEqual(seen[0]["groups"], 10)
 
+    def test_only_a_version_that_knows_a_word_is_given_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            says = Path(d) / "scan"
+            task = {"args": [str(says), "{folder}"], "if_known": ["--no-mft"]}
+            for text, want in (("  --mft  --no-mft", ["--no-mft"]), ("  --mft", [])):
+                says.write_text(f"print({text!r})")
+                self.assertEqual(measure.known_words(sys.executable, task, dict(os.environ), Path(d)), want)
+            self.assertEqual(measure.known_words("no such program", {"args": ["scan"]}, {}, Path(d)), [])
+
     def test_a_disk_is_known_by_the_kernel(self):
         with tempfile.TemporaryDirectory() as d:
             disk = Path(d) / "nvme0n1"

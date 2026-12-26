@@ -482,7 +482,8 @@ def commands(defined):
     for kind in ("usage", "duplicates"):
         for t in defined[kind]:
             p = defined["programs"][t["program"]]
-            args = " ".join(t["args"]).replace("{folder}", "FOLDER").replace("{out}", "RESULT")
+            more = [f"[{w}]" for w in t.get("if_known", [])]
+            args = " ".join(t["args"] + more).replace("{folder}", "FOLDER").replace("{out}", "RESULT")
             rows.append([t.get("name", p["name"]), f"`{p['name'].lower()} {args}`"])
     return table(["Program", "Command"], rows)
 

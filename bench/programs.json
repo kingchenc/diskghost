@@ -77,7 +77,7 @@
     }
   },
   "usage": [
-    { "id": "diskghost", "program": "diskghost", "name": "Diskghost scan", "args": ["scan", "{folder}", "--json"], "reads": "diskghost_scan" },
+    { "id": "diskghost", "program": "diskghost", "name": "Diskghost scan", "args": ["scan", "{folder}", "--json"], "if_known": ["--no-mft"], "reads": "diskghost_scan" },
     { "id": "diskghost-du", "program": "diskghost", "name": "Diskghost du", "args": ["du", "{folder}", "--json"], "reads": "diskghost_du" },
     { "id": "diskghost-mft", "program": "diskghost", "name": "Diskghost scan --mft", "args": ["scan", "{folder}", "--json", "--mft"], "reads": "diskghost_mft", "only": ["windows"] },
     { "id": "dust", "program": "dust", "args": ["--apparent-size", "--depth", "0", "--output-json", "--output-format", "b", "--no-progress", "{folder}"], "reads": "dust" },

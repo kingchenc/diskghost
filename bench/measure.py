@@ -597,6 +597,16 @@ class Clock:
             self.used[of] = max(self.used.get(of, 0), used + time.monotonic() - began)
 
 
+def known_words(program, task, env, out):
+    """What a program is asked for besides, where this version of it has a word for that.
+    From 0.16.0 on Diskghost, run as administrator, reads the file table by itself, and here
+    all is run so. What is measured as its ordinary scan is what everybody has."""
+    if not task.get("if_known"):
+        return []
+    help_ = subprocess.run([program, task["args"][0], "--help"], env=env, cwd=out, capture_output=True, timeout=30)
+    return [w for w in task["if_known"] if w.encode() in help_.stdout]
+
+
 def measure(defined, plan, base, small, load=load):
     clock = Clock()
     began = datetime.datetime.now(datetime.timezone.utc)
@@ -653,6 +663,8 @@ def measure(defined, plan, base, small, load=load):
                 for key in (task["program"], f"{task['program']}-before"):
                     if key in ready:
                         before = key.endswith("-before")
+                        more = known_words(ready[key], task, env, out)
+                        task = {**task, "args": task["args"] + more}
                         tasks.append((task["id"] + "-before" * before, task, ready[key]))
 
             def once(key, task, program):
