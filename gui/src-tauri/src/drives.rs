@@ -277,8 +277,7 @@ mod choice {
 
     /// File systems that hold no data of their own: memory, the system's own
     /// tables, a layer over another file system, a packed program.
-    const NO_DRIVE: [&str; 25] = [
-        "autofs",
+    const NO_DRIVE: [&str; 24] = [
         "binfmt_misc",
         "bpf",
         "cgroup",
@@ -355,17 +354,20 @@ mod choice {
     pub(super) fn choose(mounts: &[Mount], user: &str) -> Vec<Found> {
         let top = Path::new("/");
         let places = usual_places(user);
-        let usual = |m: &Mount| {
-            let above = m.point.parent();
-            above.is_some_and(|a| places.iter().any(|p| p == a))
-                // The folder of a user's own mounts is none itself.
-                && !places.contains(&m.point)
+        // At any depth: a server's folders are often mounted side by side in one.
+        let usual = |m: &Mount| places.iter().any(|p| m.point.starts_with(p));
+        // Where drives are mounted when first looked at, one that is there says more
+        // than the folder they come into.
+        let waits = |m: &Mount| {
+            let more = |o: &Mount| o.point != m.point && o.point.starts_with(&m.point);
+            m.fs != "autofs" || !mounts.iter().any(more)
         };
         // What the start of the machine needs, not a person.
         let boot = |m: &Mount| ["/boot", "/efi"].iter().any(|b| m.point.starts_with(b));
         let mut all: Vec<&Mount> = mounts
             .iter()
             .filter(|m| m.point != top && !NO_DRIVE.contains(&m.fs.as_str()))
+            .filter(|m| waits(m))
             .filter(|m| {
                 usual(m) || (DISK.contains(&m.fs.as_str()) && !m.network && !m.hidden && !boot(m))
             })
@@ -381,7 +383,7 @@ mod choice {
             if start.is_some_and(|s| covers(s, m)) || all.iter().enumerate().any(shown_before) {
                 continue;
             }
-            let kind = if m.network {
+            let kind = if m.network || m.fs == "autofs" {
                 "network"
             } else if m.point.starts_with("/media") || m.point.starts_with("/run/media") {
                 "removable"
@@ -410,6 +412,7 @@ mod tests {
                 device: w[2].into(),
                 part: w[3].into(),
                 network: w.get(4) == Some(&"net"),
+                on_first_use: false,
                 hidden: w.get(4) == Some(&"hidden"),
             }
         });
@@ -450,6 +453,35 @@ mod tests {
                 "/media/ann/STICK removable",
                 "/mnt/nas network",
                 "/mnt/own other"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drive_that_waits_or_lies_deeper_is_not_lost() {
+        let found = chosen(
+            "/                 ext4    8:1  /
+             /boot             autofs  0:39 /
+             /home/ann/auto    autofs  0:38 /
+             /mnt/nas          autofs  0:40 /
+             /mnt/auto         autofs  0:41 /
+             /mnt/auto/films   nfs4    0:42 / net
+             /mnt/nas2/photos  nfs4    0:43 / net
+             /mnt/nas2/music   nfs4    0:44 / net
+             /media/ann/a/b    cifs    0:45 / net
+             /mnt/root/proc    proc    0:46 /
+             /mnt/deep/er/disk newfs   9:9  /",
+        );
+        assert_eq!(
+            found,
+            [
+                "/ fixed",
+                "/media/ann/a/b network",
+                "/mnt/auto/films network",
+                "/mnt/deep/er/disk other",
+                "/mnt/nas network",
+                "/mnt/nas2/music network",
+                "/mnt/nas2/photos network"
             ]
         );
     }
