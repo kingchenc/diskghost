@@ -67,6 +67,27 @@ pub enum DriveState {
     TwoAlike,
 }
 
+/// Why what is remembered of a drive cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unreadable {
+    /// It is damaged, or a part of it is gone: only a new scan of the drive helps.
+    /// Otherwise it may be whole, and is only not to be had now.
+    pub damaged: bool,
+    pub why: String,
+}
+
+impl Unreadable {
+    pub(crate) fn of(e: &std::io::Error) -> Unreadable {
+        let damaged = is_damage(e);
+        let why = if damaged {
+            memory::damaged().to_string()
+        } else {
+            format!("what is remembered of the drive cannot be read now: {e}")
+        };
+        Unreadable { damaged, why }
+    }
+}
+
 /// A drive that is remembered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Drive {
@@ -85,9 +106,10 @@ pub struct Drive {
     pub files: u64,
     /// What of it was read.
     pub folders: Vec<ReadFolder>,
-    /// What is remembered of it cannot be read: it is damaged, or a part of it is gone.
-    /// Where that part is the one that says which drive it is, only `id` is known.
-    pub unreadable: bool,
+    /// Why what is remembered of it cannot be read, where that is so. Where even that
+    /// is missing which drive it is, only `id` is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<Unreadable>,
     #[serde(skip)]
     pub(crate) volume: Volume,
     /// Where it is, where it is there.
@@ -106,13 +128,18 @@ impl Drive {
         there.unwrap_or_else(|| PathBuf::from(&self.at))
     }
 
-    pub(crate) fn memory(&self) -> Result<Memory, PlanError> {
-        let open = if self.unreadable {
-            Err(memory::damaged())
-        } else {
-            Memory::open(&self.dir)
-        };
-        open.map_err(|e| failed(self.name(), e))
+    pub(crate) fn memory(&self) -> Result<Memory, Unreadable> {
+        match &self.unreadable {
+            Some(why) => Err(why.clone()),
+            None => Memory::open(&self.dir).map_err(|e| Unreadable::of(&e)),
+        }
+    }
+
+    /// It turned out to be `unreadable`; that in words.
+    pub(crate) fn cannot_be_read(&mut self, unreadable: Unreadable) -> String {
+        let said = failed(self.name(), &unreadable.why).to_string();
+        self.unreadable = Some(unreadable);
+        said
     }
 
     /// For people: its own name, and where it is or was; its number where nobody knows.
@@ -125,7 +152,7 @@ impl Drive {
     }
 
     /// One of which nobody can say more than that it is remembered in `dir`.
-    fn unknown(id: String, dir: PathBuf) -> Drive {
+    fn unknown(id: String, dir: PathBuf, unreadable: Unreadable) -> Drive {
         Drive {
             id,
             label: String::new(),
@@ -136,7 +163,7 @@ impl Drive {
             last_seen: 0,
             files: 0,
             folders: Vec::new(),
-            unreadable: true,
+            unreadable: Some(unreadable),
             volume: Volume {
                 id: None,
                 fs: String::new(),
@@ -184,15 +211,15 @@ impl About {
         }
     }
 
-    /// The same, and whether the files it speaks of are kept. Files alone are an
+    /// The same, and whether the files it speaks of can be read. Files alone are an
     /// error: nobody knows of which drive they are.
-    fn with_files(dir: &Path) -> std::io::Result<Option<(About, bool)>> {
+    fn with_files(dir: &Path) -> std::io::Result<Option<(About, std::io::Result<()>)>> {
         match About::read(dir)? {
             Some(about) => {
-                let kept = memory::is_kept(dir, about.files)?;
-                Ok(Some((about, kept)))
+                let files = memory::look(dir, about.files);
+                Ok(Some((about, files)))
             }
-            None if memory::is_any(dir) => Err(memory::damaged()),
+            None if memory::is_any(dir)? => Err(memory::damaged()),
             None => Ok(None),
         }
     }
@@ -254,15 +281,15 @@ pub fn remembered_drives(data: &Path) -> Vec<Drive> {
         let dir = entry.path();
         let id = entry.file_name().to_string_lossy().into_owned();
         let mut found = About::with_files(&dir);
-        if !matches!(found, Ok(None | Some((_, true)))) {
+        if !matches!(found, Ok(None | Some((_, Ok(()))))) {
             // Or another program is just writing it: wait until it has.
             found = alone(data, || Ok(About::with_files(&dir))).unwrap_or(found);
         }
-        let (mut about, kept) = match found {
+        let (mut about, files) = match found {
             Ok(Some(found)) => found,
             Ok(None) => continue,
-            Err(_) => {
-                all.push(Drive::unknown(id, dir));
+            Err(e) => {
+                all.push(Drive::unknown(id, dir, Unreadable::of(&e)));
                 continue;
             }
         };
@@ -305,7 +332,7 @@ pub fn remembered_drives(data: &Path) -> Vec<Drive> {
             last_seen: about.last_seen,
             files: about.files,
             folders: about.folders.iter().map(folder).collect(),
-            unreadable: !kept,
+            unreadable: files.err().map(|e| Unreadable::of(&e)),
             volume: about.volume,
             root,
             dir,
@@ -847,8 +874,10 @@ impl<'a> Part<'a> {
     fn write(&self, dir: &Path, rules: &Rules, hide_held: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let mut about = match About::with_files(dir) {
-            Ok(Some((about, true))) => Some(about),
-            Err(e) if !is_damage(&e) => return Err(e),
+            Ok(Some((about, Ok(())))) => Some(about),
+            Ok(None) => None,
+            // What is only not to be had now is not thrown away.
+            Ok(Some((_, Err(e)))) | Err(e) if !is_damage(&e) => return Err(e),
             _ => None,
         };
         // What it says was read is only true with the files, and theirs it is that
@@ -1029,9 +1058,11 @@ pub(crate) fn learn(
         return Ok(());
     }
     alone(data, || {
-        if !matches!(About::with_files(&drive.dir), Ok(Some((_, true)))) {
+        match About::with_files(&drive.dir) {
+            Ok(Some((_, Ok(())))) => {}
+            Ok(Some((_, Err(e)))) | Err(e) if !is_damage(&e) => return Err(e),
             // Forgotten in between, or damaged: a search has said that.
-            return Ok(());
+            _ => return Ok(()),
         }
         let mut old = Memory::open(&drive.dir)?;
         let mut news = News::new()?;

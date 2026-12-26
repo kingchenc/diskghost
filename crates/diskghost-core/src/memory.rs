@@ -497,24 +497,19 @@ fn number_of(files: &mut File) -> Result<Vec<u8>> {
     Ok(number)
 }
 
-/// Whether the files of a drive that has so many are kept in `dir`, as far as that is
-/// seen without reading them.
-pub(crate) fn is_kept(dir: &Path, count: u64) -> Result<bool> {
-    let Some(mut files) = there(File::open(dir.join(FILES)))? else {
-        return Ok(count == 0);
-    };
-    match number_of(&mut files) {
-        Ok(_) => Ok(true),
-        Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => {
-            Ok(false)
-        }
-        Err(e) => Err(e),
+/// Whether the files of a drive that has so many can be read from `dir`, as far as
+/// that is seen from their beginning.
+pub(crate) fn look(dir: &Path, count: u64) -> Result<()> {
+    match there(File::open(dir.join(FILES)))? {
+        Some(mut files) => number_of(&mut files).map(|_| ()),
+        None if count == 0 => Ok(()),
+        None => Err(damaged()),
     }
 }
 
 /// Whether anything is kept in `dir`, readable or not.
-pub(crate) fn is_any(dir: &Path) -> bool {
-    [FILES, MORE].iter().any(|f| dir.join(f).exists())
+pub(crate) fn is_any(dir: &Path) -> Result<bool> {
+    Ok(dir.join(FILES).try_exists()? || dir.join(MORE).try_exists()?)
 }
 
 /// What a piece in `more` is told by: it is whole, and belongs to the `files` with

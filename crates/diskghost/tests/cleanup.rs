@@ -198,10 +198,10 @@ fn drives_are_remembered_searched_and_forgotten() {
     }
     // Damaged it is still there, and every way to look at it says so.
     let good = std::fs::read(&about).unwrap();
-    assert_eq!(drive(0)["unreadable"], false);
+    assert_eq!(drive(0).get("unreadable"), None);
     std::fs::write(&about, vec![0; good.len()]).unwrap();
     assert_eq!(
-        (&drive(0)["unreadable"], &drive(0)["id"]),
+        (&drive(0)["unreadable"]["damaged"], &drive(0)["id"]),
         (&true.into(), &id.into())
     );
     let listed = text(&ok(&["drives"]));

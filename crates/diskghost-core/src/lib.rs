@@ -55,7 +55,7 @@ pub use careful::{Seen, Why};
 pub use disk::is_hard_disk;
 pub use drives::{
     forget_drive, remember, remembered_drives, Drive, DriveState, Kept, NotKept, ReadFolder,
-    Recorder,
+    Recorder, Unreadable,
 };
 pub use du::{du, DuChild, DuPath, DuReport};
 pub use dupes::{HashCache, HASH_SAVE_INTERVAL, HELD_DIR, TRASH_DIRS};

@@ -11,7 +11,10 @@ const ALL_DRIVES = "*"; // stands for a folder where a job goes over all of them
 const drivesThere = () => remembered.filter((d) => d.state === "online").length;
 const driveTitle = (d) => (d.label ? `${d.label} (${d.at.replace(/\\$/, "")})` : d.at || t("unknownDrive"));
 const lastSeen = (d) => (d.state === "two_alike" ? t("twoAlike") : t("lastSeen")(fmtDate(d.last_seen)));
-const stateOf = (d) => (d.unreadable ? t("memoDamaged") : d.state === "online" ? t("isThere") : lastSeen(d));
+const stateOf = (d) => (d.state === "online" ? t("isThere") : lastSeen(d));
+// Of a search over all drives: which of them it could not look at, and what helps.
+const unreadNotes = (drives) => drives.filter((d) => d.unreadable).map((d) =>
+  `⚠ ${driveTitle(d)}: ${d.unreadable.why}${d.unreadable.damaged ? `. ${t("scanAgain")}` : ""}`);
 
 async function loadRemembered() {
   try { showRemembered(await invoke("drives_remembered")); } catch (e) { status(errText(e), true); }
@@ -31,11 +34,11 @@ function renderRemembered() {
       el("span", { class: "jicon", text: d.unreadable ? "⚠" : away ? "🔌" : "💽" }),
       el("span", { class: "jname", text: driveTitle(d) }),
       el("button", { type: "button", class: "jclose", title: t("forgetDrive"), "aria-label": `${t("forgetDrive")}: ${driveTitle(d)}`, onclick: () => forgetDrive(d) }, "✕"),
-      el("span", { class: "jsub", text: d.unreadable ? t("memoBroken") : away ? lastSeen(d) : `${filesOf(d.files)} · ${t("isThere")}` }));
+      el("span", { class: "jsub", text: d.unreadable ? t(d.unreadable.damaged ? "memoBroken" : "memoNotNow") : away ? lastSeen(d) : `${filesOf(d.files)} · ${t("isThere")}` }));
     tip(row, () => [el("b", { text: driveTitle(d) }),
-      tipRow(t("state"), stateOf(d)),
+      ...(d.unreadable ? [el("div", { text: `⚠ ${d.unreadable.damaged ? t("memoDamaged") : d.unreadable.why}` })] : []),
       // Of an unknown one that is all there is to say.
-      ...(d.at ? [tipRow(t("colFiles"), num(d.files)), tipRow(t("colSize"), `${human(d.size)} ${d.fs}`)] : []),
+      ...(d.at ? [tipRow(t("state"), stateOf(d)), tipRow(t("colFiles"), num(d.files)), tipRow(t("colSize"), `${human(d.size)} ${d.fs}`)] : []),
       ...d.folders.slice(0, 6).map((f) => tipRow(f.path, `${t("readOn")} ${fmtDate(f.read)}`))]);
     return row;
   }));
@@ -96,7 +99,7 @@ function finderView() {
   function show(found) {
     const more = found.not_listed ? ` · ${t("firstOnes")(num(found.hits.length))}` : "";
     sum.textContent = `${filesOf(found.files)}, ${human(found.file_bytes)} · ${num(found.dirs)} ${t("folders")}${more}`;
-    notes.replaceChildren(...(found.unreadable || []).map((why) => el("div", { class: "notice", text: `⚠ ${why}. ${t("scanAgain")}` })));
+    notes.replaceChildren(...unreadNotes(found.drives).map((text) => el("div", { class: "notice", text })));
     const on = new Map(found.drives.map((d) => [d.id, { drive: d.id, at: d.at, label: d.label, away: d.state !== "online" }]));
     if (!found.hits.length) return box.replaceChildren(el("div", { class: "ok pad", text: t("nothingFound") }));
     virtualList(box, el("span"), found.hits, ROW_H, (h) => el("div", { class: `drow dfile${h.offline ? " away" : ""}` },
