@@ -432,14 +432,14 @@ function updateWorkView() {
 const plain = (label) => label.replace("…", "");
 
 async function carryOut(j) {
-  const how = j.how || "hold", asked = j.shown.on;
+  const how = j.how || "hold", { on: asked, drives } = j.shown;
   if (!asked.files) return;
   const calm = how === "hold";
   const yes = await ask(t(`ask_${how}`)(filesOf(asked.files), human(asked.saves)), [{ text: t(`ask_${how}D`), cls: calm ? "" : "error" }], plain(t(`go_${how}`)), !calm);
   if (!yes) return;
   await working(t(`run_${how}`), async (run) => {
     try {
-      const r = await invoke("carry_out", { job: j.id, run, how, sift: siftOf(settings, j.choose), asked });
+      const r = await invoke("carry_out", { job: j.id, run, how, sift: siftOf(settings, j.choose), asked: { ...asked, drives } });
       j.shown = r.shown;
       j.outcome = { ...r, text: t(`done_${how}`)(filesOf(r.files), human(r.bytes)), held: calm && r.files > 0 };
     } catch (e) {
@@ -578,7 +578,7 @@ function heldCard(h) {
     const files = f ? heldUi.files.filter((x) => x.path.toLowerCase().includes(f)) : heldUi.files;
     virtualList(box, el("span"), files, ROW_H, (x) => el("div", { class: "drow dfile" }, pathCell(x.path),
       el("span", { class: "num", text: human(x.bytes) }),
-      el("button", { type: "button", class: "small", onclick: () => bringBack(h, x.path) }, `↩ ${t("backOne")}`)));
+      el("button", { type: "button", class: "small", onclick: () => bringBack(h, x) }, `↩ ${t("backOne")}`)));
   };
   new ResizeObserver((_, o) => { if (box.clientHeight) { o.disconnect(); draw(); } }).observe(box);
   card.append(el("input", { type: "text", value: heldUi.filter, placeholder: t("filterFiles"), spellcheck: "false", oninput: (e) => { heldUi.filter = e.target.value; draw(); } }), frame);
@@ -613,7 +613,7 @@ async function bringBack(h, file) {
     const r = await invoke("undo_held", { run, folder: h.folder, file });
     heldUi.outcome = { ...r, text: t("done_back")(filesOf(r.returned)) };
   });
-  for (const j of jobs) if (j.kind === "scan" && j.view && (file ? isUnder(file, j.root) : driveKey(j.root) === driveKey(h.folder))) j.outdated = true;
+  for (const j of jobs) if (j.kind === "scan" && j.view && (file ? isUnder(file.path, j.root) : driveKey(j.root) === driveKey(h.folder))) j.outdated = true;
   await afterHeld(h);
 }
 

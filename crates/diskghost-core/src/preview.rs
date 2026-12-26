@@ -99,6 +99,17 @@ pub struct Sifted {
     /// How many files [`Sift::exclude`] and [`Sift::max_depth`] left out.
     pub excluded: u64,
     pub on: On,
+    /// Another number once a drive has come, gone or got another letter: the paths
+    /// that were shown are not those of now.
+    pub drives: u64,
+}
+
+/// What the user was shown and said yes to: [`Sifted::on`] and [`Sifted::drives`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Asked {
+    #[serde(flatten)]
+    pub on: On,
+    pub drives: u64,
 }
 
 /// What is switched on, of what is shown: that goes, and nothing else.
@@ -261,6 +272,8 @@ pub struct Preview {
     stay: Bits,
     /// Where each volume of the plan is mounted now, when that was asked last.
     roots: Roots,
+    /// How often one of them was found at another place.
+    drives: u64,
     rules: Rules,
     shown: Vec<Shown>,
     /// Where a group is in `shown`.
@@ -374,8 +387,10 @@ impl Rules {
 /// One file of a group as it stands now.
 #[derive(Clone)]
 struct Face {
-    /// `shown` is where it is now, or was, where its drive is not there.
+    /// `shown` is the text of `now`.
     file: PlanFile,
+    /// Where it is, or was, where its drive is not there.
+    now: PathBuf,
     /// Files with one number are names of one file.
     copy: u32,
     hidden: Option<Hidden>,
@@ -652,6 +667,7 @@ impl Preview {
         };
         Ok(Preview {
             roots: roots_of(&plan.head),
+            drives: 0,
             stay: Bits::new(files),
             head: plan.head.clone(),
             whole,
@@ -683,15 +699,14 @@ impl Preview {
                 let n = first + i as u32;
                 // What is shown, sifted and asked about is the file that goes.
                 let now = now_at(&self.roots, &file.place);
-                let now = now.to_string_lossy().into_owned();
-                let then = std::mem::replace(&mut file.place.shown, now);
-                let now = &file.place.shown;
+                let text = now.to_string_lossy().into_owned();
+                let then = std::mem::replace(&mut file.place.shown, text);
                 let hidden = if self.gone.has(n) || self.linked.has(n) {
                     Some(Hidden::Gone)
-                } else if then != *now && self.rules.ignored_then(Path::new(&then)) {
+                } else if then != file.place.shown && self.rules.ignored_then(Path::new(&then)) {
                     Some(Hidden::Ignored)
                 } else {
-                    self.rules.hides(Path::new(now), folders)
+                    self.rules.hides(&now, folders)
                 };
                 Face {
                     copy: file.copy.unwrap_or(u32::MAX - i as u32),
@@ -700,6 +715,7 @@ impl Preview {
                     proposed: false,
                     stay: self.stay.has(n),
                     on: self.on.has(n),
+                    now,
                     file,
                 }
             })
@@ -822,7 +838,7 @@ impl Preview {
     pub fn sift(&mut self, sift: Sift) -> Result<Sifted, PlanError> {
         let of = sift.folders_of;
         self.last.clear();
-        self.roots = roots_of(&self.head);
+        self.look_at_drives();
         self.rules = Rules::new(sift, &self.head, &self.roots);
         if let Some(group) = of {
             self.rules.folders = Some(self.looked(group)?.folders_key());
@@ -835,6 +851,7 @@ impl Preview {
         self.last.clear();
         let mut sum = Sifted {
             all: self.groups.len() as u64,
+            drives: self.drives,
             ..Sifted::default()
         };
         struct Part {
@@ -996,10 +1013,9 @@ impl Preview {
         let l = self.looked(group)?;
         let file = l.files.get(file as usize);
         let file = file.ok_or_else(|| PlanError::new("the group has no such file"))?;
-        let path = Path::new(&file.file.place.shown);
         let path = match up {
-            None => Some(path),
-            Some(up) => path.ancestors().nth(up as usize + 1),
+            None => Some(&*file.now),
+            Some(up) => file.now.ancestors().nth(up as usize + 1),
         };
         let path = path.ok_or_else(|| PlanError::new("there is no folder so far above"))?;
         Ok(path.to_path_buf())
@@ -1024,7 +1040,7 @@ impl Preview {
             })?,
             Which::Folder { group, file, up } => {
                 let folder = self.path(group, file, Some(up))?;
-                let below = |f: &Face| Path::new(&f.file.place.shown).starts_with(&folder);
+                let below = |f: &Face| f.now.starts_with(&folder);
                 self.pass(self.shown_groups(|_| true), |mut l| {
                     l.turn(&below, on).then(|| Change::of(&l, false))
                 })?
@@ -1056,7 +1072,7 @@ impl Preview {
             }
             Which::Folder { group, file, up } => {
                 let folder = self.path(group, file, Some(up))?;
-                let below = |f: &Face| Path::new(&f.file.place.shown).starts_with(&folder);
+                let below = |f: &Face| f.now.starts_with(&folder);
                 let best = |l: &Looked| {
                     let inside = l.seen().filter(|(_, f)| below(f));
                     Some(inside.min_by_key(|(_, f)| self.rank(f))?.0)
@@ -1203,10 +1219,10 @@ impl Preview {
     /// Look which of the files that are switched on are gone from their places by
     /// now: they are shown no more. Their paths, and what is shown then.
     pub fn settle(&mut self) -> Result<(Vec<PathBuf>, Sifted), PlanError> {
-        self.roots = roots_of(&self.head);
+        self.look_at_drives();
         let gone = self.pass(self.shown_groups(|s| s.on > 0), |l| {
             let on = l.on().filter(|(_, f)| self.is_gone(f));
-            let gone = on.map(|(i, f)| (l.first + i as u32, (&f.file.place.shown).into()));
+            let gone = on.map(|(i, f)| (l.first + i as u32, f.now.clone()));
             Some(gone.collect::<Vec<(u32, PathBuf)>>())
         })?;
         let mut paths = Vec::new();
@@ -1221,7 +1237,7 @@ impl Preview {
     /// Show those again that were gone and are back at their places.
     pub fn look_for_returned(&mut self) -> Result<Sifted, PlanError> {
         if self.gone.any() {
-            self.roots = roots_of(&self.head);
+            self.look_at_drives();
             let gone = |l: &Looked, i: usize| self.gone.has(l.first + i as u32);
             let some = |g: &u32| {
                 let next = self.groups.get(*g as usize + 1);
@@ -1256,21 +1272,42 @@ impl Preview {
         head
     }
 
-    fn on_a_drive_that_is_there(&self, f: &Face) -> bool {
-        let root = self.roots.get(f.file.place.volume as usize);
-        root.is_some_and(Option::is_some)
+    /// The path the system has a file by, whatever its name is; nothing where its
+    /// drive is not there.
+    fn own_path(&self, f: &Face) -> Option<PathBuf> {
+        let place = &f.file.place;
+        let root = self.roots.get(place.volume as usize)?.as_ref()?;
+        Some(root.join(place.below()?))
+    }
+
+    /// Ask where the drives are.
+    fn look_at_drives(&mut self) {
+        let now = roots_of(&self.head);
+        if now != self.roots {
+            self.roots = now;
+            self.drives += 1;
+        }
+    }
+
+    /// Show what `sift` lets through, and say whether that is still what the user
+    /// said yes to: as much is on, and every drive is where it was when that was
+    /// shown.
+    pub fn is_still(&mut self, sift: Sift, asked: &Asked) -> Result<bool, PlanError> {
+        let now = self.sift(sift)?;
+        Ok(now.on == asked.on && now.drives == asked.drives)
     }
 
     /// Whether a file is surely not at its place. Of one whose drive is not there
     /// nobody knows.
     fn is_gone(&self, f: &Face) -> bool {
-        let look = || std::fs::symlink_metadata(&f.file.place.shown);
         let none = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-        self.on_a_drive_that_is_there(f) && look().is_err_and(none)
+        let own = self.own_path(f).map(std::fs::symlink_metadata);
+        own.is_some_and(|look| look.is_err_and(none))
     }
 
     fn is_back(&self, f: &Face) -> bool {
-        self.on_a_drive_that_is_there(f) && std::fs::symlink_metadata(&f.file.place.shown).is_ok()
+        let own = self.own_path(f).map(std::fs::symlink_metadata);
+        own.is_some_and(|look| look.is_ok())
     }
 }
 

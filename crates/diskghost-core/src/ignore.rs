@@ -13,7 +13,7 @@ use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 
 use crate::dupes::replace_file;
-use crate::volume::readable;
+use crate::volume::plain;
 use crate::{build_globset, is_excluded, validate_globs, Options};
 
 /// The form of the file this program writes and reads.
@@ -43,15 +43,6 @@ pub struct Ignored {
 
 fn refused(what: &str, why: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, format!("{what}: {why}"))
-}
-
-/// A path as people write it, without what Windows puts before a long one.
-fn plain(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        readable(path).into()
-    } else {
-        path.to_path_buf()
-    }
 }
 
 /// Names compare as in the patterns.

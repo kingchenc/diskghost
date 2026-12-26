@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use diskghost_core::{
-    apply_plan, empty_held, held_plans, undo, write_plan, EmptyReport, FolderSet, HashCache,
-    HeldFile, HeldPlan, HoldOptions, IgnoreList, Ignored, IgnoredKind, Left, NotEntered, On,
-    PlanOptions, Preview, ReclaimAction, Row, Sift, Sifted, UndoReport, Which, Written,
+    apply_plan, empty_held, held_plans, undo, undo_one, write_plan, Asked, EmptyReport, FolderSet,
+    HashCache, HeldFile, HeldPlan, HoldOptions, IgnoreList, Ignored, IgnoredKind, Left, NotEntered,
+    On, PlanOptions, Preview, ReclaimAction, Row, Sift, Sifted, UndoReport, Which, Written,
     HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
@@ -277,8 +277,8 @@ pub struct CarriedOut {
 }
 
 /// Let go what is switched on, as job `run`: into a holding folder, or deleted, put
-/// into the trash or hard-linked. `asked`: what the user said yes to. Where that is
-/// not what is on, nothing is done.
+/// into the trash or hard-linked. `asked`: what the user was shown and said yes to.
+/// Where that is not what is on, or a drive is not where it was, nothing is done.
 #[tauri::command]
 pub async fn carry_out(
     app: tauri::AppHandle,
@@ -286,7 +286,7 @@ pub async fn carry_out(
     run: u64,
     how: String,
     sift: Sift,
-    asked: On,
+    asked: Asked,
 ) -> Result<CarriedOut, String> {
     let running = Running::start(&app, run);
     blocking(move || {
@@ -306,7 +306,7 @@ pub async fn carry_out(
             ignore: ignore.clone(),
             ..sift
         };
-        if preview.sift(sift).map_err(text)?.on != asked {
+        if !preview.is_still(sift, &asked).map_err(text)? {
             // The page has the words for it.
             return Err("changed".into());
         }
@@ -360,18 +360,21 @@ pub async fn held_files(folder: String) -> Result<Vec<HeldFile>, String> {
     blocking(move || diskghost_core::held_files(Path::new(&folder)).map_err(text)).await
 }
 
-/// Bring back what waits in `folder`, or only `file`, by its old place.
+/// Bring back what waits in `folder`, or only `file`, one of [`held_files`].
 #[tauri::command]
 pub async fn undo_held(
     app: tauri::AppHandle,
     run: u64,
     folder: String,
-    file: Option<String>,
+    file: Option<HeldFile>,
 ) -> Result<UndoReport, String> {
     let running = Running::start(&app, run);
     blocking(move || {
-        let only = file.as_deref().map(Path::new);
-        let done = undo(Some(&folder), only, &data_dir(&app)?, &running.progress);
+        let data = data_dir(&app)?;
+        let done = match &file {
+            Some(file) => undo_one(&folder, file, &data, &running.progress),
+            None => undo(Some(&folder), None, &data, &running.progress),
+        };
         drop(running);
         // What is back is shown again where it was found.
         let state = app.state::<AppState>();

@@ -1,5 +1,6 @@
 use super::*;
 use crate::careful::tests::tmpdir;
+use crate::volume::readable;
 use crate::{
     apply_plan, find_duplicates_cached, write_plan, DupGroup, HashCache, HoldOptions, PlanOptions,
     Progress,

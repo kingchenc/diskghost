@@ -3,7 +3,7 @@ use crate::careful::tests::{links, tmpdir};
 use crate::ignore::Ignored;
 use crate::plan::{write_plan, Place, PlanOptions};
 use crate::volume::readable;
-use crate::{apply_plan, held_files, held_plans, undo, HoldOptions, Options};
+use crate::{apply_plan, held_files, held_plans, undo, undo_one, HeldFile, HoldOptions, Options};
 
 /// What each group saves differs by more than a file system rounds up: 700 bytes
 /// take 700 of them on NTFS and 4096 on ext4.
@@ -711,6 +711,147 @@ fn a_drive_that_is_not_there_is_shown_as_it_was_and_nothing_counts_as_gone() {
     assert_eq!((done.removed, done.left.len()), (0, 7));
     let (gone, after) = p.settle().unwrap();
     assert_eq!((gone.len(), after.groups, after.on), (0, sum.groups, on));
+    c.done();
+}
+
+/// Between the look and the yes: the same sum is no answer to other paths.
+#[test]
+fn a_yes_counts_only_while_every_drive_is_where_it_was() {
+    let c = Case::new("yes");
+    let mut p = c.open();
+    p.switch(Which::All, true).unwrap();
+    let shown = p.sift(Sift::default()).unwrap();
+    let (on, drives) = (shown.on, shown.drives);
+    let still = |p: &mut Preview, on, drives| {
+        let asked = Asked { on, drives };
+        p.is_still(Sift::default(), &asked).unwrap()
+    };
+    assert!(still(&mut p, on, drives));
+    let less = On {
+        files: on.files - 1,
+        ..on
+    };
+    assert!(!still(&mut p, less, drives));
+    // The page was drawn while the drive was away, or had another letter. Then also
+    // a look the page knows nothing of does not make it a yes.
+    for then in [None, Some(PathBuf::from(ELSEWHERE))] {
+        let drives = p.drives;
+        p.roots = vec![then.clone()];
+        if then.is_some() {
+            p.gone.set(0, true);
+            p.look_for_returned().unwrap();
+        }
+        assert!(!still(&mut p, on, drives), "{then:?}");
+        // Looked at again it is one.
+        let shown = p.sift(Sift::default()).unwrap();
+        assert!(still(&mut p, shown.on, shown.drives));
+    }
+    // As the page sends it.
+    let text = r#"{"groups":1,"files":2,"saves":3,"drives":4}"#;
+    let asked: Asked = serde_json::from_str(text).unwrap();
+    assert_eq!((asked.on.files, asked.drives), (2, 4));
+    c.done();
+}
+
+/// A name that is no valid text, different for each `n`.
+fn odd(n: u8) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let name = [0xD800 + u16::from(n), u16::from(b'x')];
+        std::os::windows::ffi::OsStringExt::from_wide(&name)
+    }
+    #[cfg(unix)]
+    std::os::unix::ffi::OsStringExt::from_vec(vec![0xFF - n, b'x'])
+}
+
+#[test]
+fn a_name_that_is_no_text_is_looked_at_and_brought_back_by_itself() {
+    let c = Case::empty("odd");
+    let copy = c.root.join("copies").join(odd(0));
+    c.put("a", &[1; 9_000]);
+    c.put("copies/plain", &[2; 9_000]);
+    c.put("b", &[2; 9_000]);
+    // Macs take no such name.
+    if std::fs::write(&copy, [1; 9_000]).is_err() {
+        return c.done();
+    }
+    c.plan(&Options::default());
+    let mut p = c.open();
+    let all = p.switch(Which::All, true).unwrap();
+    assert_eq!(all.files, 2);
+    // Changed since: it is left, and that is not gone.
+    std::fs::write(&copy, "another").unwrap();
+    let progress = Progress::default();
+    let done = p.reclaim(ReclaimAction::Delete, &progress).unwrap();
+    assert_eq!((done.removed, done.left.len()), (1, 1));
+    let (gone, shown) = p.settle().unwrap();
+    assert_eq!(gone, [c.root.join("copies").join("plain")]);
+    assert_eq!((shown.groups, shown.on.files), (1, 1));
+    // Set aside it is gone, by its own path, and comes back alone.
+    std::fs::write(&copy, [1; 9_000]).unwrap();
+    c.put("copies/plain", &[2; 9_000]);
+    c.plan(&Options::default());
+    let mut p = c.open();
+    p.switch(Which::All, true).unwrap();
+    let new = c.d.join("new.jsonl");
+    p.write(&new).unwrap();
+    let opts = HoldOptions {
+        data: c.d.join("data"),
+        held_in: Some(c.d.clone()),
+        ..HoldOptions::default()
+    };
+    assert_eq!(apply_plan(&new, &opts, &progress).unwrap().moved, 2);
+    let (gone, shown) = p.settle().unwrap();
+    assert!(gone.contains(&copy), "{gone:?}");
+    assert_eq!((gone.len(), shown.groups), (2, 0));
+    let folder = held_plans(&opts.data).remove(0).folder;
+    let held = held_files(Path::new(&folder)).unwrap();
+    let it = held.iter().find(|h| !h.path.ends_with("plain")).unwrap();
+    // Another file has that number by now: then it is not the one that was meant.
+    let other = HeldFile {
+        path: "other".into(),
+        ..it.clone()
+    };
+    assert!(undo_one(&folder, &other, &opts.data, &progress).is_err());
+    let back = undo_one(&folder, it, &opts.data, &progress).unwrap();
+    assert_eq!((back.returned, back.left.len()), (1, 0));
+    assert_eq!(std::fs::read(&copy).unwrap(), [1; 9_000]);
+    assert_eq!(held_files(Path::new(&folder)).unwrap().len(), 1);
+    assert_eq!(p.look_for_returned().unwrap().groups, 1);
+    c.done();
+}
+
+/// They look the same, and a click on one means that one.
+#[test]
+fn folders_whose_names_are_no_text_are_told_apart() {
+    let c = Case::empty("odd-folders");
+    c.put("a", &[1; 9_000]);
+    for n in [0, 1] {
+        let folder = c.root.join(odd(n));
+        if std::fs::create_dir(&folder).is_err() {
+            return c.done();
+        }
+        std::fs::write(folder.join("copy"), [1; 9_000]).unwrap();
+    }
+    c.plan(&Options::default());
+    let mut p = c.open();
+    let rows = p.rows(0, 9).unwrap();
+    let copies = rows.iter().filter_map(|r| match r {
+        Row::File {
+            path, group, file, ..
+        } if path.ends_with("copy") => Some((path.clone(), *group, *file)),
+        _ => None,
+    });
+    let copies: Vec<_> = copies.collect();
+    assert_eq!((copies.len(), &copies[0].0), (2, &copies[1].0));
+    for (_, group, file) in copies {
+        let which = Which::Folder { group, file, up: 0 };
+        assert_eq!(p.switch(which, true).unwrap().files, 1);
+        assert_eq!(p.switch(which, false).unwrap().files, 0);
+        // The ignore list keeps text: it says so, and takes no other for it.
+        let folder = p.path(group, file, Some(0)).unwrap();
+        assert!(folder.is_dir() && Ignored::path(&folder).is_err());
+    }
     c.done();
 }
 
