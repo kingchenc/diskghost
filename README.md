@@ -4,8 +4,11 @@
 
 <p align="center">
   <a href="https://github.com/kingchenc/diskghost/releases/latest"><img src="https://img.shields.io/github/v/release/kingchenc/diskghost?label=release&color=a06bff" alt="Latest release"></a>
+  <a href="https://crates.io/crates/diskghost"><img src="https://img.shields.io/crates/v/diskghost?label=cli&logo=rust&color=ff5cab" alt="crates.io: cli"></a>
+  <a href="https://crates.io/crates/diskghost-gui"><img src="https://img.shields.io/crates/v/diskghost-gui?label=gui&logo=rust&color=ff5cab" alt="crates.io: gui"></a>
+  <a href="https://crates.io/crates/diskghost-core"><img src="https://img.shields.io/crates/v/diskghost-core?label=core&logo=rust&color=ff5cab" alt="crates.io: core"></a>
   <a href="https://github.com/kingchenc/diskghost/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kingchenc/diskghost/ci.yml?branch=main&label=tests" alt="Tests"></a>
-  <a href="https://github.com/kingchenc/diskghost/releases"><img src="https://img.shields.io/github/downloads/kingchenc/diskghost/total?color=5b95ff" alt="Downloads"></a>
+  <a href="https://github.com/kingchenc/diskghost/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fkingchenc%2Fdiskghost%2Fbadges%2Fdownloads.json" alt="Downloads"></a>
   <a href="https://github.com/kingchenc/diskghost/blob/main/LICENSE"><img src="https://img.shields.io/github/license/kingchenc/diskghost?color=2fb8c5" alt="MIT license"></a>
 </p>
 
@@ -15,10 +18,72 @@
 </p>
 
 <p align="center">
-  <a href="#download">Download</a> · <a href="#the-app">The app</a> · <a href="#the-command-line">The command line</a> · <a href="#for-scripts-and-ai-agents">For scripts and AI agents</a> · <a href="#how-it-works">How it works</a>
+  <a href="#install">Install</a> · <a href="#what-it-does">What it does</a> · <a href="#using-the-app-gui">GUI</a> · <a href="#using-the-command-line-cli">CLI</a> · <a href="#for-scripts-and-ai-agents">For scripts and AI agents</a> · <a href="#how-it-works">How it works</a>
 </p>
 
 ---
+
+## Install
+
+Diskghost comes in **two versions**. Take one, or both:
+
+| | |
+|---|---|
+| 🖥️ **GUI** | **The app**: a window with a map of your disk, to click through. |
+| ⌨️ **CLI** | **The command line**: for the terminal, for scripts and for AI agents. |
+
+### With Rust, from crates.io
+
+⌨️ **CLI**, the command line:
+
+```bash
+cargo install diskghost --locked
+```
+
+🖥️ **GUI**, the app:
+
+```bash
+cargo install diskghost-gui --locked
+```
+
+### Without Rust, from GitHub
+
+**[⬇ Download the newest version](https://github.com/kingchenc/diskghost/releases/latest)** and take the file for your system:
+
+| System | 🖥️ GUI | ⌨️ CLI |
+|---|---|---|
+| **Windows** | `Diskghost_…_x64-setup.exe` | `diskghost-x86_64-pc-windows-msvc.exe` |
+| **macOS**, Apple Silicon | `Diskghost_…_aarch64.dmg` | `diskghost-aarch64-apple-darwin` |
+| **macOS**, Intel | `Diskghost_…_x64.dmg` | `diskghost-x86_64-apple-darwin` |
+| **Debian, Ubuntu** | `Diskghost_…_amd64.deb` | `diskghost-x86_64-unknown-linux-gnu` |
+| **Fedora, openSUSE** | `Diskghost-….x86_64.rpm` | `diskghost-x86_64-unknown-linux-gnu` |
+| **Any other Linux** | `Diskghost_…_amd64.AppImage` | `diskghost-x86_64-unknown-linux-musl` |
+
+The Windows setup, the `.deb` and the `.rpm` bring **both**: the app and the `diskghost` command. The files are not signed, so Windows and macOS may ask before the first start.
+
+### Try it
+
+```bash
+diskghost scan .
+```
+
+<details>
+<summary><b>What is needed with Rust, more files, and how to check a download</b></summary>
+
+- The CLI needs Rust 1.87 and a C compiler, the GUI Rust 1.88.
+- On Debian and Ubuntu the GUI also needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `librsvg2-dev`.
+- The GUI from crates.io is the bare program: no entry in the start menu, and no command line with it.
+- For all users of a Windows PC there is `Diskghost_…_x64_en-US.msi`.
+- The CLI for ARM: `diskghost-aarch64-pc-windows-msvc.exe` and `diskghost-aarch64-unknown-linux-gnu`.
+- On macOS and Linux a downloaded CLI has to be made executable first: `chmod +x diskghost-…`
+
+The CLI files have a SHA-256 checksum beside them. Every program and installer also carries a proof that it was built on GitHub from this repository:
+
+```bash
+gh attestation verify <file> --repo kingchenc/diskghost
+```
+
+</details>
 
 ## What it does
 
@@ -33,53 +98,7 @@
 | 📏 **Exact sizes** | Every file counts once, even one with several names. `du` says what folders take, block by block. |
 | 🤖 **Made for scripts too** | Every command answers in JSON with `--json`. |
 
-## Download
-
-Get the newest version from the **[releases page](https://github.com/kingchenc/diskghost/releases/latest)**:
-
-| System | File |
-|---|---|
-| **Windows** | `Diskghost_…_x64-setup.exe` (just for you) or `Diskghost_…_x64_en-US.msi` (for all users) |
-| **macOS** | `Diskghost_…_aarch64.dmg` (Apple Silicon) or `Diskghost_…_x64.dmg` (Intel) |
-| **Linux** | `Diskghost_…_amd64.deb`, `Diskghost-….x86_64.rpm` or `Diskghost_…_amd64.AppImage` |
-
-The builds are not signed, so Windows and macOS may ask before the first start.
-
-The Windows, `.deb` and `.rpm` installers also bring the `diskghost` command. Open a new terminal and it works.
-
-<details>
-<summary><b>Only the command line</b></summary>
-
-Every release has the program on its own (`diskghost-…`) for Windows, macOS and Linux, on Intel and ARM, with a SHA-256 checksum beside it.
-
-</details>
-
-<details>
-<summary><b>With Rust, from crates.io</b></summary>
-
-```bash
-cargo install diskghost --locked        # the command line
-cargo install diskghost-gui --locked    # the app
-```
-
-The command line needs Rust 1.87 and a C compiler, the app Rust 1.88. On Debian and Ubuntu the app also needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `librsvg2-dev`.
-
-Installed this way, the app is the bare program: no entry in the start menu, and no command line with it. The installers above bring both.
-
-</details>
-
-<details>
-<summary><b>Check where a file was built</b></summary>
-
-Every program and installer carries a proof that it was built on GitHub from this repository:
-
-```bash
-gh attestation verify <file> --repo kingchenc/diskghost
-```
-
-</details>
-
-## The app
+## Using the app (GUI)
 
 Drop folders onto the window, click a drive or press **Scan all drives**. Several scans run side by side.
 
@@ -105,7 +124,7 @@ Copies inside installed programs and games (Steam, Epic, Program Files, DLLs, ga
 
 </details>
 
-## The command line
+## Using the command line (CLI)
 
 ```bash
 # What is big?
@@ -246,9 +265,14 @@ node --test gui/src-tauri/ui/lib.test.js
 
 Found a bug or have an idea? [Open an issue](https://github.com/kingchenc/diskghost/issues).
 
-## Thanks
+## Contributors
 
-Counting files with several names once, the list of real drives, the stop at network drives, the kept progress of a duplicate search and the gentle reading of hard disks build on work by [bepcyc](https://github.com/bepcyc/diskghost).
+<table>
+  <tr>
+    <td align="center"><a href="https://github.com/kingchenc"><img src="https://avatars.githubusercontent.com/u/14137153?s=128" width="64" height="64" alt="kingchenc"><br><b>kingchenc</b></a></td>
+    <td align="center"><a href="https://github.com/bepcyc"><img src="https://avatars.githubusercontent.com/u/1011700?s=128" width="64" height="64" alt="bepcyc"><br><b>bepcyc</b></a></td>
+  </tr>
+</table>
 
 ## License
 
