@@ -659,10 +659,12 @@ fn reclaim_one(
 ) -> Result<u64, Why> {
     let (kept, facts) = careful::look_at_both(root, keep, copy, size)?;
     let freed = if facts.names > 1 { 0 } else { size };
+    let both = ((&*keep.path, &kept), (&*copy.path, &facts));
+    // Where nothing could tell that they are two, not even a dry run counts it.
+    careful::proof(both.0, both.1)?;
     if dry_run {
         return Ok(freed);
     }
-    let both = ((&*keep.path, &kept), (&*copy.path, &facts));
     let destroy = |end| careful::destroy(both.0, both.1, end, &careful::unwatched);
     match action {
         ReclaimAction::Delete => destroy(careful::End::Delete)?,
@@ -672,9 +674,10 @@ fn reclaim_one(
             if keep.modified.is_none() || copy.modified.is_none() {
                 careful::compare(both.0, both.1)?;
             }
+            careful::told_apart(both.0, both.1)?;
             trash::delete(&copy.path).map_err(|e| Why::System(e.to_string()))?;
             // One file at two paths that no number told: both are gone now.
-            if careful::look(&keep.path) == Err(Why::Gone) {
+            if careful::look_again(&keep.path) == Err(Why::Gone) {
                 return Err(out_of_the_trash(&copy.path));
             }
         }

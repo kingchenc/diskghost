@@ -53,6 +53,9 @@ pub enum Why {
     SameFile,
     /// The kept file went away with it: one file at two paths. It was put back.
     OneFileTwoPaths,
+    /// It may be the kept file itself, seen through another mount: nothing here
+    /// can tell.
+    PerhapsOneFile,
     /// The two are not equal, byte by byte.
     Different,
     /// Something lies where it was to go.
@@ -100,6 +103,7 @@ impl std::fmt::Display for Why {
             Why::KeptSystem(e) => return write!(f, "the file to keep: {e}"),
             Why::SameFile => "is the kept file itself, under another name",
             Why::OneFileTwoPaths => "is the kept file itself, at another path; put back",
+            Why::PerhapsOneFile => "may be the kept file itself, seen through another mount",
             Why::Different => "is not equal to the file to keep",
             Why::PlaceTaken => "something is in its place",
             Why::NoSafeMove => "this file system cannot move a file without replacing another",
@@ -290,6 +294,57 @@ pub(crate) fn look_at_both(
         return Err(Why::KeptBehindALink);
     }
     Ok((kept_now, copy_now))
+}
+
+/// What tells two files from one that is seen at two paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    /// Their numbers: both are where a file has one number alone.
+    Numbers,
+    /// The kept file can still be opened by its name when the copy's is away.
+    #[cfg_attr(windows, allow(dead_code))]
+    Name,
+    /// The same, and it has not the time that the copy gets for a moment.
+    #[cfg_attr(windows, allow(dead_code))]
+    Time,
+}
+
+/// How to be sure that the two are two files. A mount that shows the files of
+/// another one - an overlay, a pool, a share of this machine - gives them numbers
+/// of its own, and may remember a name that is gone below it: so neither the
+/// numbers nor a look at the kept path say enough there.
+pub(crate) fn proof(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<Proof, Why> {
+    #[cfg(all(test, unix))]
+    if tests::SEEN_TWICE.get() {
+        return Ok(Proof::Time);
+    }
+    system::proof(kept, copy)
+}
+
+/// Be sure that the two are two files, before the copy goes where nothing asks any
+/// more. It is where it was then.
+pub(crate) fn told_apart(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<(), Why> {
+    system::told_apart(kept, copy, proof(kept, copy)?)
+}
+
+/// What is at `path` by the word of whoever has the file, where a mount could
+/// answer from memory: it is opened.
+pub(crate) fn look_again(path: &Path) -> Result<Facts, Why> {
+    #[cfg(unix)]
+    match system::hold(path).map_err(Why::from) {
+        Ok(open) => return system::facts(&open),
+        Err(Why::Gone) => return Err(Why::Gone),
+        // Without the right to read it the system's own answer has to do.
+        Err(_) => {}
+    }
+    look(path)
+}
+
+/// Give a file the time it had, where a step was broken off that had changed it.
+#[cfg(unix)]
+pub(crate) fn set_modified(path: &Path, nanos: u64) -> std::io::Result<()> {
+    let (secs, rest) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+    system::set_time(path, secs as i64, rest as i64)
 }
 
 /// What becomes of a copy that was read and found equal.
@@ -511,7 +566,7 @@ fn put_aside(
 
 #[cfg(windows)]
 mod system {
-    use super::{put_aside, step, End, Facts, FileId, Step, Watch, Why};
+    use super::{put_aside, step, End, Facts, FileId, Proof, Step, Watch, Why};
     use crate::listing::{opened, GetFileInformationByHandleEx, ATTRIBUTES, REPARSE_POINT};
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
@@ -721,6 +776,30 @@ mod system {
         super::stranded(path, at)
     }
 
+    /// Both are open when a copy is destroyed, the kept one so that nobody may
+    /// delete it: were they one file, the copy could not be opened to go.
+    pub(super) fn proof(
+        _kept: (&Path, &Facts),
+        _copy: (&Path, &Facts),
+    ) -> std::result::Result<Proof, Why> {
+        Ok(Proof::Numbers)
+    }
+
+    pub(super) fn told_apart(
+        kept: (&Path, &Facts),
+        copy: (&Path, &Facts),
+        _: Proof,
+    ) -> std::result::Result<(), Why> {
+        if kept.1.id.volume == copy.1.id.volume {
+            return Ok(());
+        }
+        let _held = hold(kept.0).map_err(|e| super::of_kept(e.into()))?;
+        match take(copy.0).map_err(Why::from) {
+            Err(Why::InUse) => Err(Why::PerhapsOneFile),
+            done => done.map(|_| ()),
+        }
+    }
+
     pub(super) fn move_new(
         from: &Path,
         to: &Path,
@@ -744,7 +823,9 @@ mod system {
 
 #[cfg(not(windows))]
 mod system {
-    use super::{beside, put_aside, step, stranded, End, Facts, FileId, Step, Watch, Why};
+    use super::{
+        beside, look_again, put_aside, step, stranded, End, Facts, FileId, Proof, Step, Watch, Why,
+    };
     use std::fs::{File, Metadata, OpenOptions};
     use std::io::{Error, ErrorKind, Result};
     use std::os::unix::ffi::OsStrExt;
@@ -803,6 +884,7 @@ mod system {
         aside: Option<&Path>,
         watch: Watch<'_>,
     ) -> std::result::Result<(), Why> {
+        let proof = super::proof(kept, copy)?;
         // Where the files are another system's, one that is open is not found under
         // its new name.
         drop(file);
@@ -826,11 +908,8 @@ mod system {
         if !look(&beside).is_ok_and(|now| copy.1.unchanged(&now)) {
             return back(Why::Changed);
         }
-        match look(kept.0) {
-            Ok(now) if kept.1.unchanged(&now) => {}
-            // At the kept path it was too.
-            Err(Why::Gone) => return back(Why::OneFileTwoPaths),
-            _ => return back(Why::KeptChanged),
+        if let Err(why) = two_files(kept, &beside, proof) {
+            return back(why);
         }
         if end == End::Link {
             if let Err(e) = std::fs::hard_link(kept.0, copy.0) {
@@ -842,6 +921,178 @@ mod system {
             }
         }
         Ok(std::fs::remove_file(&beside)?)
+    }
+
+    /// The copy has the name `aside` now: is the kept file still what it was, and
+    /// another one?
+    fn two_files(
+        kept: (&Path, &Facts),
+        aside: &Path,
+        proof: Proof,
+    ) -> std::result::Result<(), Why> {
+        let mut marked = None;
+        if proof == Proof::Time {
+            let was = std::fs::symlink_metadata(aside)?;
+            let was = (was.mtime(), was.mtime_nsec());
+            let other = if was.0 == 1_000_000_000 {
+                1_100_000_000
+            } else {
+                1_000_000_000
+            };
+            set_time(aside, other, 0).map_err(|_| Why::PerhapsOneFile)?;
+            marked = Some((was, other as u64 * 1_000_000_000));
+        }
+        let now = look_again(kept.0);
+        if let Some((was, _)) = marked {
+            set_time(aside, was.0, was.1)?;
+        }
+        match now {
+            Ok(now) if kept.1.unchanged(&now) => Ok(()),
+            Ok(now) if marked.is_some_and(|m| m.1 == now.modified) => Err(Why::OneFileTwoPaths),
+            // At the kept path it was too.
+            Err(Why::Gone) => Err(Why::OneFileTwoPaths),
+            _ => Err(Why::KeptChanged),
+        }
+    }
+
+    pub(super) fn told_apart(
+        kept: (&Path, &Facts),
+        copy: (&Path, &Facts),
+        proof: Proof,
+    ) -> std::result::Result<(), Why> {
+        if proof == Proof::Numbers {
+            return Ok(());
+        }
+        let second = beside(copy.0, 10);
+        let away = |to: &Path| rename_new(copy.0, to, &second, &super::unwatched);
+        let aside = put_aside(copy.0, away)?;
+        let two = match look(&aside) {
+            Ok(now) if copy.1.unchanged(&now) => two_files(kept, &aside, proof),
+            _ => Err(Why::Changed),
+        };
+        put_back(&aside, copy.0).map_err(|_| stranded(copy.0, &aside))?;
+        two
+    }
+
+    /// Set the time a file was changed, and no other.
+    pub(super) fn set_time(path: &Path, secs: i64, nanos: i64) -> Result<()> {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: made of plain numbers.
+        let mut times: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
+        times[0].tv_nsec = libc::UTIME_OMIT as _;
+        times[1].tv_sec = secs as _;
+        times[1].tv_nsec = nanos as _;
+        let link = libc::AT_SYMLINK_NOFOLLOW;
+        // SAFETY: a text that ends with a zero and two times, kept for the call.
+        if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), link) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// What a mount is, for what a file's number is worth there.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Mount {
+        /// It has its files itself.
+        Own,
+        /// It shows those of others, and asks them each time.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        Overlay,
+        /// It shows those of others, as it remembers them, or nobody knows.
+        Another,
+    }
+
+    pub(super) fn proof(
+        kept: (&Path, &Facts),
+        copy: (&Path, &Facts),
+    ) -> std::result::Result<Proof, Why> {
+        let of = |f: (&Path, &Facts)| mount(f.0, f.1.id.volume);
+        proof_for(of(kept), of(copy), kept.1.id.volume == copy.1.id.volume)
+    }
+
+    pub(super) fn proof_for(
+        kept: Mount,
+        copy: Mount,
+        same: bool,
+    ) -> std::result::Result<Proof, Why> {
+        match (kept, copy) {
+            (Mount::Own, Mount::Own) => Ok(Proof::Numbers),
+            (Mount::Overlay, Mount::Overlay) if same => Ok(Proof::Numbers),
+            // A server can show one file at two paths of its own. Its times are left
+            // alone: not every one keeps them as they are.
+            _ if same => Ok(Proof::Name),
+            (Mount::Another, _) | (_, Mount::Another) => Err(Why::PerhapsOneFile),
+            _ => Ok(Proof::Time),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn mount(path: &Path, device: u64) -> Mount {
+        const OVERLAY: u64 = 0x794C_7630;
+        // NFS, SMB (three of them), 9p, Ceph, AFS, Coda.
+        const SERVERS: [u64; 8] = [
+            0x6969,
+            0x517B,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x0102_1997,
+            0x00C3_6400,
+            0x5346_414F,
+            0x7375_7245,
+        ];
+        // Those without a device of their own: Btrfs, ZFS, bcachefs, tmpfs, ramfs.
+        const OWN: [u64; 5] = [
+            0x9123_683E,
+            0x2FC1_2FC1,
+            0xCA45_1A4E,
+            0x0102_1994,
+            0x8584_58F6,
+        ];
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return Mount::Another;
+        };
+        // SAFETY: made of plain numbers; a text that ends with a zero.
+        let (failed, kind) = unsafe {
+            let mut about: libc::statfs = std::mem::zeroed();
+            let failed = libc::statfs(path.as_ptr(), &mut about) != 0;
+            (failed, about.f_type as u64 & 0xFFFF_FFFF)
+        };
+        if failed || SERVERS.contains(&kind) {
+            Mount::Another
+        } else if kind == OVERLAY {
+            Mount::Overlay
+        // A device number of a disk; a program (FUSE) that reads one has it too.
+        } else if libc::major(device as libc::dev_t) != 0 || OWN.contains(&kind) {
+            Mount::Own
+        } else {
+            Mount::Another
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn mount(path: &Path, _device: u64) -> Mount {
+        const OWN: [&[u8]; 6] = [b"apfs", b"hfs", b"exfat", b"msdos", b"ntfs", b"udf"];
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return Mount::Another;
+        };
+        // SAFETY: made of plain numbers; a text that ends with a zero.
+        let mut about: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { libc::statfs(path.as_ptr(), &mut about) } != 0 {
+            return Mount::Another;
+        }
+        // SAFETY: the system ends the name with a zero.
+        let name = unsafe { std::ffi::CStr::from_ptr(about.f_fstypename.as_ptr()) };
+        if OWN.contains(&name.to_bytes()) {
+            Mount::Own
+        } else {
+            Mount::Another
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn mount(_path: &Path, _device: u64) -> Mount {
+        Mount::Another
     }
 
     pub(super) fn move_new(
@@ -1011,6 +1262,8 @@ pub(crate) mod tests {
     thread_local! {
         /// As on a file system that knows no rename which replaces nothing.
         pub(crate) static WITHOUT_EXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// As where one mount shows the files of another: numbers say nothing.
+        pub(crate) static SEEN_TWICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Where the tests with files work: a folder of another file system can be
@@ -1290,6 +1543,142 @@ pub(crate) mod tests {
                 assert_eq!(std::fs::read(&to).unwrap(), b"odd");
             }
         }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Whether the tests run on a server's files, or what a program shows.
+    #[cfg(unix)]
+    fn on_another(d: &Path) -> bool {
+        use super::system::{mount, Mount};
+        let (k, kf, c, _) = two(d);
+        let another = mount(&k, kf.id.volume) == Mount::Another;
+        let _ = (std::fs::remove_file(k), std::fs::remove_file(c));
+        another
+    }
+
+    /// One file at two paths whose numbers do not tell, and whose kept path answers
+    /// as before when the copy is away: only its time gives it away. A second name
+    /// does the same here.
+    #[cfg(unix)]
+    #[test]
+    fn one_file_at_two_paths_is_known_by_its_time() {
+        let d = tmpdir("seentwice");
+        // Such a mount is asked by the name alone.
+        if !links(&d) || on_another(&d) {
+            return;
+        }
+        SEEN_TWICE.set(true);
+        each_way(|| {
+            let (k, kf, c, cf) = two(&d);
+            // Two files are told apart, and have their times after it.
+            assert_eq!(told_apart((&k, &kf), (&c, &cf)), Ok(()));
+            assert_eq!((look(&k).unwrap(), look(&c).unwrap()), (kf, cf));
+            assert_eq!(names(&d), ["c", "k"]);
+            assert_eq!(
+                destroy((&k, &kf), (&c, &cf), End::Delete, &unwatched),
+                Ok(())
+            );
+            std::fs::hard_link(&k, &c).unwrap();
+            let one = look(&k).unwrap();
+            let both = ((&*k, &one), (&*c, &one));
+            assert_eq!(told_apart(both.0, both.1), Err(Why::OneFileTwoPaths));
+            let done = destroy(both.0, both.1, End::Delete, &unwatched);
+            assert_eq!(done, Err(Why::OneFileTwoPaths));
+            assert_eq!((look(&k).unwrap(), look(&c).unwrap()), (one, one));
+            assert_eq!(names(&d), ["c", "k"]);
+            std::fs::remove_file(&k).unwrap();
+            std::fs::remove_file(&c).unwrap();
+        });
+        SEEN_TWICE.set(false);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_number_is_worth() {
+        use super::system::{mount, proof_for, Mount::*};
+        let no = Err(Why::PerhapsOneFile);
+        for (kept, copy, same, want) in [
+            (Own, Own, true, Ok(Proof::Numbers)),
+            (Own, Own, false, Ok(Proof::Numbers)),
+            (Overlay, Overlay, true, Ok(Proof::Numbers)),
+            (Overlay, Overlay, false, Ok(Proof::Time)),
+            (Own, Overlay, false, Ok(Proof::Time)),
+            (Overlay, Own, false, Ok(Proof::Time)),
+            (Another, Another, true, Ok(Proof::Name)),
+            (Another, Another, false, no.clone()),
+            (Own, Another, false, no.clone()),
+            (Another, Overlay, false, no),
+        ] {
+            assert_eq!(
+                proof_for(kept, copy, same),
+                want,
+                "{kept:?} {copy:?} {same}"
+            );
+        }
+        // The disk this is built on has its files itself, if it is one.
+        if std::env::var_os("DISKGHOST_TEST_DIR").is_none() {
+            let d = tmpdir("worth");
+            let (k, kf, ..) = two(&d);
+            assert_ne!(mount(&k, kf.id.volume), Another);
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    /// The real thing, where the tests may mount it: the folder an overlay writes to
+    /// and what it shows, both below the folder that is cleaned up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_an_overlay_shows_is_not_its_own_copy() {
+        use crate::{reclaim, ReclaimAction};
+        use std::process::Command;
+        let d = tmpdir("overlay");
+        if on_another(&d) {
+            return;
+        }
+        for part in ["lower", "upper", "work", "shown"] {
+            std::fs::create_dir(d.join(part)).unwrap();
+        }
+        let at = |p: &str| d.join(p).display().to_string();
+        let dirs = [("lower", "lower"), ("upper", "upper"), ("work", "work")];
+        let dirs = dirs.map(|(o, p)| format!("{o}dir={}", at(p))).join(",");
+        let mut mount = Command::new("mount");
+        mount.args(["-t", "overlay", "overlay", "-o", &dirs]);
+        if !mount
+            .arg(at("shown"))
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            std::fs::remove_dir_all(&d).ok();
+            return;
+        }
+        std::fs::write(d.join("shown/f"), [1; 9_000]).unwrap();
+        let seen = |p: &str| Seen {
+            path: d.join(p),
+            modified: Some(look(&d.join(p)).unwrap().modified),
+        };
+        let mut left = Vec::new();
+        for action in [ReclaimAction::Delete, ReclaimAction::Trash] {
+            for (kept, copy) in [("shown/f", "upper/f"), ("upper/f", "shown/f")] {
+                let r = reclaim(&d, &seen(kept), &[seen(copy)], 9_000, action, false);
+                left.push((r.removed, r.errors.join(" ")));
+            }
+        }
+        // A real copy goes all the same.
+        std::fs::write(d.join("copy"), [1; 9_000]).unwrap();
+        let (kept, copy) = (seen("shown/f"), seen("copy"));
+        let real = reclaim(&d, &kept, &[copy], 9_000, ReclaimAction::Delete, false);
+        let there = [d.join("shown/f"), d.join("upper/f")].map(|p| std::fs::read(p).ok());
+        let umount = Command::new("umount").arg(at("shown")).output().unwrap();
+        assert!(umount.status.success());
+        for (removed, errors) in left {
+            assert!(
+                removed == 0 && errors.contains("kept file itself"),
+                "{errors}"
+            );
+        }
+        assert_eq!((real.removed, real.errors), (1, Vec::new()));
+        assert!(there.iter().all(|c| c.as_deref() == Some(&[1; 9_000])));
         std::fs::remove_dir_all(&d).ok();
     }
 

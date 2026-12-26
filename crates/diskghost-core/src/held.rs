@@ -20,8 +20,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::careful::{
-    behind_a_link, look, look_at_both, move_new, step, unwatched, Facts, FileId, Seen, Step, Watch,
-    Why, Witness,
+    behind_a_link, look, look_again, look_at_both, move_new, step, unwatched, Facts, FileId, Seen,
+    Step, Watch, Why, Witness,
 };
 use crate::dupes::{replace_file, thrown_away};
 use crate::journal::{
@@ -762,7 +762,7 @@ impl Applying<'_> {
             std::fs::create_dir_all(folder)?;
         }
         move_new(&old, &new, &facts, &held.outside(&old, n), self.watch)?;
-        let why = match look(&job.group.keep[nth].1.path) {
+        let why = match look_again(&job.group.keep[nth].1.path) {
             Ok(now) if kept.unchanged(&now) => return Ok(()),
             // It went away with the copy: one file, seen at two paths.
             Err(Why::Gone) => Why::OneFileTwoPaths,
