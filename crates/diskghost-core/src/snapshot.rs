@@ -20,7 +20,7 @@
 //! against them, only folder changes can be reported.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -767,9 +767,32 @@ pub struct FileDelta {
     /// 0 for a removed file.
     pub new_size: u64,
     pub delta: i64,
+    /// False where only a name is new or gone and the file is not: it had, or it
+    /// keeps, another one. No space came or went with it. Written only when false.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub counted: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde asks for
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What changed between two snapshots of the same root, seen from one directory.
+///
+/// The lists of files go by name: one that is new, gone, or of another size. The
+/// figures go by space: a file with several names is once in them, in the folder of
+/// the first name that both snapshots have - so another name made or removed moves
+/// nothing from one folder to another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffReport {
     /// The directory the comparison is about (the root or a sub-folder).
@@ -815,10 +838,16 @@ pub struct DiffReport {
     pub new_files_count: u64,
     #[serde(default)]
     pub new_files_bytes: u64,
+    /// How much of `new_files_bytes`, or `removed_files_bytes`, is names alone
+    /// ([`FileDelta::counted`]). Written only where there are some.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub new_files_bytes_again: u64,
     #[serde(default)]
     pub removed_files_count: u64,
     #[serde(default)]
     pub removed_files_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub removed_files_bytes_again: u64,
     #[serde(default)]
     pub changed_files_count: u64,
     #[serde(default)]
@@ -855,15 +884,15 @@ fn signed(x: u64) -> i64 {
     i64::try_from(x).unwrap_or(i64::MAX)
 }
 
-/// A file change while diffing: (|delta|, key, old size, new size).
-type Change = (u64, Vec<u8>, u64, u64);
+/// A file change while diffing: (|delta|, key, old size, new size, counted).
+type Change = (u64, Vec<u8>, u64, u64, bool);
 
 /// The biggest `DIFF_FILE_LIMIT` file changes by |delta|.
 #[derive(Default)]
 struct TopFiles(BinaryHeap<Reverse<Change>>);
 
 impl TopFiles {
-    fn push(&mut self, key: &[u8], old: u64, new: u64) {
+    fn push(&mut self, key: &[u8], old: u64, new: u64, counted: bool) {
         let mag = old.abs_diff(new);
         if self.0.len() >= DIFF_FILE_LIMIT {
             match self.0.peek() {
@@ -873,18 +902,19 @@ impl TopFiles {
                 _ => return,
             }
         }
-        self.0.push(Reverse((mag, key.to_vec(), old, new)));
+        self.0.push(Reverse((mag, key.to_vec(), old, new, counted)));
     }
 
     fn into_list(self, root: &Path) -> Vec<FileDelta> {
         let mut v: Vec<_> = self.0.into_iter().map(|Reverse(x)| x).collect();
         v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| cmp_key(&a.1, &b.1)));
         v.into_iter()
-            .map(|(_, key, old, new)| FileDelta {
+            .map(|(_, key, old, new, counted)| FileDelta {
                 path: path_of_key(root, &key),
                 old_size: old,
                 new_size: new,
                 delta: signed(new) - signed(old),
+                counted,
             })
             .collect()
     }
@@ -909,6 +939,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
     let at_key = key_of(&new.root, at).ok_or_else(|| SnapshotError::NotInSnapshot(at.into()))?;
     let mut o = Side::new(old, new, &at_key)?;
     let mut n = Side::new(new, old, &at_key)?;
+    settle_names(&mut o, &mut n, &at_key)?;
     let mut acc = Acc {
         root: &new.root,
         at_key: &at_key,
@@ -924,8 +955,10 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
         changed_files: TopFiles::default(),
         new_count: 0,
         new_bytes: 0,
+        new_again: 0,
         gone_count: 0,
         gone_bytes: 0,
+        gone_again: 0,
         changed_count: 0,
         changed_delta: 0,
     };
@@ -942,11 +975,11 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
         };
         match ord {
             Ordering::Less => {
-                acc.one_side(&o.at, false);
+                acc.one_side(&o.at, false, o.counts());
                 o.advance()?;
             }
             Ordering::Greater => {
-                acc.one_side(&n.at, true);
+                acc.one_side(&n.at, true, n.counts());
                 n.advance()?;
             }
             Ordering::Equal => {
@@ -956,7 +989,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, at: &Path) -> Result<DiffReport, Sna
             }
         }
     }
-    let each_name_counted = !(o.more.is_empty() && n.more.is_empty());
+    let each_name_counted = o.names_added || n.names_added;
     Ok(DiffReport {
         each_name_counted,
         ..acc.finish(old, new, at)?
@@ -977,10 +1010,97 @@ struct Side<'a> {
     cut: Vec<(Vec<u8>, u64, u64)>,
     /// Every name counts: the other one is so old that it knows no better.
     each_name: bool,
-    /// Bytes and files the further names add then, for each directory whose
-    /// totals the comparison shows: the whole, the one it is about, and those
-    /// right below that.
-    more: HashMap<Vec<u8>, (u64, u64)>,
+    /// It has further names, and they were added for that.
+    names_added: bool,
+    /// Bytes and files to add, for each directory whose totals the comparison
+    /// shows: the whole, the one it is about, and those right below that.
+    more: HashMap<Vec<u8>, (i64, i64)>,
+    /// The files with several names of which the other snapshot has one too: a
+    /// name of these that is only here brings or takes no space.
+    known: HashSet<u32>,
+}
+
+/// Call `each` with every directory whose totals show what lies at `key`: the
+/// whole, the one the comparison is about, the one right below that.
+fn shown_above(key: &[u8], at: &[u8], mut each: impl FnMut(&[u8])) {
+    each(b"");
+    let from = if at.is_empty() {
+        0
+    } else if is_below(key, at) {
+        each(at);
+        at.len() + 1
+    } else {
+        return;
+    };
+    if let Some(end) = key[from..].iter().position(|&b| b == b'/') {
+        each(&key[..from + end]);
+    }
+}
+
+/// A file with several names in one snapshot, while two are held against each
+/// other.
+#[derive(Default)]
+struct Several {
+    size: u64,
+    /// The name that counts in the snapshot.
+    counts: Vec<u8>,
+    /// The first name that the other snapshot has as well, one of the file itself
+    /// before a followed link.
+    both: Option<(bool, Vec<u8>)>,
+}
+
+/// Which name counts hangs on all the names there are: one more that comes first
+/// by path would take the file out of a folder where nobody touched it. So on
+/// both sides a file is compared in the folder of the first name both know.
+fn settle_names(o: &mut Side, n: &mut Side, at: &[u8]) -> Result<(), SnapshotError> {
+    let named = |s: &Side| s.snap.names.as_ref().is_some_and(|n| !n.is_empty());
+    if o.each_name || n.each_name || !(named(o) || named(n)) {
+        return Ok(());
+    }
+    let (mut a, mut b) = (Cursor::new(o.snap)?, Cursor::new(n.snap)?);
+    let (mut in_a, mut in_b) = (HashMap::new(), HashMap::new());
+    let see = |c: &Cursor, side: &Side, both: bool, all: &mut HashMap<u32, Several>| {
+        let Some(file) = c.shared.file().filter(|_| !c.dir) else {
+            return;
+        };
+        let one = all.entry(file).or_default();
+        if !c.shared.again() {
+            (one.size, one.counts) = (c.size, c.key.clone());
+        }
+        let by_link = c.shared.by_link();
+        // They come in the order of their paths: the first stays.
+        let better = one
+            .both
+            .as_ref()
+            .map_or(true, |(link, _)| *link && !by_link);
+        if both && better && !side.is_cut(&c.key) {
+            one.both = Some((by_link, c.key.clone()));
+        }
+    };
+    a.advance()?;
+    b.advance()?;
+    while !a.done || !b.done {
+        let ord = match (a.done, b.done) {
+            (true, _) => Ordering::Greater,
+            (_, true) => Ordering::Less,
+            _ => cmp_key(&a.key, &b.key).then(b.dir.cmp(&a.dir)),
+        };
+        if ord.is_le() {
+            see(&a, o, ord.is_eq(), &mut in_a);
+        }
+        if ord.is_ge() {
+            see(&b, n, ord.is_eq(), &mut in_b);
+        }
+        if ord.is_le() {
+            a.advance()?;
+        }
+        if ord.is_ge() {
+            b.advance()?;
+        }
+    }
+    o.move_names(in_a, at);
+    n.move_names(in_b, at);
+    Ok(())
 }
 
 impl<'a> Side<'a> {
@@ -1007,7 +1127,9 @@ impl<'a> Side<'a> {
             snap,
             cut,
             each_name: other.counts_each_name(),
+            names_added: false,
             more: HashMap::new(),
+            known: HashSet::new(),
         };
         if side.each_name && snap.names.as_ref().is_some_and(|n| !n.is_empty()) {
             side.add_names(at)?;
@@ -1021,27 +1143,44 @@ impl<'a> Side<'a> {
         c.advance()?;
         while !c.done {
             if c.shared.again() && !self.is_cut(&c.key) {
-                let mut add = |dir: &[u8]| {
-                    let more = self.more.entry(dir.to_vec()).or_default();
-                    more.0 += c.size;
-                    more.1 += 1;
-                };
-                add(b"");
-                let below = at.is_empty() || is_below(&c.key, at);
-                if below && !at.is_empty() {
-                    add(at);
-                }
-                let from = if at.is_empty() { 0 } else { at.len() + 1 };
-                if let Some(end) = below
-                    .then(|| c.key[from..].iter().position(|&b| b == b'/'))
-                    .flatten()
-                {
-                    add(&c.key[..from + end]);
-                }
+                self.names_added = true;
+                shown_above(&c.key, at, |dir| self.add(dir, signed(c.size), 1));
             }
             c.advance()?;
         }
         Ok(())
+    }
+
+    fn add(&mut self, dir: &[u8], size: i64, files: i64) {
+        let more = self.more.entry(dir.to_vec()).or_default();
+        more.0 += size;
+        more.1 += files;
+    }
+
+    /// Count each file in the folder of the name both sides have.
+    fn move_names(&mut self, files: HashMap<u32, Several>, at: &[u8]) {
+        for (file, one) in files {
+            let Some((_, both)) = one.both else { continue };
+            self.known.insert(file);
+            if both == one.counts {
+                continue;
+            }
+            let size = signed(one.size);
+            // What is cut out went with its folder.
+            if !self.is_cut(&one.counts) {
+                shown_above(&one.counts, at, |dir| self.add(dir, -size, -1));
+            }
+            shown_above(&both, at, |dir| self.add(dir, size, 1));
+        }
+    }
+
+    /// Whether space came or went with the entry, where only this side has it.
+    fn counts(&self) -> bool {
+        let shared = self.at.shared;
+        self.each_name
+            || shared
+                .file()
+                .map_or(true, |file| !shared.again() && !self.known.contains(&file))
     }
 
     /// Whether an entry lies in what is cut out.
@@ -1050,10 +1189,11 @@ impl<'a> Side<'a> {
     }
 
     /// The figures of a directory as they are compared: without what is cut out at
-    /// or below it, and with the names the other side counts.
+    /// or below it, and with the names counted as they are on the other side.
     fn figures(&self, key: &[u8], size: u64, files: u64) -> (u64, u64) {
         let more = self.more.get(key).copied().unwrap_or_default();
-        let (size, files) = (size + more.0, files + more.1);
+        let size = size.saturating_add_signed(more.0);
+        let files = files.saturating_add_signed(more.1);
         let below = |cut: &[u8]| key.is_empty() || cut == key || is_below(cut, key);
         let cut = self.cut.iter().filter(|(cut, ..)| below(cut));
         cut.fold((size, files), |(s, f), (_, size, files)| {
@@ -1069,11 +1209,7 @@ impl<'a> Side<'a> {
     fn advance(&mut self) -> Result<(), SnapshotError> {
         loop {
             self.at.advance()?;
-            let c = &self.at;
-            // Counted once, a further name is no file of its own: where the first
-            // goes, the file is gone there and comes up at the next.
-            let passed_over = c.shared.again() && !self.each_name;
-            if c.done || !(passed_over || self.is_cut(&c.key)) {
+            if self.at.done || !self.is_cut(&self.at.key) {
                 break;
             }
         }
@@ -1109,8 +1245,10 @@ struct Acc<'a> {
     changed_files: TopFiles,
     new_count: u64,
     new_bytes: u64,
+    new_again: u64,
     gone_count: u64,
     gone_bytes: u64,
+    gone_again: u64,
     changed_count: u64,
     changed_delta: i64,
 }
@@ -1135,7 +1273,8 @@ impl Acc<'_> {
     }
 
     /// An entry only the older (`is_new == false`) or the newer snapshot has.
-    fn one_side(&mut self, c: &Cursor, is_new: bool) {
+    /// `counts`: its space came or went with it.
+    fn one_side(&mut self, c: &Cursor, is_new: bool, counts: bool) {
         match (self.rel(&c.key), c.dir) {
             (Rel::At, true) => {
                 let tot = Some((c.size, c.files));
@@ -1160,14 +1299,17 @@ impl Acc<'_> {
                 }
             }
             (Rel::Child | Rel::Deeper, false) if self.files_compared => {
+                let again = if counts { 0 } else { c.size };
                 if is_new {
                     self.new_count += 1;
                     self.new_bytes += c.size;
-                    self.new_files.push(&c.key, 0, c.size);
+                    self.new_again += again;
+                    self.new_files.push(&c.key, 0, c.size, counts);
                 } else {
                     self.gone_count += 1;
                     self.gone_bytes += c.size;
-                    self.gone_files.push(&c.key, c.size, 0);
+                    self.gone_again += again;
+                    self.gone_files.push(&c.key, c.size, 0, counts);
                 }
             }
             _ => {}
@@ -1203,7 +1345,7 @@ impl Acc<'_> {
             (Rel::Child | Rel::Deeper, false) if self.files_compared && o.size != n.size => {
                 self.changed_count += 1;
                 self.changed_delta += signed(n.size) - signed(o.size);
-                self.changed_files.push(&n.key, o.size, n.size);
+                self.changed_files.push(&n.key, o.size, n.size, true);
             }
             _ => {}
         }
@@ -1247,8 +1389,10 @@ impl Acc<'_> {
             changed_files_list: self.changed_files.into_list(self.root),
             new_files_count: self.new_count,
             new_files_bytes: self.new_bytes,
+            new_files_bytes_again: self.new_again,
             removed_files_count: self.gone_count,
             removed_files_bytes: self.gone_bytes,
+            removed_files_bytes_again: self.gone_again,
             changed_files_count: self.changed_count,
             changed_files_delta: self.changed_delta,
         })

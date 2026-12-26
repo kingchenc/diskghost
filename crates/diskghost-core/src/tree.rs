@@ -1529,10 +1529,83 @@ mod tests {
         assert_eq!((r.new_files_count, r.removed_files_count), (1, 1));
         assert_eq!(r.changed_files_count, 0);
         assert_eq!(r.removed_files_list[0].path, d.join("b/again.bin"));
-        // Of the new counting alone: that name took no space with it.
+        // Of the new counting alone: that name is gone, and took no space with it.
         let r = crate::diff(&new, &later, &d).unwrap();
-        assert_eq!((r.new_files_count, r.removed_files_count), (1, 0));
+        assert_eq!((r.new_files_count, r.removed_files_count), (1, 1));
+        assert_eq!(
+            (r.removed_files_bytes, r.removed_files_bytes_again),
+            (big, big)
+        );
+        assert!(!r.removed_files_list[0].counted && r.new_files_list[0].counted);
         assert_eq!(r.delta as u64, r.new_files_bytes);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The file lies where it lay, whatever other names it gets or loses.
+    #[test]
+    fn a_name_more_or_less_is_no_file_gone() {
+        let d = tmpdir("nameless");
+        write(&d.join("m/film.bin"), &[7u8; 300_000]);
+        write(&d.join("m/own.bin"), &[7u8; 50_000]);
+        std::fs::create_dir_all(d.join("z")).unwrap();
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        let take = || crate::Snapshot::capture(&scanned(&d));
+        let alone = take();
+        std::fs::hard_link(d.join("m/film.bin"), d.join("z/film2.bin")).unwrap();
+        let two = take();
+        // One that comes first by path, and counts from now on.
+        std::fs::hard_link(d.join("m/film.bin"), d.join("a/link.bin")).unwrap();
+        let three = take();
+        // The one that counted at first goes.
+        std::fs::remove_file(d.join("m/film.bin")).unwrap();
+        let moved = take();
+        let names = |list: &[crate::FileDelta]| -> Vec<(PathBuf, bool)> {
+            list.iter().map(|f| (f.path.clone(), f.counted)).collect()
+        };
+        let (film, film2, link) = ("m/film.bin", "z/film2.bin", "a/link.bin");
+        for (old, new, added, gone) in [
+            (&alone, &two, vec![film2], vec![]),
+            (&two, &three, vec![link], vec![]),
+            (&alone, &three, vec![link, film2], vec![]),
+            (&three, &moved, vec![], vec![film]),
+            (&two, &moved, vec![link], vec![film]),
+        ] {
+            for (old, new, added, gone) in [(old, new, &added, &gone), (new, old, &gone, &added)] {
+                for at in ["", "a", "m", "z"] {
+                    let at = if at.is_empty() { d.clone() } else { d.join(at) };
+                    let r = crate::diff(old, new, &at).unwrap();
+                    let said = format!("{added:?} {gone:?} at {}: {r:?}", at.display());
+                    // No space came or went, in no folder.
+                    assert_eq!((r.delta, r.files_delta), (0, 0), "{said}");
+                    assert!(r.grown.is_empty() && r.shrunk.is_empty(), "{said}");
+                    assert_eq!(r.changed_files_count, 0, "{said}");
+                    // The names alone, each where it is, and said to be only that.
+                    let here = |all: &[&str]| -> Vec<(PathBuf, bool)> {
+                        let all = all.iter().map(|p| d.join(p));
+                        all.filter(|p| p.starts_with(&at))
+                            .map(|p| (p, false))
+                            .collect()
+                    };
+                    assert_eq!(names(&r.new_files_list), here(added), "{said}");
+                    assert_eq!(names(&r.removed_files_list), here(gone), "{said}");
+                    assert_eq!(r.new_files_bytes, r.new_files_bytes_again, "{said}");
+                    assert_eq!(r.removed_files_bytes, r.removed_files_bytes_again, "{said}");
+                }
+            }
+        }
+        // The last names gone, the file is.
+        std::fs::remove_file(d.join("a/link.bin")).unwrap();
+        std::fs::remove_file(d.join("z/film2.bin")).unwrap();
+        let r = crate::diff(&moved, &take(), &d).unwrap();
+        assert_eq!(
+            names(&r.removed_files_list),
+            [(d.join(link), true), (d.join(film2), false)]
+        );
+        assert_eq!(
+            r.delta,
+            -((r.removed_files_bytes - r.removed_files_bytes_again) as i64)
+        );
+        assert_eq!(r.files_delta, -1);
         std::fs::remove_dir_all(&d).ok();
     }
 

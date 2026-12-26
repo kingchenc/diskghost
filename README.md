@@ -168,7 +168,9 @@ nothing. With `--follow-symlinks` a link to a file or folder in the scan adds
 nothing either. So the total is what `du` says, but for the space of the folders
 themselves (and, on Windows, the rounding to blocks). Snapshots of 0.13 and before
 counted every name: compared with one of those, both sides are counted that way,
-and the comparison says so.
+and the comparison says so. Between newer ones a name made or removed is listed as
+such, and moves no space from one folder to another: a file is compared in the
+folder of the first name that both snapshots have.
 
 `find` lists the largest hits first, 100 unless `--top` says otherwise, and
 counts the rest. It takes the scan's options (`--exclude`, `--threads`, `--mft`
@@ -225,7 +227,9 @@ Files with several names: `total_size`, `total_files`, `size` and `file_count` o
 listed; `"counted": false` marks those that no total has. `find` lists every name
 and sums all of them in `file_bytes`; `file_bytes_again` is the part of it that is
 further names of files counted already. A `diff` that had to count every name
-carries `"each_name_counted": true`. Each of these is there only where it says
+carries `"each_name_counted": true`; in its lists of files `"counted": false` marks
+a name that came or went while the file has others, and `new_files_bytes_again` and
+`removed_files_bytes_again` say how much of the bytes is only such names. Each of these is there only where it says
 something.
 
 Folders left out by intent are in `not_entered` (`scan`, `find` and `dupes`):
