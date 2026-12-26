@@ -631,16 +631,23 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            let stays = reclaim_arg.is_some().then(|| who_stays(&path, &groups));
             if !cli.json {
-                print_dupes(&groups);
+                print_dupes(&groups, stays.as_deref());
                 print_not_entered(&not_entered);
                 ignore::print_left_out(ignored.as_ref());
                 drives::print_kept(&remembered);
             }
-            let reclaimed = reclaim_arg.map(|arg| run_reclaim(&path, &groups, arg.into(), !apply));
+            let reclaimed = reclaim_arg.zip(stays.as_deref());
+            let reclaimed = reclaimed
+                .map(|(arg, stays)| run_reclaim(&path, &groups, stays, arg.into(), !apply));
             if cli.json {
+                let group = |nth: usize| GroupOutput {
+                    group: &groups[nth],
+                    stays: (stays.as_ref()).map(|s| groups[nth].files[s[nth]].as_path()),
+                };
                 let out = DupesOutput {
-                    groups: &groups,
+                    groups: (0..groups.len()).map(group).collect(),
                     reclaim: reclaimed.as_ref(),
                     not_entered: &not_entered,
                     ignored: ignored.as_ref(),
@@ -767,7 +774,7 @@ struct FindOutput<'a> {
 /// given and `warnings` for problems that did not stop the search.
 #[derive(Serialize)]
 struct DupesOutput<'a> {
-    groups: &'a [DupGroup],
+    groups: Vec<GroupOutput<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reclaim: Option<&'a ReclaimReport>,
     /// Folders left out by intent: network drives, other file systems.
@@ -781,6 +788,16 @@ struct DupesOutput<'a> {
     remembered: &'a [Kept],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+}
+
+/// A group of `dupes --json`.
+#[derive(Serialize)]
+struct GroupOutput<'a> {
+    #[serde(flatten)]
+    group: &'a DupGroup,
+    /// Which of its files stays when the others are reclaimed (`--reclaim`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stays: Option<&'a Path>,
 }
 
 fn print_diff(d: &DiffReport) {
@@ -1066,7 +1083,7 @@ fn print_du(r: &DuReport) {
     }
 }
 
-fn print_dupes(groups: &[DupGroup]) {
+fn print_dupes(groups: &[DupGroup], stays: Option<&[usize]>) {
     if groups.is_empty() {
         println!("No duplicates found.");
         return;
@@ -1077,7 +1094,7 @@ fn print_dupes(groups: &[DupGroup]) {
         groups.len(),
         human_size(total)
     );
-    for g in groups {
+    for (nth, g) in groups.iter().enumerate() {
         println!(
             "  {} x {} ({} wasted) [{}]",
             g.files.len(),
@@ -1085,17 +1102,26 @@ fn print_dupes(groups: &[DupGroup]) {
             human_size(g.wasted),
             &g.hash[..12]
         );
-        for f in &g.files {
-            println!("      {}", f.display());
+        let stays = stays.map(|s| s[nth]);
+        for (i, f) in g.files.iter().enumerate() {
+            let mark = if stays == Some(i) { "  [stays]" } else { "" };
+            println!("      {}{mark}", f.display());
         }
         println!();
     }
 }
 
-/// Reclaim space across all groups, keeping the likely original of each.
+/// Which file of each group stays when the others are reclaimed: the likely original.
+fn who_stays(root: &Path, groups: &[DupGroup]) -> Vec<usize> {
+    let originals = Originals::below(root);
+    groups.iter().map(|g| originals.of(&g.files)).collect()
+}
+
+/// Reclaim space across all groups; of each the file that `stays` names is kept.
 fn run_reclaim(
     root: &Path,
     groups: &[DupGroup],
+    stays: &[usize],
     action: ReclaimAction,
     dry_run: bool,
 ) -> ReclaimReport {
@@ -1106,12 +1132,10 @@ fn run_reclaim(
         left: Vec::new(),
         dry_run,
     };
-    let originals = Originals::below(root);
-    for g in groups {
+    for (g, &kept) in groups.iter().zip(stays) {
         if g.files.len() < 2 {
             continue;
         }
-        let kept = originals.of(&g.files);
         let copies = (0..g.files.len()).filter(|i| *i != kept);
         let copies: Vec<Seen> = copies.map(|i| g.seen(i)).collect();
         let report = reclaim(root, &g.seen(kept), &copies, g.size, action, dry_run);

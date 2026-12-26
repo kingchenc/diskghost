@@ -140,7 +140,7 @@ diskghost du D:\Projects D:\Media --each
 **Nothing is deleted by accident:** `dupes --reclaim` and `rm` only show what they would do until you add `--apply`.
 
 ```bash
-diskghost dupes "D:\Media" --reclaim trash            # shows what would happen
+diskghost dupes "D:\Media" --reclaim trash            # shows what would happen, and which file stays
 diskghost dupes "D:\Media" --reclaim trash --apply    # does it (or: delete, hardlink)
 
 diskghost rm "D:\old_project" --trash --apply         # a file or a whole folder
@@ -262,7 +262,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 | `diff` | what grew, shrank, was added and removed: folders and files |
 | `find` | `files`, `dirs`, `file_bytes`, `hits` (`path`, `kind`, `size`), `not_listed`, `links`; `taken_at` for a kept scan |
 | `du` | `paths` (`allocated`, `apparent`, `length`, `files`, `dirs`, `links`, `file_links`, `odd`, `skipped`, `children`), `shared` |
-| `dupes` | `groups` (`hash`, `size`, `files`, `wasted`), with `--reclaim` also `reclaim` |
+| `dupes` | `groups` (`hash`, `size`, `files`, `wasted`), with `--reclaim` also `stays` in each group, the file that is kept, and `reclaim` |
 | `dupes --everywhere` | `groups` (`hash`, `size`, `saves`, `files` with `path`, `drive`, `offline`), `likely`, `same_size`, `drives` |
 | `find --everywhere` | as `find`, each hit with `drive` and `offline`; `drives` |
 | `drives` | each drive: `id`, `label`, `state`, `at`, `last_seen`, `files`, `folders`, `unreadable` (what is remembered of it is damaged) |

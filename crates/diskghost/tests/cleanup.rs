@@ -74,6 +74,29 @@ fn what_is_named_as_a_copy_goes_first() {
     let group: serde_json::Value = serde_json::from_str(largest).unwrap();
     let kept = group["keep"][0]["path"].as_str().unwrap();
     assert!(kept.ends_with("copies/a.bin"), "{kept}");
+    // Which one stays is said before anything goes, and nothing else changed for it.
+    let dupes = ["dupes", "root", "--min-mb", "0", "--json"];
+    let with = |more: &[&str]| run(&d, &[&dupes[..], more].concat());
+    let (plain, dry) = (json(&with(&[])), json(&with(&["--reclaim", "delete"])));
+    let stays = |g: &serde_json::Value| Path::new(g["stays"].as_str().unwrap()).to_path_buf();
+    let in_root = |name: &str| Path::new("root").join(name);
+    let mut groups = dry["groups"].as_array().unwrap().clone();
+    assert_eq!(stays(&groups[0]), in_root("copies").join("a.bin"));
+    assert_eq!(groups[0]["files"].as_array().unwrap().len(), 2);
+    assert!(groups[1..].iter().all(|g| {
+        let stays = stays(g);
+        [in_root("one"), in_root("two")].contains(&stays)
+    }));
+    for g in &mut groups {
+        g.as_object_mut().unwrap().remove("stays");
+    }
+    assert_eq!(plain["groups"], serde_json::Value::from(groups));
+    let said = text(&run(&d, &[&dupes[..4], &["--reclaim", "delete"]].concat()));
+    let marked: Vec<&str> = said.lines().filter(|l| l.contains("[stays]")).collect();
+    assert_eq!(marked.len(), 3, "{said}");
+    assert!(marked[0].ends_with("a.bin  [stays]"), "{said}");
+    assert!(!text(&run(&d, &dupes[..4])).contains("[stays]"));
+
     let out = run(
         &d,
         &[
@@ -173,29 +196,6 @@ fn drives_are_remembered_searched_and_forgotten() {
     ] {
         assert!(!run(&d, args).status.success(), "{args:?}");
     }
-    // By the place it was at last, as people write that.
-    ok(&["drives", "forget", at.trim_end_matches('\\')]);
-    assert_eq!(json(&ok(&["drives", "--json"])), serde_json::json!([]));
-    assert!(d.join("root/one").exists());
-
-    let plan = [
-        "plan",
-        "root",
-        "-o",
-        "p.jsonl",
-        "--min-mb",
-        "0",
-        "--remember",
-        "--json",
-    ];
-    assert_eq!(json(&ok(&plan))["remembered"][0]["drive"], id);
-    let found = json(&ok(&["dupes", "--everywhere", "--min-mb", "0", "--json"]));
-    assert_eq!(found["groups"].as_array().unwrap().len(), 2);
-    assert!(found["groups"][0]["saves"].as_u64().unwrap() > 0);
-    std::fs::remove_dir_all(&d).ok();
-}
-
-#[test]
     // Damaged it is still there, and every way to look at it says so.
     let good = std::fs::read(&about).unwrap();
     assert_eq!(drive(0)["unreadable"], false);
@@ -223,6 +223,29 @@ fn drives_are_remembered_searched_and_forgotten() {
         assert!(!run(&d, &["drives", "forget", none]).status.success());
     }
     std::fs::write(&about, good).unwrap();
+    // By the place it was at last, as people write that.
+    ok(&["drives", "forget", at.trim_end_matches('\\')]);
+    assert_eq!(json(&ok(&["drives", "--json"])), serde_json::json!([]));
+    assert!(d.join("root/one").exists());
+
+    let plan = [
+        "plan",
+        "root",
+        "-o",
+        "p.jsonl",
+        "--min-mb",
+        "0",
+        "--remember",
+        "--json",
+    ];
+    assert_eq!(json(&ok(&plan))["remembered"][0]["drive"], id);
+    let found = json(&ok(&["dupes", "--everywhere", "--min-mb", "0", "--json"]));
+    assert_eq!(found["groups"].as_array().unwrap().len(), 2);
+    assert!(found["groups"][0]["saves"].as_u64().unwrap() > 0);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn the_ignore_list_is_kept_and_gone_by() {
     let d = scratch("ignore");
     let ok = |args: &[&str]| {
