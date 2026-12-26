@@ -25,6 +25,8 @@ const WAIT: u64 = 25;
 const WAIT_MOST: u64 = 50;
 /// So much room a list takes in an answer. It ends before, and says where it goes on.
 const LIST_BYTES: usize = 24_000;
+/// The app shows groups of files from this size on, until its user asks for smaller ones.
+const APP_SHOWS_FROM: u64 = 1 << 20;
 /// How many files of one group are named.
 const FILES_OF_GROUP: usize = 20;
 /// How many of what is only said beside: links, folders not entered.
@@ -57,6 +59,8 @@ pub struct Everywhere {
 pub struct Proposal {
     plan: PlanSummary,
     first: Vec<PlanGroup>,
+    /// Smaller files than the app shows at first may be in it.
+    small: bool,
 }
 
 pub struct Tools {
@@ -602,6 +606,9 @@ fn proposed(p: &Proposal) -> Value {
         "nothing_was_changed": true,
         "for_the_user": "In the Diskghost app, \"Open a plan…\" opens this file. There each file can be switched on or off, and only there, by the user, is it carried out.",
     });
+    if p.small {
+        out["for_the_user_too"] = "The app shows files from 1 MB on at first: with 0 in the field \"from … MB\" the smaller ones of this plan are seen too.".into();
+    }
     let names = |files: &[diskghost_core::PlanFile]| {
         list(files, FILES_OF_GROUP, |f| f.place.shown.as_str().into()).0
     };
@@ -672,7 +679,8 @@ fn propose(
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let now = now.unwrap_or_default();
-    let name = format!("proposal-{}-{:09}.jsonl", now.as_secs(), now.subsec_nanos());
+    let day = format_timestamp(now.as_secs()).replace(':', "-");
+    let name = format!("proposal {day} {:09}.jsonl", now.subsec_nanos());
     // It never writes over a file that is there.
     let plan = write_plan(roots, &dir.join(name), opts, p, None).map_err(|e| e.to_string())?;
     let mut read = Plan::open(&plan.file).map_err(|e| e.to_string())?;
@@ -683,7 +691,8 @@ fn propose(
             None => break,
         }
     }
-    Ok(Proposal { plan, first })
+    let small = opts.min_size < APP_SHOWS_FROM;
+    Ok(Proposal { plan, first, small })
 }
 
 impl Tools {

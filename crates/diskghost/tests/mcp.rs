@@ -282,6 +282,7 @@ fn every_tool_answers_and_leaves_all_as_it_is() {
         assert_eq!(plan["left_out_by_ignore_list"]["folders"], 1);
         let file = PathBuf::from(plan["file"].as_str().unwrap());
         assert_eq!(file.parent().unwrap(), d.join("data").join("proposals"));
+        assert!(plan["for_the_user_too"].is_string());
         files.push(file);
     }
     // Each time a new one, and one the program itself takes for a plan.
