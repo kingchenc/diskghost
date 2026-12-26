@@ -387,9 +387,8 @@ impl Builder {
                 break;
             }
             let local = Options {
-                mft: false,
                 max_depth: opts.max_depth.map(|m| m.saturating_sub(depth)),
-                ..opts.clone()
+                ..opts.by_folders()
             };
             if local.max_depth == Some(0) {
                 continue;
@@ -408,11 +407,68 @@ impl Builder {
     }
 }
 
+/// Fill `b` the way that is asked for, or that pays where that is left open. Returns the
+/// engine used and, if the MFT was asked for but not used, why.
+#[cfg(windows)]
+fn fill(
+    b: &mut Builder,
+    root: &Path,
+    opts: &Options,
+    progress: &Progress,
+) -> (Engine, Option<String>) {
+    use crate::mft::Pays;
+    match crate::mft::pays(root, opts) {
+        Pays::Folders => return fill_by(b, root, opts, progress),
+        Pays::Table => {}
+        Pays::TableAfter(most) => {
+            if walk_for(most, b, root, opts, progress) {
+                return (Engine::Walk, None);
+            }
+        }
+    }
+    let by_table = Options {
+        mft: true,
+        ..opts.clone()
+    };
+    // Nobody asked for the table, so nobody is told where it could not be read.
+    (fill_by(b, root, &by_table, progress).0, None)
+}
+
+/// Fill `b` folder by folder if that takes no longer than `most`; else nothing came of
+/// it, and all is as before.
+#[cfg(windows)]
+fn walk_for(
+    most: std::time::Duration,
+    b: &mut Builder,
+    root: &Path,
+    opts: &Options,
+    progress: &Progress,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (files, bytes) = (progress.files(), progress.bytes());
+    let enough = std::sync::Arc::new(AtomicBool::new(false));
+    let (part, started) = (progress.part(&enough), std::time::Instant::now());
+    walk(root, &opts.by_folders(), &part, |batch| {
+        if started.elapsed() > most {
+            enough.store(true, Ordering::Relaxed);
+        } else {
+            b.add(batch);
+        }
+    });
+    if !enough.load(Ordering::Relaxed) || progress.cancelled() {
+        return true;
+    }
+    *b = builder(root);
+    progress.set_counts(files, bytes);
+    progress.forget_last();
+    false
+}
+
 /// Fill `b` from the MFT if asked and possible (no exclusions: those need
 /// paths), else from the directory walk. Returns the engine used and, if the
 /// MFT was asked for but not used, why.
 #[cfg(windows)]
-fn fill(
+fn fill_by(
     b: &mut Builder,
     root: &Path,
     opts: &Options,
@@ -431,11 +487,7 @@ fn fill(
         return match direct {
             Ok(()) => (Engine::Mft, None),
             Err(e) => {
-                let walk_opts = Options {
-                    mft: false,
-                    ..opts.clone()
-                };
-                let (engine, _) = walk(root, &walk_opts, progress, |batch| b.add(batch));
+                let (engine, _) = walk(root, &opts.by_folders(), progress, |batch| b.add(batch));
                 (engine, Some(e.to_string()))
             }
         };
@@ -1469,6 +1521,32 @@ mod tests {
         assert_eq!(tree.others, [root.join(r"b\link")]);
         assert_eq!(walked.others, [d.join(r"b\link")]);
         assert_eq!(tree.root_report(0).total_size, big + own);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A scan that is broken off, to go on by the file table, leaves nothing behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_that_takes_too_long_begins_anew() {
+        use std::time::Duration;
+        let (d, big, own) = with_names("anew");
+        let (opts, p) = (Options::default(), Progress::default());
+        p.record();
+        p.set_counts(3, 5);
+        let mut b = builder(&d);
+        assert!(!walk_for(Duration::ZERO, &mut b, &d, &opts, &p));
+        assert_eq!((p.files(), p.bytes(), p.cancelled()), (3, 5, false));
+        assert!(b.pending.is_empty() && b.tree.nodes.len() == 1);
+        assert!(p.recorded().is_empty());
+        // In time, it is a scan like any other; and it is written down once.
+        p.set_counts(0, 0);
+        assert!(walk_for(Duration::from_secs(600), &mut b, &d, &opts, &p));
+        assert_eq!(p.files(), 4);
+        assert_eq!(p.recorded().len(), 1);
+        assert_eq!(b.finish(false).root_report(0).total_size, big + own);
+        // The user's word ends it for good.
+        p.cancel();
+        assert!(walk_for(Duration::ZERO, &mut builder(&d), &d, &opts, &p));
         std::fs::remove_dir_all(&d).ok();
     }
 

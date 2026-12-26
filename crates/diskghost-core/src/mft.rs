@@ -14,12 +14,14 @@
 //! followed, NTFS metafiles (`$MFT`, `$Extend`, …) left out.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{c_void, OsString};
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use rayon::prelude::*;
 
@@ -49,6 +51,103 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 /// name of the stream that holds what it is then.
 const PACKED: u32 = 0x8000_0017;
 const PACKED_STREAM: &str = "WofCompressedData";
+
+/// How a folder is best read, where both ways can be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pays {
+    /// Folder by folder.
+    Folders,
+    /// By the table.
+    Table,
+    /// Folder by folder, and by the table once that has taken so long: then it takes
+    /// about twice as long as the better way at most, whatever is in the folder and
+    /// whether it was read before.
+    TableAfter(Duration),
+}
+
+/// Which way pays for `root`, where [`Options::mft_where_it_pays`] asks.
+pub(crate) fn pays(root: &Path, opts: &Options) -> Pays {
+    if opts.mft || !opts.mft_where_it_pays || opts.follow_symlinks {
+        return Pays::Folders;
+    }
+    let Ok(at) = std::path::absolute(root) else {
+        return Pays::Folders;
+    };
+    // Only an administrator is told, and only of NTFS.
+    let Some(records) = drive_letter(&at).and_then(records) else {
+        return Pays::Folders;
+    };
+    if opts.max_depth.is_some() {
+        // How much lies so far up nobody knows.
+        return way(false, None, records);
+    }
+    let whole = at.parent().is_none();
+    let known = || crate::drives::files_known(&crate::data_dir()?, &at);
+    way(whole, if whole { None } else { known() }, records)
+}
+
+/// The same for a `whole` drive, or a folder of so many `files`, on a drive whose table
+/// has so many `records`.
+fn way(whole: bool, files: Option<u64>, records: u64) -> Pays {
+    /// The table is read as a whole. A folder with a sixteenth of it takes about as long
+    /// folder by folder where it was read before, and else many times as long.
+    const PART: u64 = 16;
+    /// What reading the table takes, as measured on GitHub's machines.
+    const FIRST: Duration = Duration::from_millis(300);
+    const EACH: Duration = Duration::from_nanos(3000);
+    if whole || files.is_some_and(|f| f.saturating_mul(PART) >= records) {
+        return Pays::Table;
+    }
+    let records = u32::try_from(records).unwrap_or(u32::MAX);
+    Pays::TableAfter(FIRST + EACH.saturating_mul(records))
+}
+
+/// How many records the table of this drive has. Asked, and not read: the first reading
+/// from a drive can take a second where much was written to it.
+fn records(letter: char) -> Option<u64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            code: u32,
+            input: *const c_void,
+            input_len: u32,
+            output: *mut c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    const GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
+    let volume = open_volume(letter).ok()?;
+    // NTFS_VOLUME_DATA_BUFFER
+    let mut data = [0u64; 12];
+    let mut got = 0u32;
+    // SAFETY: an open handle, and a buffer as long as said.
+    let done = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle().cast(),
+            GET_NTFS_VOLUME_DATA,
+            std::ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            std::mem::size_of_val(&data) as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    // The length of a record in bytes, and of all of the table that is in use.
+    let (record, table) = (data[6] & 0xFFFF_FFFF, data[7]);
+    (done != 0 && got as usize >= 64 && record > 0).then(|| table / record)
+}
+
+/// The volume itself, which only an administrator can open. It stays usable.
+fn open_volume(letter: char) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7) // read | write | delete
+        .open(format!(r"\\.\{letter}:"))
+}
 
 /// Why the MFT could not be used.
 #[derive(Debug)]
@@ -493,13 +592,7 @@ fn read_table(
     let letter = drive_letter(root).ok_or(MftError::NotADrive)?;
     // Buffered on purpose: reading without the cache was measured to be no
     // faster the first time, and through it a repeated scan comes from RAM.
-    let open = || {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(7) // read | write | delete: the volume stays usable
-            .open(format!(r"\\.\{letter}:"))
-            .map_err(MftError::Open)
-    };
+    let open = || open_volume(letter).map_err(MftError::Open);
     let volume = open()?;
     trace.mark("open volume");
 
@@ -762,6 +855,7 @@ impl Table {
         threads: Option<usize>,
         progress: &Progress,
     ) -> Result<Table, MftError> {
+        let root = &std::path::absolute(root).map_err(MftError::Io)?;
         let mut trace = Trace::new();
         let nodes = read_table(root, threads, progress, &mut trace)?;
         let mut links: Vec<Link> = Vec::new();
@@ -825,6 +919,7 @@ impl Table {
     /// The record of the folder `root` names (matched without regard to
     /// case, like Windows does) and its path as spelled on disk.
     pub(crate) fn find(&self, root: &Path) -> Result<u64, MftError> {
+        let root = std::path::absolute(root).map_err(MftError::Io)?;
         let mut at = ROOT;
         for c in root.components() {
             match c {
@@ -965,9 +1060,8 @@ pub(crate) fn walk_cloud(
             break;
         }
         let local = Options {
-            mft: false,
             max_depth: opts.max_depth.map(|m| m.saturating_sub(*depth)),
-            ..opts.clone()
+            ..opts.by_folders()
         };
         if local.max_depth == Some(0) {
             continue;
@@ -1164,6 +1258,46 @@ mod tests {
             told(&[(40, packed(file(0, &name)))]),
             (false, (0, 1_000_000))
         );
+    }
+
+    #[test]
+    fn the_table_is_read_where_it_pays() {
+        let after = |us| Pays::TableAfter(Duration::from_micros(us));
+        assert_eq!(way(true, None, 1_000_000), Pays::Table);
+        // A large part of it, a small one, and one of which nobody knows.
+        assert_eq!(way(false, Some(62_500), 1_000_000), Pays::Table);
+        assert_eq!(way(false, Some(62_499), 1_000_000), after(3_300_000));
+        assert_eq!(way(false, None, 1_000_000), after(3_300_000));
+        assert_eq!(way(false, Some(3), 100), after(300_300));
+
+        let system = PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap()));
+        let asked = Options {
+            mft_where_it_pays: true,
+            ..Options::default()
+        };
+        // Not asked for, asked for anyway, or not possible.
+        let mft = true;
+        let follow_symlinks = true;
+        for opts in [
+            Options::default(),
+            Options {
+                mft,
+                ..asked.clone()
+            },
+            Options {
+                follow_symlinks,
+                ..asked.clone()
+            },
+        ] {
+            assert_eq!(pays(&system, &opts), Pays::Folders);
+        }
+        assert_eq!(pays(Path::new(r"\\server\share"), &asked), Pays::Folders);
+        // A drive of this machine, where the test has the right to ask.
+        let can = open_volume(drive_letter(&system).unwrap()).is_ok();
+        let want = if can { Pays::Table } else { Pays::Folders };
+        assert_eq!(pays(&system, &asked), want);
+        let below = pays(&system.join("no such folder"), &asked);
+        assert_eq!(matches!(below, Pays::TableAfter(_)), can, "{below:?}");
     }
 
     #[test]

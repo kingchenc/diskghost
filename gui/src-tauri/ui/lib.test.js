@@ -173,7 +173,11 @@ test("mergeSettings keeps valid values and repairs the rest", () => {
   // Settings saved before version 2 drop the old "2 at once" default.
   assert.equal(lib.mergeSettings({ parallel: 2 }).parallel, lib.DEFAULT_SETTINGS.parallel);
   assert.equal(lib.mergeSettings({ version: 2, parallel: 2 }).parallel, 2);
-  assert.equal(lib.mergeSettings({ engine: "turbo" }).engine, "fast");
+  assert.equal(lib.mergeSettings({ engine: "turbo" }).engine, "auto");
+  // "fast" was the default before version 3; the other engines had been chosen.
+  assert.equal(lib.mergeSettings({ version: 2, engine: "fast" }).engine, "auto");
+  assert.equal(lib.mergeSettings({ version: 2, engine: "mft" }).engine, "mft");
+  assert.equal(lib.mergeSettings({ version: 3, engine: "fast" }).engine, "fast");
 });
 
 test("activeExcludes unions templates and custom patterns", () => {

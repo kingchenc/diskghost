@@ -183,6 +183,9 @@ pub(crate) struct Folder {
     #[serde(flatten)]
     pub(crate) place: Place,
     pub(crate) read: u64,
+    /// How many files it had. 0.15.0 did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) files: Option<u64>,
 }
 
 /// What is written of a drive beside its files.
@@ -255,6 +258,24 @@ fn dir_of(data: &Path, volume: &Volume) -> Option<PathBuf> {
 pub(crate) fn id_of(volume: &Volume) -> Option<String> {
     let dir = dir_of(Path::new(""), volume)?;
     Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
+/// How many files the folder `at` had when it was read last, or those in it that were:
+/// as far as that is remembered in `data`.
+#[cfg(any(windows, test))]
+pub(crate) fn files_known(data: &Path, at: &Path) -> Option<u64> {
+    let own = std::fs::canonicalize(at).ok()?;
+    let mut volumes = Volumes::default();
+    let (nth, below) = volumes.of(&own).ok()?;
+    let about = About::read(&dir_of(data, &volumes.all[nth as usize].0)?).ok()??;
+    let own = key_of(&below)?;
+    let key = |f: &Folder| f.place.below().and_then(|b| key_of(&b)).unwrap_or_default();
+    let read = about.folders.iter().map(|f| (key(f), f.files));
+    let read: Vec<_> = read.filter(|(key, _)| is_within(key, &own)).collect();
+    // One that was read by itself can lie in another one.
+    let outermost = |key: &Vec<u8>| !read.iter().any(|(k, _)| k != key && is_within(key, k));
+    let files = read.iter().filter(|(key, _)| outermost(key));
+    files.filter_map(|(_, files)| *files).reduce(|a, b| a + b)
 }
 
 /// Do `f` while no other program writes what is remembered.
@@ -917,14 +938,16 @@ impl<'a> Part<'a> {
         about.volume = self.volume.clone();
         about.label = crate::volume::label(&self.root);
         about.last_seen = now();
+        // Of more than one way to a drive nobody knows which file came by which.
+        let files = (self.ways.len() == 1).then_some(news.listed);
         for way in &self.ways {
-            self.was_read(&mut about.folders, way);
+            self.was_read(&mut about.folders, way, files);
         }
         about.write(dir)
     }
 
     /// A folder was read: those below it are a part of it.
-    fn was_read(&self, folders: &mut Vec<Folder>, way: &Way) {
+    fn was_read(&self, folders: &mut Vec<Folder>, way: &Way, files: Option<u64>) {
         let key = |f: &Folder| f.place.below().and_then(|b| key_of(&b)).unwrap_or_default();
         if self.from.whole {
             folders.retain(|f| !is_within(&key(f), &way.volume));
@@ -936,6 +959,7 @@ impl<'a> Part<'a> {
         folders.push(Folder {
             place: Place::new(0, &below, shown),
             read: self.from.read,
+            files,
         });
         folders.sort_by(|a, b| a.place.path.cmp(&b.place.path));
     }
@@ -943,11 +967,13 @@ impl<'a> Part<'a> {
     fn news(&self, dir: &Path, rules: &Rules, hide_held: bool) -> std::io::Result<News> {
         let mut old = Memory::open(dir)?;
         let mut news = News::new()?;
-        let mut new = (0..self.folders.len()).flat_map(|nth| {
+        let listed = std::cell::Cell::new(0);
+        let new = (0..self.folders.len()).flat_map(|nth| {
             let folder = self.folders[nth].0.as_slice();
             let all = self.files(nth);
             all.map(move |(name, p)| (folder, name, self.facts(folder, name, p)))
         });
+        let mut new = new.inspect(|_| listed.set(listed.get() + 1));
         let mut next = new.next();
         let mut last: Option<(Vec<u8>, Silent)> = None;
         while let Some((folder, name, was)) = old.next()? {
@@ -983,6 +1009,7 @@ impl<'a> Part<'a> {
             news.put(f, n, &p)?;
             next = new.next();
         }
+        news.listed = listed.get();
         news.finish()
     }
 }
@@ -1023,6 +1050,8 @@ struct News {
     old: u64,
     new: u64,
     gone: u64,
+    /// How many were listed now.
+    listed: u64,
 }
 
 impl News {
@@ -1034,6 +1063,7 @@ impl News {
             old: 0,
             new: 0,
             gone: 0,
+            listed: 0,
         })
     }
     fn put(&mut self, folder: &[u8], name: &[u8], p: &Past) -> std::io::Result<()> {

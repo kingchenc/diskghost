@@ -106,6 +106,8 @@ struct WalkOpts {
     threads: Option<usize>,
     /// Read the NTFS Master File Table (needs administrator rights).
     mft: bool,
+    /// The same where it pays, if this window has those rights: none are asked for.
+    mft_where_it_pays: bool,
     /// Leave the holding folders of clean-up plans out.
     hide_held: bool,
     /// Remember the files, for searches over all drives.
@@ -120,6 +122,7 @@ impl WalkOpts {
             exclude: self.exclude.clone(),
             threads: self.threads,
             mft: self.mft,
+            mft_where_it_pays: self.mft_where_it_pays,
             hide_held: self.hide_held,
             // Network drives on the way are named, not read: the user scans one
             // by choosing it.
@@ -383,6 +386,7 @@ fn build_tree(
         Err(why) => {
             let walk_opts = Options {
                 mft: false,
+                mft_where_it_pays: false,
                 ..opts.to_options()
             };
             let mut tree = ScanTree::build(path, &walk_opts, progress);

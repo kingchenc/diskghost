@@ -254,14 +254,19 @@ fn walk_by(
 ) -> (Engine, Option<String>) {
     // Why the MFT was asked for but not used.
     let mut fallback = None;
-    if opts.mft {
+    // What was handed over cannot be taken back, so there is no changing over here.
+    #[cfg(windows)]
+    let pays = crate::mft::pays(root, opts) == crate::mft::Pays::Table;
+    #[cfg(not(windows))]
+    let pays = false;
+    if opts.mft || pays {
         #[cfg(windows)]
         if opts.follow_symlinks {
             fallback = Some("links are followed only by the directory walk".to_string());
         } else {
             match crate::mft::walk(root, opts, progress, sink) {
                 Ok(()) => return (Engine::Mft, None),
-                Err(e) => fallback = Some(e.to_string()),
+                Err(e) => fallback = opts.mft.then(|| e.to_string()),
             }
         }
         #[cfg(not(windows))]

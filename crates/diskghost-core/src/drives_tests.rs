@@ -504,6 +504,39 @@ fn what_was_learned_last_does_not_vanish() {
     c.done();
 }
 
+/// How large a folder is, is known from the last time it was read.
+#[test]
+fn how_many_files_a_folder_had_is_known() {
+    let c = Case::new("known");
+    for i in 0..30 {
+        c.put(&format!("{}/{i}", ["a", "a/b", "c"][i % 3]), &[1; 100]);
+    }
+    let known = |at: &str| files_known(&c.data, &c.root.join(at));
+    let scan = |at: &str| {
+        c.scan(&c.root.join(at), &Options::default());
+    };
+    assert_eq!(known(""), None);
+    scan("a/b");
+    assert_eq!((known("a/b"), known("c")), (Some(10), None));
+    // Of the one above so many are known at least.
+    assert_eq!(known("a"), Some(10));
+    scan("c");
+    assert_eq!(known(""), Some(20));
+    scan("a");
+    std::fs::remove_file(c.root.join("a/0")).unwrap();
+    scan("a");
+    assert_eq!(known("a"), Some(19));
+    // One that was read by itself once more is not counted twice.
+    scan("a/b");
+    assert_eq!((known("a"), known("")), (Some(19), Some(29)));
+    scan("");
+    assert_eq!((known(""), known("a")), (Some(29), None));
+    // What 0.15.0 wrote does not say it.
+    c.about(|a| a.folders.iter_mut().for_each(|f| f.files = None));
+    assert_eq!(known(""), None);
+    c.done();
+}
+
 /// Stopped after the files were written, and before what is said of them: the number
 /// of files is right again after the next scan, also where that finds nothing new.
 #[test]
