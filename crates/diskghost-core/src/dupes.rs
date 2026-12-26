@@ -794,28 +794,29 @@ fn fill(f: &mut std::fs::File, piece: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// See the module docs. `cache` is read, and learns each file as it is read: a
-/// search broken off leaves everything it knew and what this one added. Only one
-/// that ran to its end drops the files below `root` it no longer found.
-pub(crate) fn find(
+/// See the module docs. The `cache`, where there is one, is read, and learns each file as
+/// it is read: a search broken off leaves everything it knew and what this one added. Only
+/// one that ran to its end drops the files below `root` it no longer found.
+pub(crate) fn find<'a>(
     root: &Path,
     min_size: u64,
     opts: &Options,
     progress: &Progress,
-    cache: &HashCache,
+    cache: impl Into<Option<&'a HashCache>>,
 ) -> Vec<DupGroup> {
     find_watched(root, min_size, opts, progress, cache, &|_| {})
 }
 
 /// [`find`], telling `read` of every file it has read from the disk.
-fn find_watched(
+fn find_watched<'a>(
     root: &Path,
     min_size: u64,
     opts: &Options,
     progress: &Progress,
-    cache: &HashCache,
+    cache: impl Into<Option<&'a HashCache>>,
     read: &(dyn Fn(&Path) + Sync),
 ) -> Vec<DupGroup> {
+    let cache = cache.into();
     // 1. Every file big enough; duplicates group by *logical* (content) size.
     // Trash folders hold what was just reclaimed: never duplicates to act on.
     let opts = &without_thrown_away(opts);
@@ -851,21 +852,22 @@ fn find_watched(
         *per_size.entry(c.size).or_default() += 1;
     }
     cands.retain(|c| per_size[&c.size] > 1);
+    cands.shrink_to_fit();
     drop(per_size);
     // What only the cloud has would be fetched to be read. The others are not asked: each
     // says it once more when it is opened.
     let in_cloud = |c: &Cand| crate::careful::look(&c.path) == Err(Why::InTheCloud);
-    let kept = cands
-        .into_par_iter()
-        .filter(|c| !c.perhaps_in_cloud || !in_cloud(c));
-    let mut cands: Vec<Cand> = kept.collect();
+    if cands.iter().any(|c| c.perhaps_in_cloud) {
+        let here = |c: &Cand| !c.perhaps_in_cloud || !in_cloud(c);
+        cands = cands.into_par_iter().filter(here).collect();
+    }
     // Not as the walk's threads came by: the same each time, and on a hard disk
     // what is close by path is mostly close on the disk. A file's own names come
     // before links to it: the first stands for all of them.
     cands.sort_unstable_by(|a, b| (a.by_link, &a.path).cmp(&(b.by_link, &b.path)));
     let how = Comparing {
         threads: crate::disk::readers(opts.threads, root),
-        cache: Some(cache),
+        cache,
         progress,
         phases: true,
         read,
@@ -873,12 +875,11 @@ fn find_watched(
     let Some(alike) = compare(&mut cands, &how) else {
         return Vec::new();
     };
-    let there = cands
-        .iter()
-        .filter(|c| c.known.is_some())
-        .map(|c| c.path.as_path())
-        .collect();
-    cache.keep_only(root, &there, &left_out, &Rules::new(root, opts));
+    if let Some(cache) = cache {
+        let read = cands.iter().filter(|c| c.known.is_some());
+        let there = read.map(|c| c.path.as_path()).collect();
+        cache.keep_only(root, &there, &left_out, &Rules::new(root, opts));
+    }
 
     let mut groups: Vec<DupGroup> = alike
         .into_iter()
@@ -978,22 +979,26 @@ pub(crate) fn compare(cands: &mut [Cand], how: &Comparing<'_>) -> Option<Vec<Sam
     // Collapse hard links (one physical file reached by several paths), then
     // keep only files whose size and both ends match another file.
     let mut seen_ids: HashSet<(u64, Id)> = HashSet::new();
-    let mut by_sample: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
+    let mut one_each: Vec<usize> = Vec::with_capacity(cands.len());
     for (i, c) in cands.iter().enumerate() {
-        let Some(k) = c.known else { continue };
-        if c.id.is_some_and(|id| !seen_ids.insert((c.size, id))) {
-            continue;
+        if c.known.is_some() && c.id.is_none_or(|id| seen_ids.insert((c.size, id))) {
+            one_each.push(i);
         }
-        by_sample.entry((c.size, k.sample)).or_default().push(i);
     }
+    drop(seen_ids);
+    // Those with the same ends stand side by side: a list for each would need more
+    // memory than all the rest of what is known of them.
+    let ends = |i: &usize| (cands[*i].size, cands[*i].known.map(|k| k.sample));
+    one_each.sort_unstable_by_key(ends);
     // Of a drive that is not there not all can be read: one alone needs no reading.
-    let whole = |v: &Vec<usize>| v.iter().filter(|i| cands[**i].can_be_whole()).count();
-    let mut alike: Vec<usize> = by_sample
-        .into_values()
+    let whole = |v: &[usize]| v.iter().filter(|i| cands[**i].can_be_whole()).count();
+    let mut alike: Vec<usize> = one_each
+        .chunk_by(|a, b| ends(a) == ends(b))
         .filter(|v| v.len() > 1 && whole(v) > 1)
         .flatten()
+        .copied()
         .collect();
-
+    drop(one_each);
     alike.sort_unstable();
     // 3. Whole-file hashes for whatever still looks alike, in parallel.
     let need: Vec<usize> = alike

@@ -709,7 +709,7 @@ pub fn find_duplicates_with_progress(
     opts: &Options,
     progress: &Progress,
 ) -> Vec<DupGroup> {
-    dupes::find(root, min_size, opts, progress, &HashCache::new())
+    dupes::find(root, min_size, opts, progress, None)
 }
 
 /// [`find_duplicates_with_progress`] that takes hashes from `cache` for files
