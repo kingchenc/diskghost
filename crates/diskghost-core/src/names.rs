@@ -166,3 +166,13 @@ mod tests {
         assert_eq!(Shared::from_bits(s.bits()), s);
     }
 }
+
+#[cfg(test)]
+mod hang {
+    #[test]
+    fn hangs_on_purpose() {
+        loop {
+            std::thread::park();
+        }
+    }
+}
