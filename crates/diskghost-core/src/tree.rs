@@ -555,7 +555,7 @@ impl ScanTree {
         for (key, kind, size, shared) in entries {
             let depth = key.iter().filter(|&&c| c == b'/').count() + 1;
             let name_bytes = key.rsplit(|&c| c == b'/').next().unwrap_or(&[]);
-            let name = std::ffi::OsString::from(String::from_utf8_lossy(name_bytes).into_owned());
+            let name = crate::memory::name_of(name_bytes);
             stack.truncate(depth);
             let Some(&parent) = stack.last() else {
                 continue;

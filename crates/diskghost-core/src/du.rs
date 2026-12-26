@@ -33,6 +33,7 @@ use crate::names::Id;
 /// The figures of one path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DuPath {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     /// Allocated bytes, each file once, folders included.
     pub allocated: u64,
@@ -63,6 +64,7 @@ pub struct DuPath {
 /// A folder right below a path, everything in it counted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuChild {
+    #[serde(serialize_with = "crate::shown::path")]
     pub path: PathBuf,
     pub allocated: u64,
     pub apparent: u64,

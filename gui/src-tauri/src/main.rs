@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, held_left_out, mounted_drives, remove_path, validate_globs, DiffReport, DirSize,
-    FileStats, HashCache, HeldLeftOut, MountedDrive, Options, Preview, Progress, RemoveMode,
-    RemoveReport, ScanReport, ScanTree, Snapshot,
+    diff, held_left_out, mounted_drives, remove_path, shown_is_ambiguous, validate_globs,
+    DiffReport, DirSize, FileStats, HashCache, HeldLeftOut, MountedDrive, Options, Preview,
+    Progress, RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -590,6 +590,12 @@ async fn remove_path_cmd(
     let running = Running::start(&app, job);
     blocking(move || {
         let p = PathBuf::from(&path);
+        if shown_is_ambiguous(&p) {
+            return Err(format!(
+                "{path}: this name cannot be shown exactly, and it may mean another file too; \
+                 nothing was removed"
+            ));
+        }
         if !p.exists() {
             return Err(format!("no such path: {path}"));
         }

@@ -212,6 +212,7 @@ pub struct FolderSet {
 /// What came of [`Preview::write`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Written {
+    #[serde(serialize_with = "crate::shown::path")]
     pub file: PathBuf,
     pub id: String,
     #[serde(flatten)]
