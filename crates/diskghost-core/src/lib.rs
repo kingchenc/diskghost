@@ -32,7 +32,7 @@ mod tree;
 mod walk;
 
 pub use du::{du, DuChild, DuPath, DuReport};
-pub use dupes::{HashCache, TRASH_DIRS};
+pub use dupes::{HashCache, HASH_SAVE_INTERVAL, TRASH_DIRS};
 pub use find::{FindError, FindReport, Hit, Kind, Query};
 
 pub use snapshot::{
@@ -483,8 +483,9 @@ pub fn find_duplicates_with_progress(
 }
 
 /// [`find_duplicates_with_progress`] that takes hashes from `cache` for files
-/// whose size and modification time are unchanged and records what it learns,
-/// so a repeated search only reads files that changed.
+/// whose size and modification time are unchanged and records what it learns
+/// while it goes, so a repeated search only reads files that changed, and one
+/// broken off is not lost. See [`HashCache::saving_while`] for a crash.
 pub fn find_duplicates_cached(
     root: &Path,
     min_size: u64,

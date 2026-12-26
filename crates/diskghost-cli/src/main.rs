@@ -14,7 +14,7 @@ use diskghost_core::{
     diff, du, find_duplicates_cached, format_timestamp, human_delta, human_size, phase, reclaim,
     remove_path, validate_globs, DiffReport, DuReport, DupGroup, FindReport, HashCache, Kind,
     Options, Progress, Query, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, ScanReport,
-    ScanTree, Snapshot,
+    ScanTree, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::Serialize;
 
@@ -186,7 +186,9 @@ enum Command {
         #[arg(long)]
         apply: bool,
         /// Keep file hashes in this file between runs: a repeated search only
-        /// reads files whose size or modification time changed.
+        /// reads files whose size or modification time changed. Written every
+        /// minute while the search runs, so one that was stopped is taken up
+        /// from there.
         #[arg(long, value_name = "FILE")]
         cache: Option<PathBuf>,
     },
@@ -466,12 +468,17 @@ fn main() -> ExitCode {
             let opts = walk.to_options();
             let hashes = cache.as_deref().map(HashCache::load).unwrap_or_default();
             let groups = with_progress(|p| {
-                find_duplicates_cached(&path, min_mb * 1024 * 1024, &opts, p, &hashes)
+                let min = min_mb * 1024 * 1024;
+                let search = || find_duplicates_cached(&path, min, &opts, p, &hashes);
+                match &cache {
+                    Some(file) => hashes.saving_while(file, HASH_SAVE_INTERVAL, search),
+                    None => search(),
+                }
             });
             // With --json, warnings go into the output instead of stderr.
             let mut warnings = Vec::new();
             if let Some(file) = &cache {
-                if let Err(e) = hashes.save(file) {
+                if let Err(e) = hashes.save_if_changed(file) {
                     let w = format!("cannot save hash cache: {e}");
                     if cli.json {
                         warnings.push(w);

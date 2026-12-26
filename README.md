@@ -19,7 +19,9 @@ Find where your space went, hunt down byte-identical duplicates, and reclaim the
   matches; every step parallel per file, big files hashed on several threads.
   An optional **hash cache** (`--cache`, automatic in the GUI) remembers hashes
   by path, size and modification time: searching the same place again only
-  reads files that changed (a 461-group Steam library: 1.2 s → 0.1 s).
+  reads files that changed (a 461-group Steam library: 1.2 s → 0.1 s). It is
+  written every minute while a search runs, so one that was cancelled, or died
+  with the computer, is taken up where it was instead of from the start.
 - **Find by name** — `diskghost find iso D:\`: every file and folder whose name
   holds a word, matches a glob or ends in something, over a whole drive in the
   time of a scan — or, from a saved snapshot, in about a second without reading

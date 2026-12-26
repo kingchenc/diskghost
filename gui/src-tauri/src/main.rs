@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use diskghost_core::{
     diff, disk_space, find_duplicates_cached, reclaim, remove_path, validate_globs, DiffReport,
     DirSize, DupGroup, FileStats, HashCache, Options, Progress, ReclaimAction, ReclaimReport,
-    RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot,
+    RemoveMode, RemoveReport, ScanReport, ScanTree, Snapshot, HASH_SAVE_INTERVAL,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -55,7 +55,8 @@ struct AppState {
     jobs: Mutex<HashMap<u64, Progress>>,
     trees: Mutex<HashMap<u64, Shared>>,
     /// File hashes of earlier duplicate searches (loaded on first use, saved
-    /// after each search), so searching again only reads changed files.
+    /// while a search runs and after it), so searching again only reads changed
+    /// files, also after one that was stopped or died with the app.
     hashes: Mutex<Option<Arc<HashCache>>>,
     /// The elevated MFT helper, once started.
     helper: Mutex<Option<Arc<helper::Helper>>>,
@@ -531,17 +532,19 @@ async fn find_dupes(
             slot.get_or_insert_with(|| Arc::new(HashCache::load(&file)))
                 .clone()
         };
-        let groups = find_duplicates_cached(
-            &p,
-            mb * 1024 * 1024,
-            &opts.to_options(),
-            &running.progress,
-            &cache,
-        );
+        let groups = cache.saving_while(&file, HASH_SAVE_INTERVAL, || {
+            find_duplicates_cached(
+                &p,
+                mb * 1024 * 1024,
+                &opts.to_options(),
+                &running.progress,
+                &cache,
+            )
+        });
         drop(running);
         // Persist in the background; the result is shown right away.
         std::thread::spawn(move || {
-            let _ = cache.save(&file);
+            let _ = cache.save_if_changed(&file);
         });
         Ok(groups)
     })
