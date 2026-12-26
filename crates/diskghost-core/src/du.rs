@@ -12,7 +12,8 @@
 //!
 //! On Windows one directory is read in one go with everything that takes: name,
 //! length, allocation and file id, so files are opened only where the listing
-//! cannot be trusted. Allocation is rounded up to 1 KB per entry, as Git for
+//! cannot be trusted: where it says so itself, and where it gives two names of one
+//! file different figures. Allocation is rounded up to 1 KB per entry, as Git for
 //! Windows' and Cygwin's `du` count their blocks.
 //!
 //! Links are never followed (the path given is). What makes the figures no
@@ -89,6 +90,9 @@ struct Item {
     /// The length and the allocation as they are now.
     apparent: u64,
     allocated: u64,
+    /// The file itself said so. A listing has the figures of the last time the file was
+    /// closed by that very name, which can be long ago.
+    sure: bool,
     /// Set where the file may be met again.
     id: Option<Id>,
 }
@@ -118,11 +122,47 @@ struct Part {
     apparent: AtomicU64,
 }
 
-/// Every file id seen, and the part it was counted in - in pieces, so threads
+/// What was counted of a file, by the first of its names. Small, as there can be
+/// millions on Windows.
+#[derive(Clone, Copy)]
+struct Counted {
+    apparent: u64,
+    /// In KB, which allocations are rounded to; of 4 TB and more nothing is known.
+    kilobytes: u32,
+    /// The part it was counted in, and whether the figures are sure (the lowest bit).
+    part: u32,
+}
+
+impl Counted {
+    fn new(item: &Item, part: u32) -> Counted {
+        Counted {
+            apparent: item.apparent,
+            kilobytes: u32::try_from(item.allocated / 1024).unwrap_or(u32::MAX),
+            part: part << 1 | u32::from(item.sure),
+        }
+    }
+    fn sure(self) -> bool {
+        self.part & 1 != 0
+    }
+    fn differs(self, from: Counted) -> bool {
+        let known = self.kilobytes.max(from.kilobytes) < u32::MAX;
+        known && (self.kilobytes, self.apparent) != (from.kilobytes, from.apparent)
+    }
+}
+
+/// What a part has too much or too little.
+struct Mend {
+    part: u32,
+    allocated: i64,
+    apparent: i64,
+}
+
+/// Every file id seen, and what was counted of it - in pieces, so threads
 /// rarely wait for each other.
 struct Seen {
-    pieces: Vec<Mutex<HashMap<Id, u32>>>,
+    pieces: Vec<Mutex<HashMap<Id, Counted>>>,
     shared: AtomicU64,
+    mends: Mutex<Vec<Mend>>,
 }
 
 impl Seen {
@@ -130,25 +170,63 @@ impl Seen {
         Self {
             pieces: (0..64).map(|_| Mutex::default()).collect(),
             shared: AtomicU64::new(0),
+            mends: Mutex::default(),
         }
     }
-    /// Whether the file is counted here: its first name.
-    fn first(&self, id: Id, part: u32) -> bool {
+    /// Whether the file is counted here: its first name. Where another name says
+    /// something else of it than was counted, the file itself is asked.
+    fn first(&self, item: &Item, part: u32) -> bool {
+        let Some(id) = item.id else {
+            return true;
+        };
         let piece = &self.pieces[(id.1 % self.pieces.len() as u64) as usize];
-        let mut map = piece.lock().unwrap_or_else(|e| e.into_inner());
-        match map.entry(id) {
+        let new = Counted::new(item, part);
+        let was = match lock(piece).entry(id) {
             Entry::Vacant(v) => {
-                v.insert(part);
-                true
+                v.insert(new);
+                return true;
             }
-            Entry::Occupied(o) => {
-                if *o.get() != part {
-                    self.shared.fetch_add(1, Relaxed);
-                }
-                false
-            }
+            Entry::Occupied(o) => *o.get(),
+        };
+        if was.part >> 1 != part {
+            self.shared.fetch_add(1, Relaxed);
         }
+        if was.sure() || !was.differs(new) {
+            return false;
+        }
+        let now = if new.sure() {
+            new
+        } else {
+            let Some((apparent, allocated)) = ask(&item.path) else {
+                return false;
+            };
+            let kilobytes = u32::try_from(allocated / 1024).unwrap_or(u32::MAX);
+            Counted {
+                apparent,
+                kilobytes,
+                ..new
+            }
+        };
+        // Another thread may have been here meanwhile.
+        if let Some(counted) = lock(piece).get_mut(&id).filter(|c| !c.sure()) {
+            if counted.differs(now) {
+                lock(&self.mends).push(Mend {
+                    part: counted.part >> 1,
+                    allocated: (i64::from(now.kilobytes) - i64::from(counted.kilobytes)) * 1024,
+                    apparent: now.apparent as i64 - counted.apparent as i64,
+                });
+            }
+            *counted = Counted {
+                part: counted.part | 1,
+                ..now
+            };
+        }
+        false
     }
+}
+
+fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Walk<'a> {
@@ -209,7 +287,7 @@ impl Walk<'_> {
                 }
             }
             let number = self.first_part + part as u32;
-            if item.id.is_none_or(|id| self.seen.first(id, number)) {
+            if self.seen.first(&item, number) {
                 allocated += item.allocated;
                 apparent += item.apparent;
             }
@@ -278,7 +356,7 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
         if let Some(file) = root {
             walk.files.store(1, Relaxed);
             walk.length.store(file.length, Relaxed);
-            if file.id.is_none_or(|id| seen.first(id, parts)) {
+            if seen.first(&file, parts) {
                 walk.own.allocated.store(file.allocated, Relaxed);
                 walk.own.apparent.store(file.apparent, Relaxed);
             }
@@ -311,13 +389,37 @@ pub fn du(paths: &[PathBuf], each: bool, threads: Option<usize>) -> std::io::Res
         });
     }
     report.shared = seen.shared.into_inner() > 0;
+    for m in seen.mends.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        report.mend(m);
+    }
     Ok(report)
+}
+
+impl DuReport {
+    /// The parts are numbered as they stand here: a path, then its children.
+    fn mend(&mut self, m: Mend) {
+        let mut at = m.part as usize;
+        for path in &mut self.paths {
+            let children = path.children.as_deref_mut().unwrap_or_default();
+            if at > children.len() {
+                at -= children.len() + 1;
+                continue;
+            }
+            path.allocated = path.allocated.saturating_add_signed(m.allocated);
+            path.apparent = path.apparent.saturating_add_signed(m.apparent);
+            if let Some(child) = at.checked_sub(1).map(|n| &mut children[n]) {
+                child.allocated = child.allocated.saturating_add_signed(m.allocated);
+                child.apparent = child.apparent.saturating_add_signed(m.apparent);
+            }
+            return;
+        }
+    }
 }
 
 #[cfg(windows)]
 pub(crate) use windows::names_of;
 #[cfg(windows)]
-use windows::{list, look};
+use windows::{ask, list, look};
 #[cfg(windows)]
 mod windows {
     use super::{Item, ItemKind, Listing};
@@ -374,6 +476,12 @@ mod windows {
         Ok(info)
     }
 
+    /// The length and the allocation the file at `path` has now.
+    pub(super) fn ask(path: &Path) -> Option<(u64, u64)> {
+        let now = standard(&opened(path, ATTRIBUTES, OPEN_REPARSE_POINT).ok()?).ok()?;
+        Some((u64::try_from(now.end).unwrap_or(0), blocks(now.allocation)))
+    }
+
     /// How many names the file at `path` has.
     pub(crate) fn names_of(path: &Path) -> Option<u64> {
         let info = standard(&opened(path, ATTRIBUTES, OPEN_REPARSE_POINT).ok()?).ok()?;
@@ -397,6 +505,7 @@ mod windows {
             length,
             apparent: length,
             allocated: blocks(info.allocation),
+            sure: true,
             id: numbered(id.0, id.1).filter(|_| info.links > 1),
         };
         Ok((Some(item), id.0))
@@ -474,6 +583,7 @@ mod windows {
                 length,
                 apparent: length,
                 allocated: blocks(e.allocation),
+                sure: false,
                 id: None,
             };
             if kind == ItemKind::File {
@@ -484,11 +594,9 @@ mod windows {
                     || e.allocation == 0
                     || touched > lately
                 {
-                    let asked = opened(&item.path, ATTRIBUTES, OPEN_REPARSE_POINT)
-                        .and_then(|f| standard(&f));
-                    if let Ok(now) = asked {
-                        item.apparent = u64::try_from(now.end).unwrap_or(0);
-                        item.allocated = blocks(now.allocation);
+                    if let Some(now) = ask(&item.path) {
+                        (item.apparent, item.allocated) = now;
+                        item.sure = true;
                     }
                 }
             }
@@ -499,7 +607,7 @@ mod windows {
 }
 
 #[cfg(not(windows))]
-use portable::{list, look};
+use portable::{ask, list, look};
 #[cfg(not(windows))]
 mod portable {
     use super::{Id, Item, ItemKind, Listing};
@@ -535,8 +643,14 @@ mod portable {
             length: meta.len(),
             apparent: meta.len(),
             allocated,
+            sure: true,
             id,
         }
+    }
+
+    /// Not needed: each file has said its figures itself.
+    pub(super) fn ask(_path: &Path) -> Option<(u64, u64)> {
+        None
     }
 
     pub(super) fn look(path: &Path, every: bool) -> Result<(Option<Item>, u64)> {
@@ -581,6 +695,7 @@ mod portable {
                     length: facts.length,
                     apparent: facts.length,
                     allocated: facts.allocated,
+                    sure: true,
                     id,
                 });
             }
@@ -659,6 +774,105 @@ mod tests {
         let apart = du(&[d.join("b/own.bin"), d.join("a")], true, None).unwrap();
         assert!(!apart.shared);
         assert_eq!((apart.paths[0].files, apart.paths[0].length), (1, 100_000));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// All times of the file, by this name of it, far back: then its listing is believed.
+    #[cfg(windows)]
+    fn long_ago(path: &Path) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetFileInformationByHandle(
+                file: *mut std::ffi::c_void,
+                class: i32,
+                info: *const std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+        const FILE_BASIC_INFO: i32 = 0;
+        const ACCESS: u32 = 0x100 | 0x80; // write and read attributes
+                                          // The four times, in 100 ns since 1601, and the attributes: a normal file.
+        let info = [132_223_104_000_000_000_u64; 4];
+        let info = [info[0], info[1], info[2], info[3], 0x80];
+        let file = std::fs::OpenOptions::new().access_mode(ACCESS).open(path);
+        let file = file.unwrap();
+        // SAFETY: an open handle, and a FILE_BASIC_INFO of the size said.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_BASIC_INFO,
+                info.as_ptr().cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// A folder has the figures of a file from when it was last closed by its name there.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_whose_names_say_different_things_is_asked() {
+        // By its name in `a` one is packed, and one grown; the names in `b` know nothing
+        // of it. What is right is found by asking for the file alone.
+        let make = |label: &str| {
+            let d = tmpdir(label);
+            for (name, len) in [("packed.bin", 1 << 20), ("grown.bin", 10_000)] {
+                write(&d.join("a").join(name), len);
+                std::fs::create_dir_all(d.join("b")).unwrap();
+                std::fs::hard_link(d.join("a").join(name), d.join("b").join(name)).unwrap();
+                long_ago(&d.join("b").join(name));
+            }
+            let packed = d.join("a/packed.bin");
+            let done = std::process::Command::new("compact")
+                .args(["/c", "/exe:xpress4k"])
+                .arg(&packed)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+            let grown = d.join("a/grown.bin");
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&grown);
+            file.as_mut().unwrap().write_all(&[7; 400_000]).unwrap();
+            drop(file);
+            long_ago(&grown);
+            d
+        };
+        let sums = |r: &DuReport| {
+            let of = |p: &DuPath| (p.allocated, p.apparent);
+            r.paths.iter().map(of).collect::<Vec<_>>()
+        };
+        let d = make("stale");
+        // Before anything opens the files by their names in `b`.
+        let one_way = sums(&du(&[d.join("a"), d.join("b")], false, None).unwrap());
+        let other_way = sums(&du(&[d.join("b"), d.join("a")], true, None).unwrap());
+        let whole = du(std::slice::from_ref(&d), true, None).unwrap();
+        let again = sums(&du(std::slice::from_ref(&d), false, Some(1)).unwrap());
+        let folder = |path: &Path| {
+            let empty = d.join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let none = one(&empty, false);
+            let file = |name: &str| one(&path.join(name), false);
+            let (packed, grown) = (file("packed.bin"), file("grown.bin"));
+            assert!(packed.allocated < 1 << 19 && packed.apparent == 1 << 20);
+            assert!(grown.allocated >= 410_000 && grown.apparent == 410_000);
+            (
+                none.allocated + packed.allocated + grown.allocated,
+                none.apparent + packed.apparent + grown.apparent,
+            )
+        };
+        let (want, none) = (folder(&d.join("a")), one(&d.join("empty"), false));
+        let none = (none.allocated, none.apparent);
+        assert_eq!(one_way, [want, none]);
+        assert_eq!(other_way, [want, none]);
+        assert_eq!(again, [(want.0 + 2 * none.0, want.1 + 2 * none.1)]);
+        assert_eq!(sums(&whole), again);
+        // The folders below add up to it, whichever of them has the files.
+        let below = whole.paths[0].children.as_ref().unwrap();
+        let mut below: Vec<_> = below.iter().map(|c| (c.allocated, c.apparent)).collect();
+        below.sort_unstable();
+        let sum = below.iter().fold(none, |s, c| (s.0 + c.0, s.1 + c.1));
+        assert_eq!(sum, again[0]);
         std::fs::remove_dir_all(&d).ok();
     }
 
