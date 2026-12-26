@@ -36,6 +36,10 @@ WINDOWS = SYSTEM == "windows"
 TIME_LIMIT = 180
 SHARE = 300
 WHOLE = 3600
+# How often each program is measured over a folder: read before, and for the first time.
+TIMES = {"warm": 9, "cold": 5}
+# Where reading for the first time could not go on: write.py knows it by these words.
+BROKE_OFF = "not to the end"
 MB = 1 << 20
 
 
@@ -682,9 +686,9 @@ def measure(defined, plan, base, small, load=load):
                     result["notes"].append({"set": name, "task": key, "failed": str(e)[:300]})
                     print(name, key, "failed:", e, flush=True)
 
-            rounds = [("warm", 2 if small else 9)]
+            rounds = [("warm", 2 if small else TIMES["warm"])]
             if place.cold is None:
-                rounds.append(("cold", 5))
+                rounds.append(("cold", TIMES["cold"]))
             for mode, times in rounds:
                 seen = {key: {"seconds": [], "memory": []} for key, *_ in running}
                 for i in range(times):
@@ -697,7 +701,7 @@ def measure(defined, plan, base, small, load=load):
                             try:
                                 place.forget()
                             except Exception as e:
-                                place.cold = f"not to the end: {e}"[:300]
+                                place.cold = f"{BROKE_OFF}: {e}"[:300]
                         if mode == "cold" and place.cold is not None:
                             break
                         try:

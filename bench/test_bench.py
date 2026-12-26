@@ -86,7 +86,7 @@ def plan_with(change=None):
 def measured(seconds=1.0, tasks=None, small=False, taken="2030-01-02T03:04:05+00:00", **more):
     """What a machine says, all in order: each task (or `tasks`) over each folder."""
     runs = [
-        {"set": s, "mode": m, "task": t["id"] + b, "seconds": [seconds] * 5, "memory": [9 << 20] * 5}
+        {"set": s, "mode": m, "task": t["id"] + b, "seconds": [seconds] * measure.TIMES[m], "memory": [9 << 20] * measure.TIMES[m]}
         for s, (_, kind) in write.SETS.items()
         for m in write.MODES
         for t in DEFINED[kind]
@@ -131,6 +131,42 @@ class Page(unittest.TestCase):
             said,
         )
         self.assertNotIn("nowhere", said)
+
+    def test_where_reading_for_the_first_time_broke_off_is_said_with_what_is_missing(self):
+        one = measured(cold="not to the end: no rights")
+        dupes = {t["id"] for t in DEFINED["duplicates"]}
+        # In the third round of a folder: some have two runs of it, the last folder has none.
+        one["runs"] = [r for r in one["runs"] if (r["set"], r["mode"]) != ("few_large", "cold")]
+        cut = [r for r in one["runs"] if (r["set"], r["mode"]) == ("many_small", "cold")]
+        for r in cut:
+            r["seconds"] = r["seconds"][:2]
+        said = self.page({"linux": one})
+        self.assertIn("- Reading for the first time broke off: no rights. Without it: duplicates: few large files.", said)
+        self.assertNotIn("Nothing was read for the first time", said)
+        self.assertRegex(said, r"- Fewer runs than the others have: duplicates: many small files, read for the first time: 2 instead of 5 \(")
+        self.assertIn(
+            "Linux: duplicates: few large files (Diskghost dupes, read for the first time)", said.split("## At a glance")[0]
+        )
+        # One program alone is without it: it is named, and not the folder as a whole.
+        one["runs"] += [{**r, "set": "few_large"} for r in cut if r["task"] in dupes and r["task"] != "fclones"]
+        self.assertIn("Without it: duplicates: few large files (fclones).", self.page({"linux": one}))
+        # Before the first one: then there is nothing of it.
+        one["runs"] = [r for r in one["runs"] if r["mode"] == "warm"]
+        said = self.page({"linux": one})
+        self.assertIn("- Nothing was read for the first time: not to the end: no rights.", said)
+        self.assertNotIn("first time broke off", said)
+        self.assertNotIn("Fewer runs", said)
+
+    def test_a_run_alone_is_never_certain_and_is_said(self):
+        one = measured(0.054)
+        for r in one["runs"]:
+            if r["task"].startswith("diskghost") and (r["set"], r["mode"]) == ("many_folders", "warm"):
+                r["seconds"] = [0.054 if r["task"].endswith("-before") else 0.060]
+        said = self.page({"linux": one})
+        self.assertNotIn("is worse than", said)
+        self.assertIn("▲ 11 % slower, not certain", said)
+        self.assertIn("- Fewer runs than the others have: many folders, read before: 1 instead of 9 (", said)
+        self.assertNotIn("Fewer runs", self.page({"linux": measured()}))
 
     def test_no_version_before_is_said(self):
         alone = measured(tasks=[t["id"] for k in ("usage", "duplicates") for t in DEFINED[k]])
@@ -381,7 +417,7 @@ class Said(unittest.TestCase):
     def slower(self, new, old, memory=(100, 100)):
         def run(task, times, mb):
             how = {"set": "many_folders", "mode": "warm", "task": task}
-            return {**how, "seconds": times, "memory": [mb << 20] * 3}
+            return {**how, "seconds": times, "memory": [mb << 20] * len(times)}
 
         runs = [run("diskghost", new, memory[0]), run("diskghost-before", old, memory[1])]
         one = {"runs": runs, "notes": [], "programs": {}}
@@ -389,11 +425,16 @@ class Said(unittest.TestCase):
         return slower
 
     def test_slower_counts_only_beyond_the_runs(self):
-        self.assertEqual(self.slower([1.0, 1.1, 1.3], [1.0, 1.05, 1.2]), [])
-        self.assertEqual(self.slower([1.04] * 3, [1.0] * 3), [])
-        self.assertEqual(self.slower([0.5] * 3, [1.0] * 3), [])
-        self.assertIn("50 % slower", self.slower([1.5, 1.5, 1.52], [1.0, 1.0, 1.02])[0])
-        self.assertIn("20 % more memory", self.slower([1.0] * 3, [1.0] * 3, (120, 100))[0])
+        self.assertEqual(self.slower([1.0, 1.0, 1.1, 1.3, 1.3], [1.0, 1.0, 1.05, 1.2, 1.2]), [])
+        self.assertEqual(self.slower([1.04] * 5, [1.0] * 5), [])
+        self.assertEqual(self.slower([0.5] * 5, [1.0] * 5), [])
+        self.assertIn("50 % slower", self.slower([1.5] * 4 + [1.52], [1.0] * 4 + [1.02])[0])
+        self.assertIn("20 % more memory", self.slower([1.0] * 5, [1.0] * 5, (120, 100))[0])
+        # Too few runs of either are never certain, however alike they are.
+        for new, old in ((1, 1), (4, 9), (9, 4)):
+            self.assertEqual(self.slower([1.5] * new, [1.0] * old, (120, 100)), [])
+            self.assertIn("▲ 50 % slower, not certain", self.table)
+            self.assertIn("▲ 20 % more, not certain", self.table)
         # One run that hangs behind neither makes it slower nor hides that it is.
         self.assertEqual(self.slower([1.0] * 4 + [9.0], [1.0] * 5), [])
         # Hidden it is not: it stands in the table, and is not called certain.
@@ -405,7 +446,7 @@ class Said(unittest.TestCase):
         self.assertIn("slower, not certain", self.table)
         self.assertEqual(self.slower(*reversed(near)), [])
         self.assertIn("faster, not certain", self.table)
-        self.assertIn("**▲ 42 % slower**", (self.slower([1.42, 1.4, 1.45], [1.0, 1.01, 0.99]), self.table)[1])
+        self.assertIn("**▲ 42 % slower**", (self.slower([1.42, 1.4, 1.42, 1.42, 1.45], [1.0, 1.0, 1.0, 1.01, 0.99]), self.table)[1])
 
     def test_words_of_others_stay_words(self):
         said = write.words("a|b <img src=x> [l](https://x) @someone `c`\n# d")

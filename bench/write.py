@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 import charts
+from measure import BROKE_OFF, TIMES
 
 HERE = Path(__file__).resolve().parent
 SYSTEMS = {"linux": "Linux", "windows": "Windows", "macos": "macOS"}
@@ -33,6 +34,9 @@ SETS = {
 }
 MODES = {"warm": "read before", "cold": "read for the first time"}
 UNKNOWN = "unknown"
+# With fewer runs of each nothing is certain: two of the same speed lie wholly apart by
+# chance once in ten times with three runs each, with five once in a hundred and more.
+ENOUGH = 5
 
 
 # ------------------------------ numbers and words ------------------------------
@@ -128,6 +132,11 @@ def find(one, name, mode, task):
     return next(fits, None)
 
 
+def read_first(one):
+    """Whether anything was read for the first time: all of it, or until it broke off."""
+    return one["cold"] == "ok" or any(r["mode"] == "cold" for r in one["runs"])
+
+
 def tasks_of(defined, name, system=None):
     """The tasks for a folder, all or those of one system: (id, name, ours)."""
     for t in defined[SETS[name][1]]:
@@ -150,8 +159,8 @@ def ranked(one, defined, name, mode, what="seconds"):
 def against_before(result, defined):
     """Our release held against the one before it, both measured by turns in this run.
 
-    Another one for sure only where the middle values lie further apart than all runs of
-    either: machines that others use too make differences of a tenth out of nothing. One
+    Another one for sure only where there are runs enough of both, and the middle values
+    lie further apart than all runs of either: machines that others use too make differences of a tenth out of nothing. One
     stray run would hide a real one that way, so where they do without the fastest and
     the slowest it is `maybe`: shown, and never at the top."""
     out = []
@@ -172,11 +181,12 @@ def against_before(result, defined):
                         beyond = lambda stray: abs(b - a) > max(
                             wide(new[what], stray), wide(old[what], stray), 0.05 * a, least
                         )
+                        few = min(len(new[what]), len(old[what])) < ENOUGH
                         row[what] = {
                             "before": a,
                             "now": b,
                             "is": "same" if not beyond(True) else "more" if b > a else "less",
-                            "maybe": not beyond(False),
+                            "maybe": few or not beyond(False),
                         }
                     out.append(row)
     return out
@@ -191,7 +201,7 @@ def not_compared(result, defined):
             out.append(f"{says}: all of it")
             continue
         # Where nothing at all was read for the first time, that is said once, below.
-        modes = [m for m in MODES if m == "warm" or one["cold"] == "ok"]
+        modes = [m for m in MODES if m == "warm" or read_first(one)]
         left, any_there = [], False
         for name, (folder, _) in SETS.items():
             for key, task, ours in tasks_of(defined, name, system):
@@ -255,6 +265,10 @@ def called(key, defined):
 
 def nth(n):
     return f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n, 'th') }"
+
+
+def in_words(n):
+    return {5: "five", 9: "nine"}.get(n, str(n))
 
 
 def glance(result, defined):
@@ -326,6 +340,41 @@ def figures(one, defined):
         head = [says, "Read before", "Read for the first time", "Memory"]
         out.append(table(head, rows, right=(1, 2, 3)) if rows else f"{says}: not measured here.")
     return "\n\n".join(out)
+
+
+def fewer_runs(one, defined):
+    """Where a program has fewer runs than the page says each has, in words."""
+    out = []
+    for name, (says, _) in SETS.items():
+        for mode, how in MODES.items():
+            most = 2 if one["small"] and mode == "warm" else TIMES[mode]
+            same = {}
+            for key, who, ours in tasks_of(defined, name):
+                for task, of in ((key, who), (f"{key}-before", f"{who} (the version before)")):
+                    run = find(one, name, mode, task)
+                    if run and len(run["seconds"]) < most:
+                        same.setdefault(len(run["seconds"]), []).append(of)
+            out += [
+                f"{says.lower()}, {how}: {n} instead of {most} ({', '.join(who)})" for n, who in same.items()
+            ]
+    return out
+
+
+def not_read_first(one, defined, system):
+    """What is missing where reading for the first time did not come to its end, in words."""
+    if one["cold"] == "ok":
+        return []
+    if not read_first(one):
+        return [f"- Nothing was read for the first time: {words(one['cold'])}."]
+    left = []
+    for name, (says, _) in SETS.items():
+        ran = [t for t in tasks_of(defined, name, system) if find(one, name, "warm", t[0])]
+        gone = [who for key, who, _ in ran if not find(one, name, "cold", key)]
+        if gone:
+            left.append(says.lower() + (f" ({', '.join(gone)})" if len(gone) < len(ran) else ""))
+    why = words(one["cold"].removeprefix(f"{BROKE_OFF}: "))
+    missing = f" Without it: {'; '.join(left)}." if left else ""
+    return [f"- Reading for the first time broke off: {why}.{missing}"]
 
 
 def versions_line(one, defined):
@@ -500,8 +549,10 @@ def page(root, result, defined, drawn, past, other):
         for n in one["notes"]:
             if "wrong" in n:
                 said.append(f"- ⚠ {called(n['task'], defined)}, {SETS[n['set']][0].lower()}: {words(n['wrong'])}.")
-        if one["cold"] != "ok":
-            said.append(f"- Nothing was read for the first time: {words(one['cold'])}.")
+        said += not_read_first(one, defined, system)
+        fewer = fewer_runs(one, defined)
+        if fewer:
+            said.append(f"- Fewer runs than the others have: {'; '.join(fewer)}.")
         if said:
             out.append("\n".join(said))
         out.append(
@@ -512,9 +563,10 @@ def page(root, result, defined, drawn, past, other):
         out += [
             f"## Diskghost {words(now)} against {words(old)}",
             "Both ran by turns in the same measurement. **Bold** is what is certain: the middle values lie "
-            "further apart than the fastest and the slowest run of either version, and more than 5 %. *Not "
-            "certain*: they do only where the fastest and the slowest run of each are left out, so a stray run, or "
-            "chance, can be the reason. Only what is certain stands at the top of this page.",
+            "further apart than the fastest and the slowest run of either version, and more than 5 %, in at least "
+            f"{in_words(ENOUGH)} runs of each. *Not "
+            "certain*: there are fewer runs, or they lie apart only where the fastest and the slowest run of each "
+            "are left out, so a stray run, or chance, can be the reason. Only what is certain stands at the top of this page.",
             f"<details{' open' if slower else ''}>\n<summary><b>Each measurement</b></summary>\n\n{before}\n\n</details>",
         ]
     out.append("## Over time")
@@ -541,8 +593,9 @@ def page(root, result, defined, drawn, past, other):
         f"*Many small files*: {f('many_small', 'files')} files, {f('many_small', 'redundant')} of them copies. "
         f"*Few large files*: {f('few_large', 'files')} files of 24 to 48 MB, {f('few_large', 'redundant')} of them "
         "copies, and as many that differ in a few bytes in the middle alone.\n"
-        "- **How**: each program runs once unmeasured, then nine times over folders that were read before, "
-        "and five times after the system has forgotten them. The programs take turns, and each round begins with "
+        f"- **How**: each program runs once unmeasured, then {in_words(TIMES['warm'])} times over folders that were read before, "
+        f"and {in_words(TIMES['cold'])} times after the system has forgotten them, fewer where the time runs out, "
+        "which is said there. The programs take turns, and each round begins with "
         "another one. The middle value counts. Time is from the start of the program to its end, memory what it had in use "
         "at its highest.\n"
         "- **The same question to all**: how long are the files in this folder together, and which files are "

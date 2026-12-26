@@ -197,7 +197,7 @@ Versions: Diskghost v0.15.0, Diskghost (the version before) v0.14.0, dust v1.2.8
 
 ## Diskghost v0.15.0 against v0.14.0
 
-Both ran by turns in the same measurement. **Bold** is what is certain: the middle values lie further apart than the fastest and the slowest run of either version, and more than 5 %. *Not certain*: they do only where the fastest and the slowest run of each are left out, so a stray run, or chance, can be the reason. Only what is certain stands at the top of this page.
+Both ran by turns in the same measurement. **Bold** is what is certain: the middle values lie further apart than the fastest and the slowest run of either version, and more than 5 %, in at least five runs of each. *Not certain*: there are fewer runs, or they lie apart only where the fastest and the slowest run of each are left out, so a stray run, or chance, can be the reason. Only what is certain stands at the top of this page.
 
 <details open>
 <summary><b>Each measurement</b></summary>
@@ -256,7 +256,7 @@ There is one result so far that was measured this way. From the second on, this 
 - **When**: once a day it is asked whether any of the programs has a new release, and right after a release of Diskghost. Only then everything is measured, and all of it anew.
 - **Where**: on GitHub's own machines for Linux, Windows and macOS. They are small, shared and not the same each time: compare programs within one result, not numbers of two results.
 - **What**: folders made up by numbers, the same on every system and in every run. *Many folders*: 120,000 small files in folders nested up to nine deep. *Few folders, many files*: 80,000 files in 40 folders. *Many small files*: 19,201 files, 3,201 of them copies. *Few large files*: 36 files of 24 to 48 MB, 12 of them copies, and as many that differ in a few bytes in the middle alone.
-- **How**: each program runs once unmeasured, then nine times over folders that were read before, and five times after the system has forgotten them. The programs take turns, and each round begins with another one. The middle value counts. Time is from the start of the program to its end, memory what it had in use at its highest.
+- **How**: each program runs once unmeasured, then nine times over folders that were read before, and five times after the system has forgotten them, fewer where the time runs out, which is said there. The programs take turns, and each round begins with another one. The middle value counts. Time is from the start of the program to its end, memory what it had in use at its highest.
 - **The same question to all**: how long are the files in this folder together, and which files are equal by content. What a program answers is held against what was written; one that is wrong is marked ⚠.
 - **Not the same work**: `diskghost scan` also finds the largest folders and files, dua and `diskghost du` only add up. By default Diskghost and czkawka compare contents by BLAKE3, fclones by a faster hash that is not made against forgery. None of them is shown here with all it can do.
 - **The programs** are the files of their own releases, held against the checksum GitHub has of them.
