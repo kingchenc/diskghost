@@ -434,10 +434,10 @@ pub(crate) fn destroy(
     end: End,
     watch: Watch<'_>,
 ) -> Result<(), Why> {
+    let proof = proof(kept, copy)?;
     if end == End::Link && kept.1.id.volume != copy.1.id.volume {
         return Err(Why::OtherDrive);
     }
-    let proof = proof(kept, copy)?;
     // Held open until the copy is gone.
     let (_kept, open) = compared(kept, copy)?;
     step(watch, Step::Looked, copy.0)?;

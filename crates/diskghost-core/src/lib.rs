@@ -809,10 +809,10 @@ fn reclaim_one(
     let (kept, facts) = careful::look_at_both(kept_root, root, keep, copy, size)?;
     let freed = if facts.names > 1 { 0 } else { size };
     let both = ((&*keep.path, &kept), (&*copy.path, &facts));
-    // Where nothing could tell that they are two, not even a dry run counts it.
-    careful::proof(both.0, both.1)?;
     if dry_run {
-        return Ok(freed);
+        // Where nothing could tell that they are two, not even a dry run counts it.
+        // Each way below asks for itself.
+        return careful::proof(both.0, both.1).map(|_| freed);
     }
     let destroy = |end| careful::destroy(both.0, both.1, end, &careful::unwatched);
     match action {
