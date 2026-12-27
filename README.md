@@ -413,6 +413,7 @@ diskghost scan . --since last.dgs --save last.dgs --json    # a daily "what grew
 - `not_entered` lists the folders left out on purpose, each with its `reason`: `network`, `other_file_system`, `first_use` (a drive that is mounted when first opened) or `loop`.
 - `"complete": false` marks a scan, or a folder in it, that was not read to the end; its sizes are at least that much.
 - `rm` and `dupes --reclaim` still print their report when a file could not be removed, with the reasons in `errors`.
+- With `--apply`, `files`, `dirs` and `bytes` of `rm` are what really went; without it, what would go. A file with several names counts in `bytes` only when its last name goes. What is in the trash still takes its space until you empty it.
 - Kept scans from version 0.8 and before only know folders. Those before 0.14 counted every name of a file: compared with one of them, both sides are counted that way, and `each_name_counted` says so.
 
 </details>

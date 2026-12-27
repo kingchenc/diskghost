@@ -523,12 +523,14 @@ pub enum RemoveMode {
 pub struct RemoveReport {
     #[serde(serialize_with = "crate::shown::path")]
     pub root: PathBuf,
-    /// Files removed (or, in a dry run, that would be removed).
+    /// Files removed (or, in a dry run, that would be removed). One that stayed
+    /// is not among them.
     pub files: u64,
     /// Directories removed (or that would be).
     pub dirs: u64,
-    /// Total bytes freed (or that would be). A file that keeps a name elsewhere
-    /// frees nothing.
+    /// The size of the files removed (or that would be). A file that keeps a name,
+    /// here or elsewhere, counts nothing. What went to the trash takes its space
+    /// until that is emptied.
     pub bytes: u64,
     pub errors: Vec<String>,
     pub dry_run: bool,
@@ -923,12 +925,113 @@ fn out_of_the_trash(kept: (&Path, &careful::Facts), item: Option<trash::TrashIte
     }
 }
 
+/// The bytes that go with a name.
+#[derive(Clone, Copy)]
+enum Frees {
+    /// These; none with a link.
+    Own(u64),
+    /// Those of a file that may have more names, with the last of them: its place in
+    /// [`Listed::several`].
+    WithTheLast(usize),
+}
+
+/// A file that may have more names than one.
+struct Several {
+    size: u64,
+    /// Its names below the path that is removed, and the place of one in [`Listed::files`].
+    here: u64,
+    one: usize,
+    /// How many names it still has, those elsewhere too.
+    left: AtomicU64,
+}
+
+/// What is there to be removed.
+#[derive(Default)]
+struct Listed {
+    files: Vec<(PathBuf, Frees)>,
+    dirs: Vec<PathBuf>,
+    several: Vec<Several>,
+}
+
+/// Files, directories and bytes.
+type Figures = (u64, u64, u64);
+
+impl Listed {
+    /// Ask how many names the files have that may have several.
+    fn count_names(&mut self) {
+        let files = &self.files;
+        self.several.par_iter_mut().for_each(|s| {
+            *s.left.get_mut() = names_of(&files[s.one].0).unwrap_or(s.here);
+        });
+    }
+
+    /// The figures if all of it goes.
+    fn all(&self) -> Figures {
+        let own = self.files.iter().map(|(_, frees)| match frees {
+            Frees::Own(size) => *size,
+            Frees::WithTheLast(_) => 0,
+        });
+        let last = |s: &&Several| s.left.load(Ordering::Relaxed) <= s.here;
+        let shared = self.several.iter().filter(last).map(|s| s.size);
+        let bytes = own.chain(shared).fold(0, u64::saturating_add);
+        (self.files.len() as u64, self.dirs.len() as u64, bytes)
+    }
+
+    /// A name is gone: the bytes that went with it. Told once for each.
+    fn gone(&self, frees: Frees) -> u64 {
+        match frees {
+            Frees::Own(size) => size,
+            Frees::WithTheLast(n) => {
+                let s = &self.several[n];
+                match s.left.fetch_sub(1, Ordering::Relaxed) {
+                    1 => s.size,
+                    _ => 0,
+                }
+            }
+        }
+    }
+
+    /// The figures of what is not there any more, after the trash answered with an
+    /// error for `path`: a part may have gone before. In doubt it is still there.
+    fn no_longer_there(&self, path: &Path) -> Figures {
+        let gone = |p: &Path| {
+            let looked = std::fs::symlink_metadata(p);
+            looked.is_err_and(|e| careful::Why::from(e) == careful::Why::Gone)
+        };
+        // As the system names it, each name below is taken as it is: Windows else
+        // looks for `a` where `a.` is asked for.
+        let Ok(top) = path.canonicalize() else {
+            // A drive that was pulled out took nothing to the trash.
+            let above = match path.parent() {
+                Some(p) if p.as_os_str().is_empty() => Path::new("."),
+                Some(p) => p,
+                None => return (0, 0, 0),
+            };
+            return match gone(path) && above.is_dir() {
+                true => self.all(),
+                false => (0, 0, 0),
+            };
+        };
+        let gone = |p: &Path| match p.strip_prefix(path) {
+            Ok(below) if !below.as_os_str().is_empty() => gone(&top.join(below)),
+            _ => false,
+        };
+        let of = self.files.par_iter().filter(|(f, _)| gone(f));
+        let (files, bytes) = of
+            .map(|(_, frees)| (1, self.gone(*frees)))
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1.saturating_add(b.1)));
+        let dirs = self.dirs.par_iter().filter(|d| gone(d)).count();
+        (files, dirs as u64, bytes)
+    }
+}
+
 /// Remove a file or an entire directory tree — permanently, or to the OS trash.
 ///
 /// Symlinks and junctions are never followed, so the operation can never escape
 /// `path` and touch files outside the tree. When `dry_run` is true nothing is
 /// changed; the report tells you how many files/dirs and how many bytes *would*
-/// be removed. Permanent deletion unlinks files in parallel (rayon) for speed on
+/// be removed. Otherwise it counts what really went: with an error that is less.
+/// Permanent deletion unlinks files in parallel (rayon) for speed on
 /// large trees, then removes the now-empty directories deepest-first. Trash moves
 /// the whole path to the recycle bin in a single OS call (already fast, so it is
 /// not parallelised). A network drive mounted below is never emptied: it stays,
@@ -939,10 +1042,16 @@ pub fn remove_path(
     dry_run: bool,
     progress: &Progress,
 ) -> RemoveReport {
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut bytes = 0u64;
+    let mut listed = Listed::default();
     let mut errors: Vec<String> = Vec::new();
+    let report = |(files, dirs, bytes): Figures, errors| RemoveReport {
+        root: path.to_path_buf(),
+        files,
+        dirs,
+        bytes,
+        errors,
+        dry_run,
+    };
 
     let top = std::fs::symlink_metadata(path);
     let is_dir = top.as_ref().map(|m| m.is_dir()).unwrap_or(false);
@@ -956,97 +1065,87 @@ pub fn remove_path(
             cancel: progress.cancel.clone(),
             ..Progress::default()
         };
-        dirs.push(path.to_path_buf());
+        listed.dirs.push(path.to_path_buf());
         let mut left_out = Vec::new();
-        // Of files that may have more names: size, names here, one of them.
-        let mut several: HashMap<names::Id, (u64, u64, usize)> = HashMap::new();
+        let mut places: HashMap<names::Id, usize> = HashMap::new();
         let _ = walk::walk(path, &Options::default(), &listing, |b| {
             for (f, known) in b.files.into_iter().zip(b.known) {
-                match known {
-                    None => bytes = bytes.saturating_add(f.size),
+                let frees = match known {
+                    None => Frees::Own(f.size),
                     Some(k) => {
-                        let file = several.entry(k.id).or_insert((f.size, 0, files.len()));
-                        file.1 += 1;
+                        let place = *places.entry(k.id).or_insert_with(|| {
+                            listed.several.push(Several {
+                                size: f.size,
+                                here: 0,
+                                one: listed.files.len(),
+                                left: AtomicU64::new(0),
+                            });
+                            listed.several.len() - 1
+                        });
+                        listed.several[place].here += 1;
+                        Frees::WithTheLast(place)
                     }
-                }
-                files.push(f.path);
+                };
+                listed.files.push((f.path, frees));
             }
-            dirs.extend(b.subdirs);
+            listed.dirs.extend(b.subdirs);
             // Links and junctions are removed as entries, never followed.
-            files.extend(b.others);
+            let links = b.others.into_iter().map(|link| (link, Frees::Own(0)));
+            listed.files.extend(links);
             left_out.extend(b.not_entered);
         });
-        // The space comes free with a file's last name.
-        let of = several.into_par_iter().map(|(_, (size, here, one))| {
-            let all = names_of(&files[one]).unwrap_or(1);
-            if all > here {
-                0
-            } else {
-                size
-            }
-        });
-        bytes = bytes.saturating_add(of.sum());
+        listed.count_names();
         for n in &left_out {
             errors.push(format!("{}: {}, left alone", n.path.display(), n.reason));
         }
         let left_out: HashSet<PathBuf> = left_out.into_iter().map(|n| n.path).collect();
-        dirs.retain(|d| !left_out.contains(d));
+        listed.dirs.retain(|d| !left_out.contains(d));
         // In the bin it would be emptied with it.
         if mode == RemoveMode::Trash && !left_out.is_empty() && !dry_run {
-            return RemoveReport {
-                root: path.to_path_buf(),
-                files: 0,
-                dirs: 0,
-                bytes: 0,
-                errors,
-                dry_run,
-            };
+            return report((0, 0, 0), errors);
         }
     } else {
         // A single file (or a symlink): remove just that entry.
-        if let Ok(m) = &top {
-            if names_of(path).unwrap_or(1) < 2 {
-                bytes = on_disk_size(m, path);
-            }
-        }
-        files.push(path.to_path_buf());
+        let bytes = match &top {
+            Ok(m) if names_of(path).unwrap_or(1) < 2 => on_disk_size(m, path),
+            _ => 0,
+        };
+        listed.files.push((path.to_path_buf(), Frees::Own(bytes)));
     }
-
-    let n_files = files.len() as u64;
-    let n_dirs = dirs.len() as u64;
 
     if dry_run {
-        return RemoveReport {
-            root: path.to_path_buf(),
-            files: n_files,
-            dirs: n_dirs,
-            bytes,
-            errors,
-            dry_run: true,
-        };
+        return report(listed.all(), errors);
     }
 
-    match mode {
+    let went = match mode {
         RemoveMode::Trash => {
-            if let Err(e) = the_trash().delete(path) {
-                errors.push(format!("{}: {}", path.display(), not_trashed(&e, path)));
-            } else {
-                progress.files.fetch_add(n_files, Ordering::Relaxed);
-            }
+            let went = match the_trash().delete(path) {
+                Ok(()) => listed.all(),
+                Err(e) => {
+                    errors.push(format!("{}: {}", path.display(), not_trashed(&e, path)));
+                    listed.no_longer_there(path)
+                }
+            };
+            progress.files.fetch_add(went.0, Ordering::Relaxed);
+            went
         }
         RemoveMode::Delete => {
             // Unlink files in parallel. `remove_file` handles files and file/dir
             // symlinks on Unix; the `remove_dir` fallback covers Windows dir
             // junctions, which the walk reports as entries, not directories.
-            let file_errors: Vec<String> = files
+            let (files, bytes) = (AtomicU64::new(0), AtomicU64::new(0));
+            let file_errors: Vec<String> = listed
+                .files
                 .par_iter()
-                .filter_map(|f| {
+                .filter_map(|(f, frees)| {
                     if progress.cancelled() {
                         return None;
                     }
                     match std::fs::remove_file(f).or_else(|_| std::fs::remove_dir(f)) {
                         Ok(()) => {
                             progress.files.fetch_add(1, Ordering::Relaxed);
+                            files.fetch_add(1, Ordering::Relaxed);
+                            bytes.fetch_add(listed.gone(*frees), Ordering::Relaxed);
                             None
                         }
                         Err(e) => Some(format!("{}: {e}", f.display())),
@@ -1059,7 +1158,9 @@ pub fn remove_path(
             // dir contains another, so each level is removed in parallel; the
             // levels run deepest → shallowest so a dir is always empty when we
             // reach it.
+            let mut dirs = std::mem::take(&mut listed.dirs);
             dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            let mut stayed = 0;
             let mut i = 0;
             while i < dirs.len() {
                 let depth = dirs[i].components().count();
@@ -1075,20 +1176,15 @@ pub fn remove_path(
                             .map(|e| format!("{}: {e}", d.display()))
                     })
                     .collect();
+                stayed += level_errors.len();
                 errors.extend(level_errors);
                 i = j;
             }
+            let dirs = dirs.len() - stayed;
+            (files.into_inner(), dirs as u64, bytes.into_inner())
         }
-    }
-
-    RemoveReport {
-        root: path.to_path_buf(),
-        files: n_files,
-        dirs: n_dirs,
-        bytes,
-        errors,
-        dry_run: false,
-    }
+    };
+    report(went, errors)
 }
 
 /// How many names the file at `path` has; a link's own, not of what it leads to.
@@ -1883,6 +1979,199 @@ mod tests {
         assert_eq!(rep.files, 3);
         assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
         assert!(!d.exists(), "tree should be gone");
+    }
+
+    /// `file` and its folder cannot be removed until this is dropped. None where
+    /// nothing is kept from the user, who is root.
+    struct Kept {
+        #[cfg(windows)]
+        _open: std::fs::File,
+        #[cfg(unix)]
+        folder: PathBuf,
+    }
+
+    impl Kept {
+        #[cfg(windows)]
+        fn new(file: &Path) -> Option<Kept> {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut open = std::fs::OpenOptions::new();
+            let _open = open.read(true).share_mode(1).open(file).unwrap();
+            Some(Kept { _open })
+        }
+        #[cfg(unix)]
+        fn new(file: &Path) -> Option<Kept> {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = file.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let kept = Kept { folder };
+            let root = std::fs::write(kept.folder.join("new"), b"").is_ok();
+            (!root).then_some(kept)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let rights = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&self.folder, rights).ok();
+        }
+    }
+
+    fn figures(r: &RemoveReport) -> Figures {
+        (r.files, r.dirs, r.bytes)
+    }
+
+    #[test]
+    fn what_stays_is_not_said_to_be_removed() {
+        let d = tmpdir("rmstays");
+        write(&d.join("t/a/1.bin"), &[1; 100_000]);
+        write(&d.join("t/shut/2.bin"), &[2; 300_000]);
+        let go = |dry| remove_path(&d.join("t"), RemoveMode::Delete, dry, &Progress::default());
+        let of_1 = on_disk_size(
+            &std::fs::metadata(d.join("t/a/1.bin")).unwrap(),
+            &d.join("t/a/1.bin"),
+        );
+        let Some(kept) = Kept::new(&d.join("t/shut/2.bin")) else {
+            return;
+        };
+        let would = go(true);
+        assert_eq!((would.files, would.dirs), (2, 3));
+        assert!(would.bytes >= 400_000, "{would:?}");
+
+        let r = go(false);
+        assert_eq!(figures(&r), (1, 1, of_1), "{r:?}");
+        // The file, its folder and the one above.
+        assert_eq!(r.errors.len(), 3, "{r:?}");
+        assert!(d.join("t/shut/2.bin").exists() && !d.join("t/a").exists());
+        // Once more: there is nothing that can go.
+        assert_eq!(figures(&go(false)), (0, 0, 0));
+
+        drop(kept);
+        let r = go(false);
+        assert_eq!((r.files, r.dirs, r.errors.len()), (1, 2, 0), "{r:?}");
+        assert!(r.bytes >= 300_000 && !d.join("t").exists());
+        // Nothing there, nothing removed.
+        let r = go(false);
+        assert_eq!((figures(&r), r.errors.len()), ((0, 0, 0), 1), "{r:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_file_with_two_names_counts_when_its_last_one_went() {
+        let d = tmpdir("rmlastname");
+        let make = || {
+            let link = |from: &str, to: &str| {
+                std::fs::create_dir_all(d.join(to).parent().unwrap()).unwrap();
+                std::fs::hard_link(d.join(from), d.join(to)).unwrap();
+            };
+            // Both names go; one stays; one is elsewhere.
+            write(&d.join("t/a/both.bin"), &[1; 100_000]);
+            link("t/a/both.bin", "t/b/both.bin");
+            write(&d.join("t/a/stays.bin"), &[2; 400_000]);
+            link("t/a/stays.bin", "t/shut/stays.bin");
+            write(&d.join("t/a/else.bin"), &[3; 800_000]);
+            link("t/a/else.bin", "else.bin");
+        };
+        let go = |dry| remove_path(&d.join("t"), RemoveMode::Delete, dry, &Progress::default());
+        let about = |bytes: u64, size: u64| (size..size + 20_000).contains(&bytes);
+        make();
+        let Some(kept) = Kept::new(&d.join("t/shut/stays.bin")) else {
+            return;
+        };
+        let would = go(true);
+        assert_eq!((would.files, would.dirs), (5, 4));
+        assert!(about(would.bytes, 500_000), "{would:?}");
+        let r = go(false);
+        assert_eq!((r.files, r.dirs), (4, 2), "{r:?}");
+        assert!(about(r.bytes, 100_000), "{r:?}");
+        // Its last name by now.
+        drop(kept);
+        let r = go(false);
+        assert_eq!((r.files, r.dirs), (1, 2), "{r:?}");
+        assert!(about(r.bytes, 400_000), "{r:?}");
+
+        // All of it: as the dry run said.
+        std::fs::remove_file(d.join("else.bin")).unwrap();
+        make();
+        let would = go(true);
+        assert!(about(would.bytes, 500_000), "{would:?}");
+        assert_eq!(figures(&go(false)), figures(&would));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn what_the_trash_refused_is_not_said_to_be_removed() {
+        let d = tmpdir("rmrefused");
+        let file = d.join(format!("shut/diskghost-{}-refused", std::process::id()));
+        write(&file, &[1; 3000]);
+        let Some(kept) = Kept::new(&file) else { return };
+        let progress = Progress::default();
+        let would = remove_path(&file, RemoveMode::Trash, true, &progress);
+        assert!(would.files == 1 && would.bytes >= 3000, "{would:?}");
+        let r = remove_path(&file, RemoveMode::Trash, false, &progress);
+        assert_eq!((figures(&r), r.errors.len()), ((0, 0, 0), 1), "{r:?}");
+        assert_eq!(progress.files(), 0);
+        drop(kept);
+        assert!(std::fs::read(&file).unwrap() == [1; 3000]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// An error of the trash can leave a part: what is not there any more went.
+    #[test]
+    fn after_an_error_of_the_trash_what_is_gone_counts() {
+        let d = tmpdir("rmpart");
+        let t = d.join("t");
+        for f in ["a/1.bin", "a/2.bin", "b/3.bin", "b/4.bin"] {
+            write(&t.join(f), &[1; 1000]);
+        }
+        let listed = || {
+            let several = |left| Several {
+                size: 500,
+                here: 2,
+                one: 2,
+                left: AtomicU64::new(left),
+            };
+            Listed {
+                files: vec![
+                    (t.join("a/1.bin"), Frees::Own(20)),
+                    (t.join("a/2.bin"), Frees::WithTheLast(0)),
+                    (t.join("b/3.bin"), Frees::WithTheLast(0)),
+                    (t.join("b/4.bin"), Frees::WithTheLast(1)),
+                ],
+                dirs: vec![t.clone(), t.join("a"), t.join("b")],
+                several: vec![several(2), several(3)],
+            }
+        };
+        assert_eq!(listed().all(), (4, 3, 520));
+        assert_eq!(listed().no_longer_there(&t), (0, 0, 0));
+        std::fs::remove_dir_all(t.join("a")).unwrap();
+        assert_eq!(listed().no_longer_there(&t), (2, 1, 20));
+        std::fs::remove_file(t.join("b/3.bin")).unwrap();
+        assert_eq!(listed().no_longer_there(&t), (3, 1, 520));
+        std::fs::remove_dir_all(&t).unwrap();
+        assert_eq!(listed().no_longer_there(&t), (4, 3, 520));
+        // With the drive it was on nothing went to the trash.
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(listed().no_longer_there(&t), (0, 0, 0));
+    }
+
+    /// Windows itself makes no such names, but other programs do.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_ends_with_a_dot_is_still_there() {
+        let d = tmpdir("rmdot");
+        std::fs::write(d.canonicalize().unwrap().join("a."), b"1").unwrap();
+        assert!(!d.join("a.").exists());
+        let listed = Listed {
+            files: vec![(d.join("a."), Frees::Own(1))],
+            dirs: vec![d.clone()],
+            several: Vec::new(),
+        };
+        assert_eq!(listed.no_longer_there(&d), (0, 0, 0));
+        std::fs::remove_file(d.canonicalize().unwrap().join("a.")).unwrap();
+        assert_eq!(listed.no_longer_there(&d), (1, 0, 1));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

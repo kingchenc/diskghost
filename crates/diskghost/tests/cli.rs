@@ -762,6 +762,71 @@ fn one_file_system_names_what_it_left_out() {
     assert!(!both.status.success());
 }
 
+/// `rm` says what went, not what was to go: here a file stays that is in use, or in
+/// a folder that nothing may be taken out of.
+#[test]
+fn rm_counts_what_went() {
+    let d = scratch("rmcounts");
+    let data = d.join("data");
+    let make = || {
+        for (f, size) in [("a/1.bin", 100_000), ("shut/2.bin", 300_000)] {
+            std::fs::create_dir_all(data.join(f).parent().unwrap()).unwrap();
+            std::fs::write(data.join(f), vec![1u8; size]).unwrap();
+        }
+    };
+    make();
+    #[cfg(windows)]
+    let kept = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut open = std::fs::OpenOptions::new();
+        let open = open.read(true).share_mode(1);
+        open.open(data.join("shut/2.bin")).unwrap()
+    };
+    #[cfg(unix)]
+    let rights = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let rights = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(data.join("shut"), rights).unwrap();
+    };
+    #[cfg(unix)]
+    {
+        rights(0o555);
+        // Nothing is kept from root.
+        if std::fs::write(data.join("shut/new"), b"").is_ok() {
+            return;
+        }
+    }
+    let path = data.to_str().unwrap();
+    let (would, _) = json(&["rm", path]);
+    assert_eq!((&would["files"], &would["dirs"]), (&2.into(), &3.into()));
+    assert_eq!(would["dry_run"], true);
+
+    let rm = |more: &[&str]| {
+        let out = diskghost().args(["rm", path]).args(more).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success(), text)
+    };
+    let (ok, text) = rm(&["--apply", "--json"]);
+    let went: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert!(!ok);
+    assert_eq!((&went["files"], &went["dirs"]), (&1.into(), &1.into()));
+    let bytes = went["bytes"].as_u64().unwrap();
+    assert!((100_000..120_000).contains(&bytes), "{went}");
+    assert_eq!(went["errors"].as_array().unwrap().len(), 3);
+    assert_eq!(went["dry_run"], false);
+
+    let (ok, text) = rm(&["--apply"]);
+    let nothing = "removed 0 file(s), 0 dir(s), 0 B";
+    assert!(!ok && text.contains(nothing), "{text}");
+    #[cfg(windows)]
+    drop(kept);
+    #[cfg(unix)]
+    rights(0o755);
+    let (ok, text) = rm(&["--apply"]);
+    assert!(ok && text.contains("removed 1 file(s), 2 dir(s)"), "{text}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn a_file_with_two_names_counts_once_and_both_are_listed() {
     let d = scratch("names");
