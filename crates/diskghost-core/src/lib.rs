@@ -823,17 +823,27 @@ fn reclaim_one(
             if keep.modified.is_none() || copy.modified.is_none() {
                 careful::compare(both.0, both.1)?;
             }
-            careful::told_apart(both.0, both.1)?;
-            to_the_trash((&keep.path, &kept), &copy.path)?;
+            let proof = careful::told_apart(both.0, both.1)?;
+            to_the_trash((&keep.path, &kept), &copy.path, proof)?;
         }
     }
     Ok(freed)
 }
 
 /// Put `copy` into the trash. If it was the kept file itself, at a second path that
-/// no number told, both are gone then, and it is taken back.
-fn to_the_trash(kept: (&Path, &careful::Facts), copy: &Path) -> Result<(), Why> {
-    let item = trash::delete_with_info(copy).map_err(|e| Why::System(e.to_string()))?;
+/// no number told, both are gone then, and it is taken back. For that the system has to
+/// name what it became there, which takes Windows as long as the rest: where their
+/// numbers tell two files apart nobody asks.
+fn to_the_trash(
+    kept: (&Path, &careful::Facts),
+    copy: &Path,
+    proof: careful::Proof,
+) -> Result<(), Why> {
+    let item = match proof {
+        careful::Proof::Numbers => trash::delete(copy).map(|()| None),
+        careful::Proof::Name => trash::delete_with_info(copy),
+    };
+    let item = item.map_err(|e| Why::System(e.to_string()))?;
     #[cfg(test)]
     tests::TRASHED.with_borrow_mut(|all| all.extend(item.clone()));
     if careful::look_again(kept.0) == Err(Why::Gone) {
@@ -1479,7 +1489,7 @@ mod tests {
             let (keep, copy) = (d.join(keep).join("f.bin"), d.join(copy).join("f.bin"));
             let kept = careful::look(&keep).unwrap();
 
-            let said = to_the_trash((&keep, &kept), &copy);
+            let said = to_the_trash((&keep, &kept), &copy, careful::Proof::Name);
 
             assert_eq!(said, Err(Why::OneFileTwoPaths));
             for path in [&keep, &copy] {
@@ -1501,6 +1511,53 @@ mod tests {
             trash::os_limited::purge_all([&before]).unwrap();
             std::fs::remove_dir_all(&d).ok();
         }
+    }
+
+    /// Back from the trash without the item, as a user does it. No other file there has
+    /// this `name`.
+    fn taken_back_by_hand(name: &str, to: &Path) {
+        #[cfg(target_os = "macos")]
+        {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            std::fs::rename(home.join(".Trash").join(name), to).unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let all = trash::os_limited::list().unwrap();
+            let mine: Vec<_> = all.into_iter().filter(|i| i.name == name).collect();
+            assert_eq!(mine.len(), 1, "{mine:?}");
+            trash::os_limited::restore_all(mine.clone()).unwrap();
+            no_note_left(&mine[0]);
+            assert!(to.exists(), "{mine:?}");
+        }
+    }
+
+    /// Where the numbers told two files apart, the item is not asked for. Should the
+    /// kept file be gone all the same, it is said that it is in the trash.
+    #[test]
+    fn a_copy_told_by_its_number_goes_the_short_way() {
+        let d = tmpdir("shortway");
+        let name = format!("diskghost-{}-short.bin", std::process::id());
+        let (keep, dup) = (d.join("k.bin"), d.join("real").join(&name));
+        write(&keep, &[5; 3000]);
+        write(&dup, &[5; 3000]);
+        let kept = careful::look(&keep).unwrap();
+        let go = |kept, copy| to_the_trash(kept, copy, careful::Proof::Numbers);
+
+        assert_eq!(go((&keep, &kept), &dup), Ok(()));
+        assert!(TRASHED.take().is_empty(), "nobody asked for it");
+        assert!(keep.exists() && !dup.exists());
+        taken_back_by_hand(&name, &dup);
+        assert!(std::fs::read(&dup).unwrap() == [5; 3000]);
+
+        lead(&d.join("link"), &d.join("real"));
+        let keep = d.join("link").join(&name);
+        let kept = careful::look(&keep).unwrap();
+        let said = go((&keep, &kept), &dup).unwrap_err().to_string();
+        assert!(said.contains("is still in the trash"), "{said}");
+        taken_back_by_hand(&name, &dup);
+        assert!(careful::look(&keep).unwrap().unchanged(&kept));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// It is named, nothing is replaced, and it can be taken back by hand.
@@ -1571,6 +1628,8 @@ mod tests {
         write(&keep, &[5; 3000]);
         write(&dup, &[5; 3000]);
         let copies = [found(&dup)];
+        // As on a server, where the item is kept.
+        careful::tests::BY_NAME.set(true);
         let r = reclaim(
             &d,
             &found(&keep),
@@ -1579,6 +1638,7 @@ mod tests {
             ReclaimAction::Trash,
             false,
         );
+        careful::tests::BY_NAME.set(false);
         assert_eq!((r.removed, r.reclaimed, r.errors), (1, 3000, vec![]));
         assert!(keep.exists() && !dup.exists());
         let items = TRASHED.take();

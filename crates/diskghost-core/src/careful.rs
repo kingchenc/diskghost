@@ -370,9 +370,10 @@ fn two_files(kept: (&Path, &Facts)) -> Result<(), Why> {
 }
 
 /// Be sure that the two are two files, before the copy goes where nothing asks any
-/// more. It is where it was then.
-pub(crate) fn told_apart(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<(), Why> {
-    system::told_apart(kept, copy, proof(kept, copy)?)
+/// more, and say by what. It is where it was then.
+pub(crate) fn told_apart(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<Proof, Why> {
+    let proof = proof(kept, copy)?;
+    system::told_apart(kept, copy, proof).map(|()| proof)
 }
 
 /// What is at `path` by the word of whoever has the file, where a mount could
