@@ -830,6 +830,51 @@ fn reclaim_one(
     Ok(freed)
 }
 
+/// The way into the trash. On a Mac it is not by Finder: before that moves a link, or
+/// what the user has no right to, it asks for a password in a window and waits for it.
+fn the_trash() -> trash::TrashContext {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut trash = trash::TrashContext::new();
+        trash.set_delete_method(DeleteMethod::NsFileManager);
+        trash
+    }
+    #[cfg(not(target_os = "macos"))]
+    trash::TrashContext::new()
+}
+
+/// Why the file at `path` did not go to the trash, for the user.
+#[cfg(not(target_os = "macos"))]
+fn not_trashed(e: &trash::Error, _path: &Path) -> String {
+    e.to_string()
+}
+#[cfg(target_os = "macos")]
+fn not_trashed(e: &trash::Error, path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let (trash::Error::Unknown { description } | trash::Error::Os { description, .. }) = e else {
+        return e.to_string();
+    };
+    if std::fs::symlink_metadata(path).is_err() {
+        return e.to_string();
+    }
+    // To take a file away is a right to its folder.
+    let folder = path
+        .parent()
+        .map(|p| std::ffi::CString::new(p.as_os_str().as_bytes()));
+    let may = match folder {
+        // SAFETY: a text that ends with a zero, kept for the call.
+        Some(Ok(folder)) => unsafe { libc::access(folder.as_ptr(), libc::W_OK | libc::X_OK) == 0 },
+        _ => true,
+    };
+    if !may {
+        return "you have no permission to move it to the trash; it stays where it is".into();
+    }
+    // The system has its own words for it, in the user's language.
+    let said = description.split_once("` failed: ").map(|(_, said)| said);
+    format!("{} It stays where it is.", said.unwrap_or(description))
+}
+
 /// Put `copy` into the trash. If it was the kept file itself, at a second path that
 /// no number told, both are gone then, and it is taken back. For that the system has to
 /// name what it became there, which takes Windows as long as the rest: where their
@@ -840,10 +885,10 @@ fn to_the_trash(
     proof: careful::Proof,
 ) -> Result<(), Why> {
     let item = match proof {
-        careful::Proof::Numbers => trash::delete(copy).map(|()| None),
-        careful::Proof::Name => trash::delete_with_info(copy),
+        careful::Proof::Numbers => the_trash().delete(copy).map(|()| None),
+        careful::Proof::Name => the_trash().delete_with_info(copy),
     };
-    let item = item.map_err(|e| Why::System(e.to_string()))?;
+    let item = item.map_err(|e| Why::System(not_trashed(&e, copy)))?;
     #[cfg(test)]
     tests::TRASHED.with_borrow_mut(|all| all.extend(item.clone()));
     if careful::look_again(kept.0) == Err(Why::Gone) {
@@ -983,8 +1028,8 @@ pub fn remove_path(
 
     match mode {
         RemoveMode::Trash => {
-            if let Err(e) = trash::delete(path) {
-                errors.push(format!("{}: {e}", path.display()));
+            if let Err(e) = the_trash().delete(path) {
+                errors.push(format!("{}: {}", path.display(), not_trashed(&e, path)));
             } else {
                 progress.files.fetch_add(n_files, Ordering::Relaxed);
             }
@@ -1445,7 +1490,7 @@ mod tests {
     }
 
     fn thrown_away(path: &Path) -> trash::TrashItem {
-        let item = trash::delete_with_info(path).unwrap();
+        let item = the_trash().delete_with_info(path).unwrap();
         item.expect("the system names it")
     }
 
@@ -1557,6 +1602,50 @@ mod tests {
         assert!(said.contains("is still in the trash"), "{said}");
         taken_back_by_hand(&name, &dup);
         assert!(careful::look(&keep).unwrap().unchanged(&kept));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Finder would ask for a password in a window for each of these, and wait for two
+    /// minutes. Nothing here opens one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_and_what_may_not_be_moved_are_answered_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("atonce");
+        let name = |what| format!("diskghost-{}-{what}", std::process::id());
+        write(&d.join("real/f.bin"), &[1; 3000]);
+        let start = std::time::Instant::now();
+        let go = |path: &Path| {
+            let progress = Progress::default();
+            remove_path(path, RemoveMode::Trash, false, &progress).errors
+        };
+
+        for (what, to) in [("link", d.join("real")), ("broken", d.join("nowhere"))] {
+            let link = d.join(name(what));
+            lead(&link, &to);
+            assert_eq!(go(&link), Vec::<String>::new(), "{what}");
+            assert!(std::fs::symlink_metadata(&link).is_err(), "{what}");
+            taken_back_by_hand(&name(what), &link);
+            assert_eq!(std::fs::read_link(&link).unwrap(), to);
+        }
+        assert!(std::fs::read(d.join("real/f.bin")).unwrap() == [1; 3000]);
+
+        let shut = d.join("shut").join(name("shut"));
+        write(&shut, &[2; 3000]);
+        let rights = |mode| {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(d.join("shut"), rights).unwrap();
+        };
+        rights(0o555);
+        let said = go(&shut);
+        rights(0o755);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("no permission"), "{said:?}");
+        assert!(said[0].contains("stays where it is"), "{said:?}");
+        assert!(std::fs::read(&shut).unwrap() == [2; 3000]);
+
+        let took = start.elapsed();
+        assert!(took.as_secs() < 60, "somebody was asked: {took:?}");
         std::fs::remove_dir_all(&d).ok();
     }
 
