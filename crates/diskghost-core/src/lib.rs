@@ -1020,17 +1020,16 @@ impl Listed {
 }
 
 /// Where `path` is, whatever the current directory is later: Windows takes the program
-/// out of a folder that it is to move to the trash. A link is not followed. As the
-/// system names it, each name below is taken as it is: Windows else looks for `a`
-/// where `a.` is asked for.
+/// out of a folder that it is to move to the trash. A link is not followed.
+///
+/// To Windows `a.` and `a ` mean `a`, but not in the form that `canonicalize` gives:
+/// there each name is taken as it is. So the names below are found in it as they were
+/// listed, and the last one of `path` has to be the one it means before it is put there.
 fn place_of(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
     match (path.parent(), path.file_name()) {
-        (Some(above), Some(name)) => {
-            let here = above.as_os_str().is_empty();
-            let above = if here { Path::new(".") } else { above };
-            Some(above.canonicalize().ok()?.join(name))
-        }
-        // `.`, `..` and the like: a folder.
+        (Some(above), Some(name)) => Some(above.canonicalize().ok()?.join(name)),
+        // A drive, or with a `..` at its end: a folder.
         _ => path.canonicalize().ok(),
     }
 }
@@ -2183,6 +2182,60 @@ mod tests {
         let link = real.with_file_name("link");
         assert_eq!(place_of(&d.join("link")), Some(link));
         assert_eq!(place_of(&d.join("nowhere/name")), None);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// `real.` and `real ` mean `real`, but a name can end so where it is given as it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_dot_or_a_blank_at_the_end_is_taken_as_windows_does() {
+        let d = tmpdir("rmends");
+        std::fs::create_dir_all(d.join("real/sub")).unwrap();
+        lead(&d.join("link"), &d.join("real"));
+        let whole = d.canonicalize().unwrap();
+        for (typed, means) in [
+            ("real.", "real"),
+            ("real ", "real"),
+            ("real. .", "real"),
+            ("real.\\", "real"),
+            ("real\\sub.", "real\\sub"),
+            ("real.\\sub ", "real\\sub"),
+            ("real\\sub\\..\\.", "real"),
+            ("link.", "link"),
+        ] {
+            assert!(d.join(typed).exists(), "{typed:?}");
+            assert_eq!(
+                place_of(&d.join(typed)),
+                Some(whole.join(means)),
+                "{typed:?}"
+            );
+        }
+        let odd = whole.join("odd.");
+        std::fs::write(&odd, b"1").unwrap();
+        assert_eq!(place_of(&odd), Some(odd.clone()));
+        std::fs::remove_file(&odd).unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// What the trash refused is there, however the path was typed.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_path_with_a_dot_at_its_end_is_still_there() {
+        let d = tmpdir("rmenddot");
+        let file = d.join(format!("t/diskghost-{}-dot", std::process::id()));
+        write(&file, &[1; 3000]);
+        let kept = Kept::new(&file).unwrap();
+        for end in [".", " "] {
+            for path in [&file, &d.join("t")] {
+                let mut typed = path.clone().into_os_string();
+                typed.push(end);
+                let progress = Progress::default();
+                let r = remove_path(Path::new(&typed), RemoveMode::Trash, false, &progress);
+                assert_eq!((figures(&r), r.errors.len()), ((0, 0, 0), 1), "{r:?}");
+                assert!(file.exists());
+            }
+        }
+        drop(kept);
         std::fs::remove_dir_all(&d).ok();
     }
 
