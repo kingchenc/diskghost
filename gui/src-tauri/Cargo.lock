@@ -3505,9 +3505,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trash2"
-version = "5.7.0"
+version = "5.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "868798110a66fe7cd19486a665f572e06752d49abb00288cee7b91d771560492"
+checksum = "59950d9a78ab3902a9106fe78b38467832241b52e34e811a7a30d25a55129ad5"
 dependencies = [
  "jiff",
  "libc",
