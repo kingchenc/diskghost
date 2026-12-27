@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "diskghost-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blake3",
  "fs4",
@@ -615,13 +615,13 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "trash",
+ "trash2",
  "zstd",
 ]
 
 [[package]]
 name = "diskghost-gui"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "diskghost-core",
  "serde",
@@ -3504,10 +3504,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
-name = "trash"
-version = "5.4.2"
+name = "trash2"
+version = "5.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e1720ba5e47e99caccf9c4ffa27fff6721ef3739be724bca9f1cff22e6a4e79"
+checksum = "59950d9a78ab3902a9106fe78b38467832241b52e34e811a7a30d25a55129ad5"
 dependencies = [
  "jiff",
  "libc",

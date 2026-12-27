@@ -20,8 +20,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::careful::{
-    behind_a_link, look, look_again, look_at_both, move_new, step, unwatched, Facts, FileId, Seen,
-    Step, Watch, Why, Witness,
+    behind_a_link, look, look_again, look_at_both, may_move, move_new, step, unwatched, Facts,
+    FileId, Seen, Step, Watch, Why, Witness,
 };
 use crate::dupes::{replace_file, thrown_away};
 use crate::ignore::{IgnoreList, Ignoring};
@@ -769,7 +769,10 @@ impl Applying<'_> {
         let mut first = None;
         for (nth, kept) in job.group.keep.iter().enumerate() {
             match look_at_both(&kept.root, root, &kept.seen, &job.copy, job.group.size) {
-                Ok((kept, copy)) => return Ok((nth, kept, copy)),
+                Ok((facts, copy)) => {
+                    may_move((&kept.seen.path, &facts), (&job.copy.path, &copy))?;
+                    return Ok((nth, facts, copy));
+                }
                 Err(why) if why.is_of_kept() => {
                     first.get_or_insert(why);
                 }

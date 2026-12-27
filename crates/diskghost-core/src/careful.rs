@@ -9,8 +9,9 @@
 //!
 //! The look and the act are about the same file, not only the same path. Windows
 //! opens the copy once, lets nobody write to it, and moves or deletes what is
-//! open; the file that is kept is held open meanwhile. Elsewhere a file is given
-//! another name first, looked at there, and goes back if it is not the one.
+//! open; the file that is kept is held open meanwhile. Elsewhere, and on a server, a
+//! file is given another name first, looked at there, and goes back if it is not the
+//! one.
 //!
 //! Nothing is ever replaced: a name that is taken stops the step.
 
@@ -315,8 +316,19 @@ pub(crate) enum Proof {
     /// Their numbers: both are where a file has one number alone.
     Numbers,
     /// The kept file can still be opened by its name when the copy's is away.
-    #[cfg_attr(windows, allow(dead_code))]
     Name,
+}
+
+/// What a file's number says on Windows, by whoever has the file.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Worth {
+    /// Two numbers are two files.
+    Number,
+    /// A server's: it can show one file at two paths, but it has them all itself.
+    Name,
+    /// A program shows it: what it says of one path need not be so at another.
+    Nothing,
 }
 
 /// How to be sure that the two are two files. A mount that shows the files of
@@ -329,13 +341,39 @@ pub(crate) fn proof(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<Proo
     if tests::IN_DOUBT.get() {
         return Err(Why::PerhapsOneFile);
     }
+    #[cfg(test)]
+    if tests::BY_NAME.get() {
+        return Ok(Proof::Name);
+    }
     system::proof(kept, copy)
 }
 
+/// Whether the copy may move away, which can be taken back. Windows moves it also on
+/// a drive that a program shows, and there the kept file can still be shown when it
+/// has moved too: nobody could tell then. Elsewhere such a drive knows no move that
+/// replaces nothing.
+pub(crate) fn may_move(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<(), Why> {
+    if cfg!(windows) {
+        proof(kept, copy)?;
+    }
+    Ok(())
+}
+
+/// The copy is away from its place now: is the kept file still what it was?
+fn two_files(kept: (&Path, &Facts)) -> Result<(), Why> {
+    match look_again(kept.0) {
+        Ok(now) if kept.1.unchanged(&now) => Ok(()),
+        // At the kept path it was too.
+        Err(Why::Gone) => Err(Why::OneFileTwoPaths),
+        _ => Err(Why::KeptChanged),
+    }
+}
+
 /// Be sure that the two are two files, before the copy goes where nothing asks any
-/// more. It is where it was then.
-pub(crate) fn told_apart(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<(), Why> {
-    system::told_apart(kept, copy, proof(kept, copy)?)
+/// more, and say by what. It is where it was then.
+pub(crate) fn told_apart(kept: (&Path, &Facts), copy: (&Path, &Facts)) -> Result<Proof, Why> {
+    let proof = proof(kept, copy)?;
+    system::told_apart(kept, copy, proof).map(|()| proof)
 }
 
 /// What is at `path` by the word of whoever has the file, where a mount could
@@ -396,14 +434,14 @@ pub(crate) fn destroy(
     end: End,
     watch: Watch<'_>,
 ) -> Result<(), Why> {
+    let proof = proof(kept, copy)?;
     if end == End::Link && kept.1.id.volume != copy.1.id.volume {
         return Err(Why::OtherDrive);
     }
-    proof(kept, copy)?;
     // Held open until the copy is gone.
-    let (_kept, open) = compared(kept, copy)?;
+    let (held, open) = compared(kept, copy)?;
     step(watch, Step::Looked, copy.0)?;
-    system::end(kept, copy, open, end, None, watch)
+    system::end(kept, copy, (open, proof, Some(held)), end, None, watch)
 }
 
 /// A file that stays, read whole and held open: what is equal to it can go.
@@ -447,7 +485,7 @@ impl Witness {
             return Err(Why::SameFile);
         }
         let kept = (&*self.path, &self.facts);
-        proof(kept, (copy, &facts))?;
+        let proof = proof(kept, (copy, &facts))?;
         let disk = std::fs::symlink_metadata(copy).map(|m| crate::on_disk_size(&m, copy));
         let mut open = system::take(copy)?;
         if hash_of(&mut open, &facts, progress)? != self.hash {
@@ -460,6 +498,7 @@ impl Witness {
             return Err(Why::KeptChanged);
         }
         step(watch, Step::Looked, copy)?;
+        let open = (open, proof, None);
         system::end(kept, (copy, &facts), open, End::Delete, Some(aside), watch)?;
         Ok(if facts.names > 1 { 0 } else { disk? })
     }
@@ -577,7 +616,9 @@ fn put_aside(
 
 #[cfg(windows)]
 mod system {
-    use super::{put_aside, step, End, Facts, FileId, Proof, Step, Watch, Why};
+    use super::{
+        left_over, put_aside, step, two_files, End, Facts, FileId, Proof, Step, Watch, Why, Worth,
+    };
     use crate::listing::{
         opened, GetFileInformationByHandleEx, ATTRIBUTES, ELSEWHERE, REPARSE_POINT,
     };
@@ -588,6 +629,8 @@ mod system {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
+
+    use crate::numbers::worth;
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const DELETE: u32 = 0x0001_0000;
@@ -757,30 +800,65 @@ mod system {
         const DELETE_IT: u64 = 1;
         const POSIX_SEMANTICS: u64 = 2;
         const IGNORE_READONLY: u64 = 0x10;
+        #[cfg(test)]
+        super::tests::refused()?;
         let flags = [DELETE_IT | POSIX_SEMANTICS | IGNORE_READONLY];
         set(file, FILE_DISPOSITION_INFO_EX, &flags, 4)
             .or_else(|_| set(file, FILE_DISPOSITION_INFO, &[DELETE_IT], 1))
     }
 
+    /// Take the name `path` from the kept file, if it has that and another one.
+    fn unlink(path: &Path, kept: &Facts) -> std::result::Result<(), Why> {
+        let link = take(path)?;
+        let now = facts(&link)?;
+        if now.id != kept.id || now.names < 2 {
+            return Err(Why::Changed);
+        }
+        Ok(delete(&link)?)
+    }
+
+    /// The copy goes, or is where it was and it is said why, or it is said where it is:
+    /// a server may let a file be renamed and not deleted, as one that is read-only.
     pub(super) fn end(
         kept: (&Path, &Facts),
         copy: (&Path, &Facts),
-        file: File,
+        (file, proof, held): (File, Proof, Option<File>),
         end: End,
-        _aside: Option<&Path>,
+        aside: Option<&Path>,
         watch: Watch<'_>,
     ) -> std::result::Result<(), Why> {
-        if end == End::Delete {
+        if end == End::Delete && proof == Proof::Numbers {
             return Ok(delete(&file)?);
         }
-        let beside = put_aside(copy.0, |to| Ok(rename(&file, to)?))?;
+        let beside = match aside {
+            Some(aside) => rename(&file, aside).map(|()| aside.to_path_buf())?,
+            None => put_aside(copy.0, |to| Ok(rename(&file, to)?))?,
+        };
+        let back = |why: Why| {
+            let done = rename(&file, copy.0);
+            Err(done.map_or_else(|_| stranded(copy.0, &beside), |()| why))
+        };
         step(watch, Step::Aside, &beside)?;
+        if proof == Proof::Name {
+            if let Err(why) = two_files(kept) {
+                return back(why);
+            }
+        }
+        if end == End::Delete {
+            return delete(&file).or_else(|e| back(e.into()));
+        }
         if let Err(e) = std::fs::hard_link(kept.0, copy.0) {
-            rename(&file, copy.0).map_err(|_| stranded(copy.0, &beside))?;
-            return Err(e.into());
+            return back(e.into());
         }
         step(watch, Step::Linked, copy.0)?;
-        Ok(delete(&file)?)
+        delete(&file).or_else(|e| {
+            // While the kept file is held, no name of it can be taken away.
+            drop(held);
+            match unlink(copy.0, kept.1) {
+                Ok(()) => back(e.into()),
+                Err(_) => Err(left_over(&e, &beside)),
+            }
+        })
     }
 
     fn stranded(path: &Path, at: &Path) -> Why {
@@ -788,27 +866,44 @@ mod system {
     }
 
     /// Both are open when a copy is destroyed, the kept one so that nobody may
-    /// delete it: were they one file, the copy could not be opened to go.
+    /// delete it: were they one file, a server would not open the copy to go. A drive
+    /// that a program shows can take them for two.
     pub(super) fn proof(
-        _kept: (&Path, &Facts),
-        _copy: (&Path, &Facts),
+        kept: (&Path, &Facts),
+        copy: (&Path, &Facts),
     ) -> std::result::Result<Proof, Why> {
-        Ok(Proof::Numbers)
+        match (worth(kept.0), worth(copy.0)) {
+            (Worth::Number, Worth::Number) => Ok(Proof::Numbers),
+            (Worth::Nothing, _) | (_, Worth::Nothing) => {
+                // Of one that is gone by now nothing is known either.
+                let kept = super::look(kept.0).map_err(super::of_kept);
+                let gone = kept.and(super::look(copy.0)).err();
+                Err(gone.unwrap_or(Why::PerhapsOneFile))
+            }
+            _ => Ok(Proof::Name),
+        }
     }
 
     pub(super) fn told_apart(
         kept: (&Path, &Facts),
         copy: (&Path, &Facts),
-        _: Proof,
+        proof: Proof,
     ) -> std::result::Result<(), Why> {
-        if kept.1.id.volume == copy.1.id.volume {
+        if proof == Proof::Numbers && kept.1.id.volume == copy.1.id.volume {
             return Ok(());
         }
         let _held = hold(kept.0).map_err(|e| super::of_kept(e.into()))?;
-        match take(copy.0).map_err(Why::from) {
-            Err(Why::InUse) => Err(Why::PerhapsOneFile),
-            done => done.map(|_| ()),
+        let file = match take(copy.0).map_err(Why::from) {
+            Err(Why::InUse) => return Err(Why::PerhapsOneFile),
+            done => done?,
+        };
+        if proof == Proof::Numbers {
+            return Ok(());
         }
+        let aside = put_aside(copy.0, |to| Ok(rename(&file, to)?))?;
+        let two = two_files(kept);
+        rename(&file, copy.0).map_err(|_| stranded(copy.0, &aside))?;
+        two
     }
 
     pub(super) fn move_new(
@@ -835,7 +930,8 @@ mod system {
 #[cfg(not(windows))]
 mod system {
     use super::{
-        beside, look_again, put_aside, step, stranded, End, Facts, FileId, Proof, Step, Watch, Why,
+        beside, left_over, put_aside, step, stranded, two_files, End, Facts, FileId, Proof, Step,
+        Watch, Why,
     };
     use std::fs::{File, Metadata, OpenOptions};
     use std::io::{Error, ErrorKind, Result};
@@ -886,7 +982,7 @@ mod system {
     pub(super) fn end(
         kept: (&Path, &Facts),
         copy: (&Path, &Facts),
-        file: File,
+        (file, ..): (File, Proof, Option<File>),
         end: End,
         aside: Option<&Path>,
         watch: Watch<'_>,
@@ -926,17 +1022,18 @@ mod system {
                 return Err(stranded(copy.0, &beside));
             }
         }
-        Ok(std::fs::remove_file(&beside)?)
+        remove(&beside).or_else(|e| match end {
+            _ if e.kind() == ErrorKind::NotFound => Err(e.into()),
+            End::Delete => back(e.into()),
+            // No name can be taken from the kept file here and from no other.
+            End::Link => Err(left_over(&e, &beside)),
+        })
     }
 
-    /// The copy is away from its place now: is the kept file still what it was?
-    fn two_files(kept: (&Path, &Facts)) -> std::result::Result<(), Why> {
-        match look_again(kept.0) {
-            Ok(now) if kept.1.unchanged(&now) => Ok(()),
-            // At the kept path it was too.
-            Err(Why::Gone) => Err(Why::OneFileTwoPaths),
-            _ => Err(Why::KeptChanged),
-        }
+    fn remove(path: &Path) -> Result<()> {
+        #[cfg(test)]
+        super::tests::refused()?;
+        std::fs::remove_file(path)
     }
 
     pub(super) fn told_apart(
@@ -1242,6 +1339,14 @@ fn stranded(path: &Path, at: &Path) -> Why {
     ))
 }
 
+/// The link was made, and what was there before did not go.
+fn left_over(why: &std::io::Error, at: &Path) -> Why {
+    Why::System(format!(
+        "is a hard link now, but the file that was there could not be deleted ({why}); it is at {}",
+        at.display()
+    ))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1250,8 +1355,22 @@ pub(crate) mod tests {
     thread_local! {
         /// As between a disk and a server: nothing tells two files from one.
         pub(crate) static IN_DOUBT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// As on a server: only the name tells them apart.
+        pub(crate) static BY_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// How many deletions the system refuses from now on.
+        pub(crate) static REFUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// Folders in which nothing can be looked at.
         pub(crate) static UNREADABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn refused() -> std::io::Result<()> {
+        match REFUSED.get() {
+            0 => Ok(()),
+            n => {
+                REFUSED.set(n - 1);
+                Err(ErrorKind::PermissionDenied.into())
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1434,6 +1553,9 @@ pub(crate) mod tests {
     /// Each way a file can be moved without replacing another.
     fn each_way(test: impl Fn()) {
         test();
+        BY_NAME.set(true);
+        test();
+        BY_NAME.set(false);
         #[cfg(unix)]
         {
             WITHOUT_EXCLUSIVE.set(true);
@@ -1604,6 +1726,129 @@ pub(crate) mod tests {
             assert_eq!(names(&d), ["c"]);
             std::fs::remove_file(&c).unwrap();
         });
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A drive that a program shows opens one file twice, as if it were two. Here the
+    /// kept one goes away when the copy has its other name, as it would there.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_was_the_kept_file_goes_back_by_its_name() {
+        let d = tmpdir("wasthekept");
+        for end in [End::Delete, End::Link] {
+            for aside in [None, Some(d.join("aside"))] {
+                for taken in [false, true] {
+                    let (k, kf, c, cf) = two(&d);
+                    let open = (super::system::take(&c).unwrap(), Proof::Name, None);
+                    let watch = |s: Step, at: &Path| {
+                        assert_eq!(s, Step::Aside, "nothing more was done");
+                        assert!(at.exists() && !c.exists());
+                        std::fs::remove_file(&k).unwrap();
+                        if taken {
+                            std::fs::write(&c, b"theirs").unwrap();
+                        }
+                        true
+                    };
+                    let (kept, copy) = ((&*k, &kf), (&*c, &cf));
+                    let done = super::system::end(kept, copy, open, end, aside.as_deref(), &watch);
+                    let Err(why) = done else {
+                        panic!("{end:?}: it went");
+                    };
+                    let there = if taken {
+                        // It is said where the file is now.
+                        let names = names(&d);
+                        let at = names.iter().find(|n| *n != "c").unwrap();
+                        assert!(why.to_string().contains(d.join(at).to_str().unwrap()));
+                        assert_eq!(std::fs::read(&c).unwrap(), b"theirs");
+                        d.join(at)
+                    } else {
+                        assert_eq!(why, Why::OneFileTwoPaths);
+                        assert_eq!(names(&d), ["c"]);
+                        c.clone()
+                    };
+                    assert_eq!(look(&there).unwrap(), cf);
+                    assert!(std::fs::read(&there).unwrap() == [1u8; 9000]);
+                    for n in names(&d) {
+                        std::fs::remove_file(d.join(n)).unwrap();
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A server lets a read-only file be renamed and not deleted: the copy is where it
+    /// was then, or it is said where it is.
+    #[test]
+    fn a_copy_that_cannot_be_deleted_goes_back() {
+        let d = tmpdir("refused");
+        let can_link = links(&d);
+        for end in [End::Delete, End::Link] {
+            if end == End::Link && !can_link {
+                continue;
+            }
+            // How many deletions fail: the copy's, and that of the link in its place.
+            for refused in [1, 2] {
+                for taken in [false, true] {
+                    let (k, kf, c, cf) = two(&d);
+                    let watch = |s: Step, _: &Path| {
+                        // Somebody else puts a file in its place.
+                        if taken && s == Step::Aside && end == End::Delete {
+                            std::fs::write(&c, b"theirs").unwrap();
+                        }
+                        true
+                    };
+                    BY_NAME.set(true);
+                    REFUSED.set(refused);
+                    let done = destroy((&k, &kf), (&c, &cf), end, &watch);
+                    BY_NAME.set(false);
+                    REFUSED.set(0);
+                    let Err(Why::System(why)) = done else {
+                        panic!("{end:?}: {done:?}");
+                    };
+                    let undone = match end {
+                        End::Delete => !taken,
+                        End::Link => cfg!(windows) && refused == 1,
+                    };
+                    let there = if undone {
+                        assert_eq!(names(&d), ["c", "k"], "{end:?} {refused}");
+                        assert!(!why.contains("dghtmp"), "{why}");
+                        c.clone()
+                    } else {
+                        assert_eq!(names(&d), ["c", "c.dghtmp", "k"], "{end:?} {refused}");
+                        let at = d.join("c.dghtmp");
+                        assert!(why.contains(at.to_str().unwrap()), "{why}");
+                        at
+                    };
+                    assert_eq!(look(&there).unwrap(), cf);
+                    assert!(std::fs::read(&there).unwrap() == [1u8; 9000]);
+                    let kept = look(&k).unwrap();
+                    assert!(kept.unchanged(&kf) || kept.names == 2);
+                    if end == End::Link && !undone {
+                        assert_eq!(look(&c).unwrap().id, kf.id);
+                    }
+                    for n in names(&d) {
+                        std::fs::remove_file(d.join(n)).unwrap();
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Before it goes to the trash, where nothing asks any more.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_is_told_apart_by_its_name() {
+        let d = tmpdir("bynamehere");
+        let (k, kf, c, cf) = two(&d);
+        let ask = |kept: &Path, proof| super::system::told_apart((kept, &kf), (&c, &cf), proof);
+        assert_eq!(ask(&k, Proof::Numbers), Ok(()));
+        assert_eq!(ask(&k, Proof::Name), Ok(()));
+        // Held open under one path, it does not open to go under the other.
+        assert_eq!(ask(&c, Proof::Name), Err(Why::PerhapsOneFile));
+        assert_eq!((look(&k).unwrap(), look(&c).unwrap()), (kf, cf));
+        assert_eq!(names(&d), ["c", "k"]);
         std::fs::remove_dir_all(&d).ok();
     }
 

@@ -334,6 +334,7 @@ diskghost find invoice --in monday.dgs                # search a kept scan, no d
 - **Copies on another drive** may be your backup: they are listed and stay. `--across-drives` takes them too, but only while the drive of the file that stays is there.
 - The plan is a text file with one JSON object a line, the largest saving first. You can read it before anything happens.
 - `apply` looks at every file again. What changed since, is gone or cannot be told for sure is left and named.
+- **On a drive that another program shows**, such as one mounted by rclone, one file can appear at two paths, and nothing tells it from a real copy. So copies there are left and named, by `dupes --reclaim` too. On Windows that goes for every network drive that is not a Windows share (SMB), such as WebDAV, NFS or SSHFS, and for an encrypted container with FAT or exFAT in it. On Windows shares copies are cleaned up.
 - The space is free only after `held empty`. Each copy is read whole once more and deleted only if it is equal to the file that stayed.
 
 </details>

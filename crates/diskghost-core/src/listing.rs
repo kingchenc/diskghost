@@ -49,6 +49,28 @@ pub(crate) fn opened(path: &Path, access: u32, flags: u32) -> Result<File> {
         .open(path)
 }
 
+/// What the file system calls itself that the open file is on.
+pub(crate) fn fs_name(file: &File) -> Option<String> {
+    let mut name = [0u16; 64];
+    let none = std::ptr::null_mut();
+    // SAFETY: the handle is open, `name` is as long as said; what is not wanted may be
+    // null.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            none,
+            0,
+            none.cast(),
+            none.cast(),
+            none.cast(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } != 0;
+    let end = name.iter().position(|c| *c == 0)?;
+    ok.then(|| String::from_utf16_lossy(&name[..end]))
+}
+
 /// The volume a walk is on.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Volume {

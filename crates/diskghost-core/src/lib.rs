@@ -44,6 +44,8 @@ mod mft;
 mod mounted;
 mod mounts;
 mod names;
+#[cfg(windows)]
+mod numbers;
 mod original;
 mod owner;
 mod pages;
@@ -807,10 +809,10 @@ fn reclaim_one(
     let (kept, facts) = careful::look_at_both(kept_root, root, keep, copy, size)?;
     let freed = if facts.names > 1 { 0 } else { size };
     let both = ((&*keep.path, &kept), (&*copy.path, &facts));
-    // Where nothing could tell that they are two, not even a dry run counts it.
-    careful::proof(both.0, both.1)?;
     if dry_run {
-        return Ok(freed);
+        // Where nothing could tell that they are two, not even a dry run counts it.
+        // Each way below asks for itself.
+        return careful::proof(both.0, both.1).map(|_| freed);
     }
     let destroy = |end| careful::destroy(both.0, both.1, end, &careful::unwatched);
     match action {
@@ -821,37 +823,104 @@ fn reclaim_one(
             if keep.modified.is_none() || copy.modified.is_none() {
                 careful::compare(both.0, both.1)?;
             }
-            careful::told_apart(both.0, both.1)?;
-            trash::delete(&copy.path).map_err(|e| Why::System(e.to_string()))?;
-            // One file at two paths that no number told: both are gone now.
-            if careful::look_again(&keep.path) == Err(Why::Gone) {
-                return Err(out_of_the_trash(&copy.path));
-            }
+            let proof = careful::told_apart(both.0, both.1)?;
+            to_the_trash((&keep.path, &kept), &copy.path, proof)?;
         }
     }
     Ok(freed)
 }
 
-/// Take back what just went to the trash from `path`; what is to be said of it.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn out_of_the_trash(path: &Path) -> Why {
-    let all = trash::os_limited::list().unwrap_or_default();
-    let mine = all.into_iter().filter(|i| i.original_path() == path);
-    let Some(item) = mine.max_by_key(|i| i.time_deleted) else {
-        return still_in_the_trash();
+/// The way into the trash. On a Mac it is not by Finder: before that moves a link, or
+/// what the user has no right to, it asks for a password in a window and waits for it.
+fn the_trash() -> trash::TrashContext {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut trash = trash::TrashContext::new();
+        trash.set_delete_method(DeleteMethod::NsFileManager);
+        trash
+    }
+    #[cfg(not(target_os = "macos"))]
+    trash::TrashContext::new()
+}
+
+/// Why the file at `path` did not go to the trash, for the user.
+#[cfg(not(target_os = "macos"))]
+fn not_trashed(e: &trash::Error, _path: &Path) -> String {
+    e.to_string()
+}
+#[cfg(target_os = "macos")]
+fn not_trashed(e: &trash::Error, path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let (trash::Error::Unknown { description } | trash::Error::Os { description, .. }) = e else {
+        return e.to_string();
+    };
+    if std::fs::symlink_metadata(path).is_err() {
+        return e.to_string();
+    }
+    // To take a file away is a right to its folder.
+    let folder = path
+        .parent()
+        .map(|p| std::ffi::CString::new(p.as_os_str().as_bytes()));
+    let may = match folder {
+        // SAFETY: a text that ends with a zero, kept for the call.
+        Some(Ok(folder)) => unsafe { libc::access(folder.as_ptr(), libc::W_OK | libc::X_OK) == 0 },
+        _ => true,
+    };
+    if !may {
+        return "you have no permission to move it to the trash; it stays where it is".into();
+    }
+    // The system has its own words for it, in the user's language.
+    let said = description.split_once("` failed: ").map(|(_, said)| said);
+    format!("{} It stays where it is.", said.unwrap_or(description))
+}
+
+/// Put `copy` into the trash. If it was the kept file itself, at a second path that
+/// no number told, both are gone then, and it is taken back. For that the system has to
+/// name what it became there, which takes Windows as long as the rest: where their
+/// numbers tell two files apart nobody asks.
+fn to_the_trash(
+    kept: (&Path, &careful::Facts),
+    copy: &Path,
+    proof: careful::Proof,
+) -> Result<(), Why> {
+    let item = match proof {
+        careful::Proof::Numbers => the_trash().delete(copy).map(|()| None),
+        careful::Proof::Name => the_trash().delete_with_info(copy),
+    };
+    let item = item.map_err(|e| Why::System(not_trashed(&e, copy)))?;
+    #[cfg(test)]
+    tests::TRASHED.with_borrow_mut(|all| all.extend(item.clone()));
+    if careful::look_again(kept.0) == Err(Why::Gone) {
+        return Err(out_of_the_trash(kept, item));
+    }
+    Ok(())
+}
+
+/// Take back the kept file by the `item` that the system named for it, and by no
+/// other: what is to be said of it. Tried once, and nothing is replaced.
+fn out_of_the_trash(kept: (&Path, &careful::Facts), item: Option<trash::TrashItem>) -> Why {
+    let still_there = |how: &str| {
+        let what = "was the kept file itself, at another path, and is still in the trash";
+        Why::System(format!("{what}: {how}"))
+    };
+    let Some(item) = item else {
+        return still_there("take it back from there");
     };
     match trash::os_limited::restore_all([item]) {
         Ok(()) => Why::OneFileTwoPaths,
-        Err(_) => still_in_the_trash(),
+        Err(trash::Error::RestoreCollision { .. }) => {
+            still_there("something else is in its place now")
+        }
+        // It can be back all the same, where only the trash's note of it stayed.
+        Err(_)
+            if careful::look_again(kept.0)
+                .is_ok_and(|now| now.as_found(kept.1.length, Some(kept.1.modified))) =>
+        {
+            Why::OneFileTwoPaths
+        }
+        Err(e) => still_there(&format!("it could not be put back ({e})")),
     }
-}
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-fn out_of_the_trash(_path: &Path) -> Why {
-    still_in_the_trash()
-}
-
-fn still_in_the_trash() -> Why {
-    Why::System("was the kept file itself, at another path: take it back from the trash".into())
 }
 
 /// Remove a file or an entire directory tree — permanently, or to the OS trash.
@@ -959,8 +1028,8 @@ pub fn remove_path(
 
     match mode {
         RemoveMode::Trash => {
-            if let Err(e) = trash::delete(path) {
-                errors.push(format!("{}: {e}", path.display()));
+            if let Err(e) = the_trash().delete(path) {
+                errors.push(format!("{}: {}", path.display(), not_trashed(&e, path)));
             } else {
                 progress.files.fetch_add(n_files, Ordering::Relaxed);
             }
@@ -1411,6 +1480,261 @@ mod tests {
         );
         assert_eq!((r.removed, r.reclaimed, r.errors.len()), (1, 0, 0));
         assert!(!dup.exists() && d.join("other.bin").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    thread_local! {
+        /// What this test's thread put into the trash, as the system named it.
+        pub(super) static TRASHED: std::cell::RefCell<Vec<trash::TrashItem>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn thrown_away(path: &Path) -> trash::TrashItem {
+        let item = the_trash().delete_with_info(path).unwrap();
+        item.expect("the system names it")
+    }
+
+    /// Windows keeps a note of what was taken back until the bin is emptied. That of
+    /// a test's own file goes with it.
+    fn no_note_left(item: &trash::TrashItem) {
+        let place = Path::new(&item.id);
+        let name = place.file_name().unwrap().to_string_lossy();
+        if let Some(name) = name.strip_prefix("$R").filter(|_| cfg!(windows)) {
+            assert!(!place.exists(), "{item:?}");
+            std::fs::remove_file(place.with_file_name(format!("$I{name}"))).ok();
+        }
+    }
+
+    /// A second path to all that is in the folder `to`.
+    fn lead(link: &Path, to: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .args([link, to])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn one_file_at_two_paths_comes_back_from_the_trash() {
+        for (n, (keep, copy)) in [("real", "link"), ("link", "real")].iter().enumerate() {
+            let d = tmpdir(&format!("twopaths-{n}"));
+            let real = d.join("real/f.bin");
+            // Another one from the same place just before.
+            write(&real, &[1; 2000]);
+            let before = thrown_away(&real);
+            write(&real, &[2; 3000]);
+            set_time(&real, 1_000_000_000);
+            lead(&d.join("link"), &d.join("real"));
+            let (keep, copy) = (d.join(keep).join("f.bin"), d.join(copy).join("f.bin"));
+            let kept = careful::look(&keep).unwrap();
+
+            let said = to_the_trash((&keep, &kept), &copy, careful::Proof::Name);
+
+            assert_eq!(said, Err(Why::OneFileTwoPaths));
+            for path in [&keep, &copy] {
+                assert!(std::fs::read(path).unwrap() == [2; 3000], "{path:?}");
+                assert!(careful::look(path).unwrap().unchanged(&kept), "{path:?}");
+            }
+            // Finder puts a file of its own into a folder it takes something from.
+            let all = std::fs::read_dir(d.join("real")).unwrap();
+            let names = all.map(|e| e.unwrap().file_name());
+            let names: Vec<_> = names.filter(|n| n != ".DS_Store").collect();
+            assert_eq!(names, ["f.bin"]);
+            let items = TRASHED.take();
+            assert_eq!(items.len(), 1);
+            assert_ne!(items[0], before);
+            no_note_left(&items[0]);
+            // The other one was not touched.
+            let size = trash::os_limited::metadata(&before).unwrap().size;
+            assert_eq!(size, trash::TrashItemSize::Bytes(2000));
+            trash::os_limited::purge_all([&before]).unwrap();
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    /// Back from the trash without the item, as a user does it. No other file there has
+    /// this `name`.
+    fn taken_back_by_hand(name: &str, to: &Path) {
+        #[cfg(target_os = "macos")]
+        {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            std::fs::rename(home.join(".Trash").join(name), to).unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let all = trash::os_limited::list().unwrap();
+            let mine: Vec<_> = all.into_iter().filter(|i| i.name == name).collect();
+            assert_eq!(mine.len(), 1, "{mine:?}");
+            trash::os_limited::restore_all(mine.clone()).unwrap();
+            no_note_left(&mine[0]);
+            assert!(to.exists(), "{mine:?}");
+        }
+    }
+
+    /// Where the numbers told two files apart, the item is not asked for. Should the
+    /// kept file be gone all the same, it is said that it is in the trash.
+    #[test]
+    fn a_copy_told_by_its_number_goes_the_short_way() {
+        let d = tmpdir("shortway");
+        let name = format!("diskghost-{}-short.bin", std::process::id());
+        let (keep, dup) = (d.join("k.bin"), d.join("real").join(&name));
+        write(&keep, &[5; 3000]);
+        write(&dup, &[5; 3000]);
+        let kept = careful::look(&keep).unwrap();
+        let go = |kept, copy| to_the_trash(kept, copy, careful::Proof::Numbers);
+
+        assert_eq!(go((&keep, &kept), &dup), Ok(()));
+        assert!(TRASHED.take().is_empty(), "nobody asked for it");
+        assert!(keep.exists() && !dup.exists());
+        taken_back_by_hand(&name, &dup);
+        assert!(std::fs::read(&dup).unwrap() == [5; 3000]);
+
+        lead(&d.join("link"), &d.join("real"));
+        let keep = d.join("link").join(&name);
+        let kept = careful::look(&keep).unwrap();
+        let said = go((&keep, &kept), &dup).unwrap_err().to_string();
+        assert!(said.contains("is still in the trash"), "{said}");
+        taken_back_by_hand(&name, &dup);
+        assert!(careful::look(&keep).unwrap().unchanged(&kept));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Finder would ask for a password in a window for each of these, and wait for two
+    /// minutes. Nothing here opens one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_and_what_may_not_be_moved_are_answered_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("atonce");
+        let name = |what| format!("diskghost-{}-{what}", std::process::id());
+        write(&d.join("real/f.bin"), &[1; 3000]);
+        let start = std::time::Instant::now();
+        let go = |path: &Path| {
+            let progress = Progress::default();
+            remove_path(path, RemoveMode::Trash, false, &progress).errors
+        };
+
+        for (what, to) in [("link", d.join("real")), ("broken", d.join("nowhere"))] {
+            let link = d.join(name(what));
+            lead(&link, &to);
+            assert_eq!(go(&link), Vec::<String>::new(), "{what}");
+            assert!(std::fs::symlink_metadata(&link).is_err(), "{what}");
+            taken_back_by_hand(&name(what), &link);
+            assert_eq!(std::fs::read_link(&link).unwrap(), to);
+        }
+        assert!(std::fs::read(d.join("real/f.bin")).unwrap() == [1; 3000]);
+
+        let shut = d.join("shut").join(name("shut"));
+        write(&shut, &[2; 3000]);
+        let rights = |mode| {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(d.join("shut"), rights).unwrap();
+        };
+        rights(0o555);
+        let said = go(&shut);
+        rights(0o755);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("no permission"), "{said:?}");
+        assert!(said[0].contains("stays where it is"), "{said:?}");
+        assert!(std::fs::read(&shut).unwrap() == [2; 3000]);
+
+        let took = start.elapsed();
+        assert!(took.as_secs() < 60, "somebody was asked: {took:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// It is named, nothing is replaced, and it can be taken back by hand.
+    #[test]
+    fn what_cannot_come_back_is_said_to_be_in_the_trash() {
+        let d = tmpdir("staysintrash");
+        let path = d.join("sub/f.bin");
+        write(&path, &[2; 3000]);
+        let kept = careful::look(&path).unwrap();
+        let said = |item| match out_of_the_trash((&path, &kept), item) {
+            Why::System(said) => said,
+            other => panic!("{other:?}"),
+        };
+        let still = "was the kept file itself, at another path, and is still in the trash: ";
+
+        // The system did not say what it is there.
+        assert_eq!(said(None), format!("{still}take it back from there"));
+
+        let item = thrown_away(&path);
+        write(&path, b"theirs");
+        let taken = said(Some(item.clone()));
+        assert_eq!(taken, format!("{still}something else is in its place now"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+
+        // Its folder is a file by now.
+        std::fs::remove_dir_all(d.join("sub")).unwrap();
+        write(&d.join("sub"), b"theirs");
+        let failed = said(Some(item.clone()));
+        let how = failed.strip_prefix(still).unwrap();
+        assert!(how.starts_with("it could not be put back ("), "{failed}");
+        assert_eq!(std::fs::read(d.join("sub")).unwrap(), b"theirs");
+
+        std::fs::remove_file(d.join("sub")).unwrap();
+        trash::os_limited::restore_all([item.clone()]).unwrap();
+        assert!(std::fs::read(&path).unwrap() == [2; 3000]);
+        no_note_left(&item);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A trash of the test's own, in which the note is gone: the file comes back, and
+    /// an error with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_back_is_not_said_to_be_in_the_trash() {
+        let d = tmpdir("backwithanerror");
+        let path = d.join("f.bin");
+        write(&path, &[2; 3000]);
+        let kept = careful::look(&path).unwrap();
+        std::fs::create_dir_all(d.join("trash/files")).unwrap();
+        std::fs::rename(&path, d.join("trash/files/f.bin")).unwrap();
+        let item = trash::TrashItem {
+            id: d.join("trash/info/f.bin.trashinfo").into(),
+            name: "f.bin".into(),
+            original_parent: d.clone(),
+            time_deleted: 0,
+        };
+        assert!(trash::os_limited::metadata(&item).is_ok());
+        let said = out_of_the_trash((&path, &kept), Some(item));
+        assert_eq!(said, Why::OneFileTwoPaths);
+        assert!(std::fs::read(&path).unwrap() == [2; 3000]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_copy_goes_to_the_trash_and_is_whole_there() {
+        let d = tmpdir("totrash");
+        let (keep, dup) = (d.join("k.bin"), d.join("sub/d.bin"));
+        write(&keep, &[5; 3000]);
+        write(&dup, &[5; 3000]);
+        let copies = [found(&dup)];
+        // As on a server, where the item is kept.
+        careful::tests::BY_NAME.set(true);
+        let r = reclaim(
+            &d,
+            &found(&keep),
+            &copies,
+            3000,
+            ReclaimAction::Trash,
+            false,
+        );
+        careful::tests::BY_NAME.set(false);
+        assert_eq!((r.removed, r.reclaimed, r.errors), (1, 3000, vec![]));
+        assert!(keep.exists() && !dup.exists());
+        let items = TRASHED.take();
+        assert_eq!(items.len(), 1);
+        trash::os_limited::restore_all(items.clone()).unwrap();
+        assert!(std::fs::read(&dup).unwrap() == [5; 3000]);
+        no_note_left(&items[0]);
         std::fs::remove_dir_all(&d).ok();
     }
 
