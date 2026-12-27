@@ -1484,7 +1484,11 @@ mod tests {
                 assert!(std::fs::read(path).unwrap() == [2; 3000], "{path:?}");
                 assert!(careful::look(path).unwrap().unchanged(&kept), "{path:?}");
             }
-            assert_eq!(std::fs::read_dir(d.join("real")).unwrap().count(), 1);
+            // Finder puts a file of its own into a folder it takes something from.
+            let all = std::fs::read_dir(d.join("real")).unwrap();
+            let names = all.map(|e| e.unwrap().file_name());
+            let names: Vec<_> = names.filter(|n| n != ".DS_Store").collect();
+            assert_eq!(names, ["f.bin"]);
             let items = TRASHED.take();
             assert_eq!(items.len(), 1);
             assert_ne!(items[0], before);
