@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(windows)]
+use crate::careful::tests::IN_DOUBT;
 #[cfg(unix)]
 use crate::careful::tests::WITHOUT_EXCLUSIVE;
-use crate::careful::tests::{links, tmpdir, UNREADABLE};
+use crate::careful::tests::{links, tmpdir, BY_NAME, UNREADABLE};
 use crate::journal::{tests::FULL, JOURNAL};
 use crate::owner::tests::FOREIGN;
 use crate::plan::{write_plan, Keep, PlanOptions};
@@ -162,6 +164,10 @@ fn can_link() -> bool {
 /// Each way a file can be moved without replacing another.
 fn each_way(test: impl Fn(&str)) {
     test("one step");
+    // As on a server, where only the name tells two files from one.
+    BY_NAME.set(true);
+    test("one step");
+    BY_NAME.set(false);
     // The second way needs a file system that gives a file two names.
     #[cfg(unix)]
     if can_link() {
@@ -470,6 +476,34 @@ fn a_file_seen_at_two_paths_goes_back() {
         assert_eq!(tree(&c.root()), c.before);
         c.done();
     });
+}
+
+/// Windows moves a file also on a drive that a program shows: there a copy that may be
+/// the kept file does not even move, and what is held already is not deleted.
+#[cfg(windows)]
+#[test]
+fn in_doubt_nothing_moves_and_nothing_held_is_deleted() {
+    let c = Case::new("doubt");
+    let whys = |left: &[Left]| {
+        assert!(!left.is_empty());
+        let doubt = Why::PerhapsOneFile.to_string();
+        assert!(whys(left).iter().all(|l| l.1 == doubt), "{left:?}");
+        left.len()
+    };
+    IN_DOUBT.set(true);
+    let done = c.apply(&unwatched).unwrap();
+    IN_DOUBT.set(false);
+    assert_eq!((done.moved, whys(&done.left)), (0, 4));
+    assert_eq!(tree(&c.root()), c.before);
+
+    assert_eq!(c.apply(&unwatched).unwrap().moved, 4);
+    IN_DOUBT.set(true);
+    let done = c.empty(&unwatched).unwrap();
+    IN_DOUBT.set(false);
+    assert_eq!((done.deleted, whys(&done.left), c.held()), (0, 4, 4));
+    c.undo(&unwatched).unwrap();
+    assert_eq!(tree(&c.root()), c.before);
+    c.done();
 }
 
 #[test]

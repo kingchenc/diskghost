@@ -44,6 +44,8 @@ mod mft;
 mod mounted;
 mod mounts;
 mod names;
+#[cfg(windows)]
+mod numbers;
 mod original;
 mod owner;
 mod pages;
