@@ -663,9 +663,10 @@ def measure(defined, plan, base, small, load=load):
                 for key in (task["program"], f"{task['program']}-before"):
                     if key in ready:
                         before = key.endswith("-before")
-                        more = known_words(ready[key], task, env, out)
-                        task = {**task, "args": task["args"] + more}
-                        tasks.append((task["id"] + "-before" * before, task, ready[key]))
+                        # Each version is given its own words, and not those of the other too.
+                        args = task["args"] + known_words(ready[key], task, env, out)
+                        own = {**task, "args": args}
+                        tasks.append((task["id"] + "-before" * before, own, ready[key]))
 
             def once(key, task, program):
                 (out / "found").unlink(missing_ok=True)
