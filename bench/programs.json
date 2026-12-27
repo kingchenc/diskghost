@@ -1,5 +1,5 @@
 {
-  "method": 1,
+  "method": 2,
   "machines": {
     "linux": "ubuntu-latest",
     "windows": "windows-latest",

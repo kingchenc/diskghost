@@ -607,6 +607,17 @@ def known_words(program, task, env, out):
     return [w for w in task["if_known"] if w.encode() in help_.stdout]
 
 
+def in_turn(them, nth):
+    """Their order in this round. What ran just before a program can change what it needs, by
+    a tenth and more: were it the same one each time, that would look like the program's own.
+    So each stands behind each other one, equally often in as many rounds as there are
+    programs, or in twice as many where their number is odd."""
+    n = len(them)
+    # 0, 1, -1, 2, -2 ...: no two steps are alike.
+    order = [them[(nth + (k + 1) // 2 * (1 if k % 2 else -1)) % n] for k in range(n)]
+    return order[::-1] if n % 2 and nth % 2 else order
+
+
 def measure(defined, plan, base, small, load=load):
     clock = Clock()
     began = datetime.datetime.now(datetime.timezone.utc)
@@ -705,9 +716,7 @@ def measure(defined, plan, base, small, load=load):
             for mode, times in rounds:
                 seen = {key: {"seconds": [], "memory": []} for key, *_ in running}
                 for i in range(times):
-                    # By turns, and each round begins with another one.
-                    at = i % max(len(running), 1)
-                    for key, task, program in running[at:] + running[:at]:
+                    for key, task, program in in_turn(running, i):
                         if key not in seen or (clock.over() and seen[key]["seconds"]):
                             continue
                         if mode == "cold" and place.cold is None:

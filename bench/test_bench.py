@@ -1,5 +1,6 @@
 """python -m unittest (in this folder): the scripts over tiny folders, with made-up programs."""
 
+import collections
 import contextlib
 import copy
 import datetime
@@ -639,6 +640,32 @@ class Said(unittest.TestCase):
         task = {"id": "diskghost", "program": "diskghost", "args": ["{folder}"], "if_known": ["--no-mft"], "reads": "first_number"}
         result, _ = two_rounds(self, says, [task], ("diskghost", "diskghost-before"))
         self.assertEqual({r["task"] for r in result["runs"]}, {"diskghost", "diskghost-before"}, result["notes"])
+
+    def test_each_runs_behind_each_other_one_equally_often(self):
+        for n in range(14):
+            behind, rounds = collections.Counter(), n * (1 + n % 2)
+            for nth in range(rounds):
+                order = measure.in_turn(range(n), nth)
+                self.assertEqual(sorted(order), list(range(n)))
+                behind.update(zip(order, order[1:]))
+            self.assertEqual(len(behind), n * (n - 1) if n else 0)
+            self.assertLessEqual(len(set(behind.values())), 1, behind)
+
+    def test_the_rounds_are_measured_in_that_order(self):
+        says = """
+            import sys
+            from pathlib import Path
+            if "--version" not in sys.argv:
+                with open(Path(__file__).with_name("log"), "a") as log: print(sys.argv[1], file=log)
+                print(7)
+        """
+        keys = ["diskghost", "dust", "dua", "gdu"]
+        tasks = [{"id": k, "program": k, "args": ["{folder}"], "reads": "first_number"} for k in keys]
+        _, ran = two_rounds(self, says, tasks, keys)
+        # The first time is not measured.
+        want = keys + measure.in_turn(keys, 0) + measure.in_turn(keys, 1)
+        self.assertEqual(ran[: len(want)], want)
+        self.assertNotEqual(want[4:8], want[8:12])
 
     def test_a_disk_is_known_by_the_kernel(self):
         with tempfile.TemporaryDirectory() as d:
