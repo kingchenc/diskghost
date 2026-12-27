@@ -1,5 +1,6 @@
 """python -m unittest (in this folder): the scripts over tiny folders, with made-up programs."""
 
+import collections
 import contextlib
 import copy
 import datetime
@@ -11,9 +12,11 @@ import re
 import shutil
 import sys
 import tempfile
+import textwrap
 import unittest
 import xml.dom.minidom
 from pathlib import Path
+from unittest import mock
 
 import attempt
 import charts
@@ -481,6 +484,30 @@ class Attempt(unittest.TestCase):
         self.assertRegex(flow, r"(?m)^cache-mode: none$")
 
 
+def two_rounds(test, says, tasks, keys):
+    """Programs that are all this script, measured over the first folder, and what they wrote
+    into the file `log` beside it. The script knows by its first word which it is."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        d = Path(d).resolve()
+        (d / "says.py").write_text(textwrap.dedent(says), encoding="utf-8")
+
+        def load(key, program, release, into):
+            into.mkdir(exist_ok=True)
+            windows = os.name == "nt"
+            out = into / (f"{key}.cmd" if windows else key)
+            head, rest = ("@", "%*") if windows else ("#!/bin/sh\nexec ", '"$@"')
+            out.write_text(f'{head}"{sys.executable}" "{d / "says.py"}" {key} {rest}\n')
+            out.chmod(0o755)
+            return out, "ab"
+
+        plan = {"programs": {k: v for k, v in plan_with()["programs"].items() if k in keys}}
+        test.assertEqual(set(plan["programs"]), set(keys))
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(measure, "SETS", measure.SETS[:1]):
+            result = measure.measure({**DEFINED, "usage": tasks}, plan, d / "run", True, load)
+        log = d / "log"
+        return result, log.read_text(encoding="utf-8").split() if log.exists() else []
+
+
 class Slow(unittest.TestCase):
     """One that stays below the limit of a single run each time, and still takes too long."""
 
@@ -602,6 +629,47 @@ class Said(unittest.TestCase):
                 says.write_text(f"print({text!r})")
                 self.assertEqual(measure.known_words(sys.executable, task, dict(os.environ), Path(d)), want)
             self.assertEqual(measure.known_words("no such program", {"args": ["scan"]}, {}, Path(d)), [])
+
+    def test_two_versions_that_know_a_word_are_each_given_it_once(self):
+        says = """
+            import sys
+            if "--help" in sys.argv: print("--no-mft")
+            elif sys.argv.count("--no-mft") > 1: sys.exit("it cannot be used multiple times")
+            elif "--version" not in sys.argv: print(7)
+        """
+        task = {"id": "diskghost", "program": "diskghost", "args": ["{folder}"], "if_known": ["--no-mft"], "reads": "first_number"}
+        result, _ = two_rounds(self, says, [task], ("diskghost", "diskghost-before"))
+        self.assertEqual({r["task"] for r in result["runs"]}, {"diskghost", "diskghost-before"}, result["notes"])
+
+    def test_each_runs_behind_each_other_one_about_equally_often(self):
+        for n in range(2, 24):
+            for rounds in {*measure.TIMES.values(), 2, 21}:
+                orders = measure.in_turn(n, rounds)
+                self.assertEqual([sorted(o) for o in orders], [list(range(n))] * rounds)
+                # From one round into the next too.
+                ran = [at for order in orders for at in order]
+                behind = collections.Counter(zip(ran, ran[1:]))
+                self.assertFalse([p for p in behind if p[0] == p[1]], (n, rounds))
+                # The least there can be; one more where not every order is looked at.
+                least = -(-rounds // (n - 1)) + (n > 6)
+                self.assertLessEqual(max(behind.values()), least, (n, rounds))
+        self.assertEqual((measure.in_turn(0, 2), measure.in_turn(1, 2)), ([[], []], [[0], [0]]))
+
+    def test_the_rounds_are_measured_in_that_order(self):
+        says = """
+            import sys
+            from pathlib import Path
+            if "--version" not in sys.argv:
+                with open(Path(__file__).with_name("log"), "a") as log: print(sys.argv[1], file=log)
+                print(7)
+        """
+        keys = ["diskghost", "dust", "dua", "gdu"]
+        tasks = [{"id": k, "program": k, "args": ["{folder}"], "reads": "first_number"} for k in keys]
+        _, ran = two_rounds(self, says, tasks, keys)
+        # The first time is not measured.
+        want = keys + [keys[at] for order in measure.in_turn(4, 2) for at in order]
+        self.assertEqual(ran[: len(want)], want)
+        self.assertNotEqual(want[4:8], want[8:12])
 
     def test_a_disk_is_known_by_the_kernel(self):
         with tempfile.TemporaryDirectory() as d:

@@ -9,9 +9,11 @@ go on.
 """
 
 import argparse
+import collections
 import ctypes
 import datetime
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -607,6 +609,37 @@ def known_words(program, task, env, out):
     return [w for w in task["if_known"] if w.encode() in help_.stdout]
 
 
+def in_turn(n, rounds):
+    """The order of `n` programs in each round, as their places. What ran just before a
+    program can change what it needs, by a tenth and more: were it the same one each time,
+    that would look like the program's own. So each stands behind each other one about
+    equally often, the first of a round behind the last of the round before."""
+    if n <= 6:
+        choice = [list(p) for p in itertools.permutations(range(n))]
+    else:
+        # All would be too many. Among these, 0, 1, -1, 2, -2 ... from each start, forwards
+        # and backwards, is nearly always one that is as fair.
+        steps = [(k + 1) // 2 * (1 if k % 2 else -1) for k in range(n)]
+        choice = [[(start + s) % n for s in steps] for start in range(n)]
+        choice += [order[::-1] for order in choice]
+    behind, last, out = collections.Counter(), [], []
+
+    def pairs(order):
+        return list(zip(last + order, order if last else order[1:]))
+
+    for _ in range(rounds):
+
+        def unfair(order):
+            so_far = [behind[pair] for pair in pairs(order)]
+            return last == order[:1], max(so_far, default=0), sum(so_far)
+
+        order = min(choice, key=unfair)
+        behind.update(pairs(order))
+        last = order[-1:]
+        out.append(order)
+    return out
+
+
 def measure(defined, plan, base, small, load=load):
     clock = Clock()
     began = datetime.datetime.now(datetime.timezone.utc)
@@ -663,9 +696,10 @@ def measure(defined, plan, base, small, load=load):
                 for key in (task["program"], f"{task['program']}-before"):
                     if key in ready:
                         before = key.endswith("-before")
-                        more = known_words(ready[key], task, env, out)
-                        task = {**task, "args": task["args"] + more}
-                        tasks.append((task["id"] + "-before" * before, task, ready[key]))
+                        # Each version is given its own words, and not those of the other too.
+                        args = task["args"] + known_words(ready[key], task, env, out)
+                        own = {**task, "args": args}
+                        tasks.append((task["id"] + "-before" * before, own, ready[key]))
 
             def once(key, task, program):
                 (out / "found").unlink(missing_ok=True)
@@ -703,10 +737,8 @@ def measure(defined, plan, base, small, load=load):
                 rounds.append(("cold", TIMES["cold"]))
             for mode, times in rounds:
                 seen = {key: {"seconds": [], "memory": []} for key, *_ in running}
-                for i in range(times):
-                    # By turns, and each round begins with another one.
-                    at = i % max(len(running), 1)
-                    for key, task, program in running[at:] + running[:at]:
+                for order in in_turn(len(running), times):
+                    for key, task, program in [running[at] for at in order]:
                         if key not in seen or (clock.over() and seen[key]["seconds"]):
                             continue
                         if mode == "cold" and place.cold is None:
