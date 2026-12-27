@@ -2,15 +2,17 @@
 
 How fast is [Diskghost](https://github.com/kingchenc/diskghost), and how much memory does it need - beside other programs for the same work? All of them run on the same machine, by turns, over the same folders. The numbers stand here as they came out, also where another program is faster.
 
-**2026-12-26 20:46 UTC** · measured on GitHub's machines · because: diskghost v0.15.0 → v0.16.0; macOS was not measured
+**2026-12-27 04:57 UTC** · measured on GitHub's machines · because: diskghost v0.16.0 → v0.17.0
 
-> Where both were measured, Diskghost v0.16.0 is not slower than v0.15.0, and does not need more memory, beyond what the runs themselves lie apart.
+> [!WARNING]
+> **Diskghost v0.17.0 is worse than v0.16.0 in 1 of the measurements:**
+> - Diskghost du on Windows, many folders, read before: 13 % more memory (16 MB → 18 MB)
 
 > Not compared with the version before: Linux: many folders (Diskghost scan); few folders, many files (Diskghost scan). Windows: many folders (Diskghost scan); few folders, many files (Diskghost scan). macOS: many folders (Diskghost scan); few folders, many files (Diskghost scan).
 
 > [!NOTE]
 > **Needs update** - these did not run, the others went on:
-> - Diskghost (the version before) v0.15.0 on Linux, Windows, macOS (many folders; few folders, many files): it ended with code 2: error: unexpected argument '--no-mft' found
+> - Diskghost (the version before) v0.16.0 on Linux, Windows, macOS (many folders; few folders, many files): it ended with code 2: error: the argument '--no-mft' cannot be used multiple times
 
 ## At a glance
 
@@ -18,14 +20,14 @@ Time of Diskghost's ordinary command, `diskghost scan` or `diskghost dupes`, and
 
 | Folder |  | Linux | Windows | macOS |
 | --- | --- | --- | --- | --- |
-| Many folders | read before | 3rd of 5, 177 ms<br>fastest: gdu 143 ms | **1st** of 5, 287 ms<br>next: dua 377 ms | 2nd of 5, 333 ms<br>fastest: dua 327 ms |
-| Many folders | read for the first time | **1st** of 5, 496 ms<br>next: gdu 595 ms | 2nd of 5, 4.17 s<br>fastest: dua 4.12 s | 2nd of 5, 337 ms<br>fastest: dua 283 ms |
-| Few folders, many files | read before | 2nd of 5, 74 ms<br>fastest: pdu 69 ms | 2nd of 5, 52 ms<br>fastest: dua 49 ms | 2nd of 5, 59 ms<br>fastest: dua 53 ms |
-| Few folders, many files | read for the first time | **1st** of 5, 239 ms<br>next: pdu 241 ms | 2nd of 5, 133 ms<br>fastest: dua 123 ms | 2nd of 5, 63 ms<br>fastest: dua 58 ms |
-| Duplicates: many small files | read before | **1st** of 3, 181 ms<br>next: czkawka 207 ms | **1st** of 3, 620 ms<br>next: czkawka 805 ms | **1st** of 2, 358 ms<br>next: czkawka 605 ms |
-| Duplicates: many small files | read for the first time | **1st** of 3, 1.04 s<br>next: fclones 1.53 s | **1st** of 3, 5.62 s<br>next: fclones 6.64 s | **1st** of 2, 1.11 s<br>next: czkawka 1.72 s |
-| Duplicates: few large files | read before | **1st** of 3, 120 ms<br>next: fclones 185 ms | **1st** of 3, 227 ms<br>next: fclones 298 ms | **1st** of 2, 380 ms<br>next: czkawka 1.07 s |
-| Duplicates: few large files | read for the first time | 2nd of 3, 3.25 s<br>fastest: fclones 3.23 s | **1st** of 3, 3.10 s<br>next: czkawka 3.15 s | **1st** of 2, 823 ms<br>next: czkawka 1.58 s |
+| Many folders | read before | 3rd of 5, 161 ms<br>fastest: gdu 136 ms | **1st** of 5, 140 ms<br>next: dua 170 ms | 2nd of 5, 461 ms<br>fastest: dua 459 ms |
+| Many folders | read for the first time | **1st** of 5, 436 ms<br>next: gdu 531 ms | **1st** of 5, 1.77 s<br>next: dua 1.79 s | 3rd of 5, 749 ms<br>fastest: dua 513 ms |
+| Few folders, many files | read before | 2nd of 5, 69 ms<br>fastest: pdu 66 ms | 2nd of 5, 33 ms<br>fastest: dua 31 ms | 2nd of 5, 134 ms<br>fastest: dua 110 ms |
+| Few folders, many files | read for the first time | **1st** of 5, 217 ms<br>next: gdu 226 ms | **1st** of 5, 56 ms<br>next: dua 57 ms | **1st** of 5, 116 ms<br>next: dua 132 ms |
+| Duplicates: many small files | read before | **1st** of 3, 164 ms<br>next: czkawka 184 ms | **1st** of 3, 297 ms<br>next: czkawka 440 ms | **1st** of 2, 652 ms<br>next: czkawka 1.10 s |
+| Duplicates: many small files | read for the first time | **1st** of 3, 1.04 s<br>next: fclones 1.49 s | **1st** of 3, 2.30 s<br>next: fclones 2.72 s | **1st** of 2, 3.13 s<br>next: czkawka 3.71 s |
+| Duplicates: few large files | read before | **1st** of 3, 118 ms<br>next: fclones 180 ms | 2nd of 3, 107 ms<br>fastest: fclones 98 ms | **1st** of 2, 729 ms<br>next: czkawka 1.61 s |
+| Duplicates: few large files | read for the first time | 2nd of 3, 3.25 s<br>fastest: fclones 3.24 s | **1st** of 3, 2.39 s<br>next: czkawka 2.47 s | **1st** of 2, 1.23 s<br>next: czkawka 2.12 s |
 
 ## Linux
 
@@ -37,7 +39,7 @@ Time of Diskghost's ordinary command, `diskghost scan` or `diskghost dupes`, and
 | System | Ubuntu 26.04.1 LTS, Linux 7.0.0-1024-azure |
 | GitHub's image | ubuntu26 20261214.36.1 |
 | Drive | MSFT NVMe Accelerator v1.0, SSD, 155 GB, ext4 |
-| Measured | 2026-12-26 20:46 UTC |
+| Measured | 2026-12-27 04:57 UTC |
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="result/time-linux-dark.svg"><img alt="Time on Linux; the figures are in the tables below" src="result/time-linux-light.svg" width="860"></picture>
 
@@ -50,35 +52,35 @@ The middle one of all runs, in brackets the fastest and the slowest.
 
 | Many folders | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost du** | 120 ms (118 ms … 121 ms) | 453 ms (421 ms … 459 ms) | 4.6 MB |
-| gdu | 143 ms (140 ms … 147 ms) | 595 ms (581 ms … 825 ms) | 21 MB |
-| pdu | 158 ms (157 ms … 161 ms) | 772 ms (762 ms … 1.00 s) | 3.9 MB |
-| **Diskghost scan** | 177 ms (161 ms … 184 ms) | 496 ms (466 ms … 565 ms) | 47 MB |
-| dust | 206 ms (205 ms … 207 ms) | 805 ms (793 ms … 844 ms) | 54 MB |
-| dua | 273 ms (270 ms … 278 ms) | 811 ms (809 ms … 841 ms) | 3.8 MB |
+| **Diskghost du** | 115 ms (115 ms … 116 ms) | 416 ms (403 ms … 431 ms) | 4.5 MB |
+| gdu | 136 ms (133 ms … 139 ms) | 531 ms (526 ms … 573 ms) | 21 MB |
+| pdu | 154 ms (153 ms … 155 ms) | 672 ms (664 ms … 741 ms) | 3.8 MB |
+| **Diskghost scan** | 161 ms (153 ms … 166 ms) | 436 ms (420 ms … 482 ms) | 44 MB |
+| dust | 195 ms (193 ms … 196 ms) | 732 ms (710 ms … 776 ms) | 54 MB |
+| dua | 267 ms (262 ms … 278 ms) | 719 ms (712 ms … 810 ms) | 3.8 MB |
 
 | Few folders, many files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost du** | 55 ms (53 ms … 56 ms) | 231 ms (216 ms … 437 ms) | 8.0 MB |
-| pdu | 69 ms (68 ms … 104 ms) | 241 ms (237 ms … 693 ms) | 4.0 MB |
-| **Diskghost scan** | 74 ms (73 ms … 78 ms) | 239 ms (235 ms … 273 ms) | 15 MB |
-| gdu | 81 ms (79 ms … 87 ms) | 252 ms (241 ms … 271 ms) | 20 MB |
-| dust | 88 ms (87 ms … 89 ms) | 271 ms (263 ms … 537 ms) | 24 MB |
-| dua | 137 ms (132 ms … 142 ms) | 288 ms (277 ms … 323 ms) | 4.5 MB |
+| **Diskghost du** | 52 ms (51 ms … 63 ms) | 204 ms (202 ms … 209 ms) | 8.0 MB |
+| pdu | 66 ms (66 ms … 82 ms) | 227 ms (226 ms … 229 ms) | 4.0 MB |
+| **Diskghost scan** | 69 ms (69 ms … 81 ms) | 217 ms (214 ms … 218 ms) | 16 MB |
+| gdu | 76 ms (75 ms … 84 ms) | 226 ms (222 ms … 234 ms) | 21 MB |
+| dust | 83 ms (82 ms … 85 ms) | 247 ms (244 ms … 259 ms) | 24 MB |
+| dua | 136 ms (130 ms … 151 ms) | 259 ms (257 ms … 267 ms) | 4.5 MB |
 
 | Duplicates: many small files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost dupes** | 181 ms (178 ms … 184 ms) | 1.04 s (1.04 s … 1.05 s) | 19 MB |
-| czkawka | 207 ms (206 ms … 208 ms) | 1.75 s (1.72 s … 1.77 s) | 21 MB |
-| fclones | 248 ms (240 ms … 270 ms) | 1.53 s (1.51 s … 1.56 s) | 15 MB |
+| **Diskghost dupes** | 164 ms (163 ms … 168 ms) | 1.04 s (1.02 s … 1.06 s) | 19 MB |
+| czkawka | 184 ms (183 ms … 204 ms) | 1.74 s (1.74 s … 1.75 s) | 21 MB |
+| fclones | 235 ms (217 ms … 251 ms) | 1.49 s (1.45 s … 1.51 s) | 15 MB |
 
 | Duplicates: few large files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost dupes** | 120 ms (118 ms … 123 ms) | 3.25 s (3.04 s … 3.26 s) | 6.0 MB |
-| fclones | 185 ms (183 ms … 192 ms) | 3.23 s (3.22 s … 3.24 s) | 7.3 MB |
-| czkawka | 242 ms (223 ms … 262 ms) | 3.29 s (3.29 s … 3.30 s) | 18 MB |
+| **Diskghost dupes** | 118 ms (116 ms … 121 ms) | 3.25 s (3.04 s … 3.27 s) | 6.0 MB |
+| fclones | 180 ms (179 ms … 184 ms) | 3.24 s (3.22 s … 3.26 s) | 7.2 MB |
+| czkawka | 241 ms (221 ms … 261 ms) | 3.28 s (3.26 s … 3.30 s) | 18 MB |
 
-Versions: Diskghost v0.16.0, Diskghost (the version before) v0.15.0, dust v1.2.8, dua v3.2.0, gdu v6.0.0, pdu 0.24.1, czkawka 12.0.2, fclones v0.35.0 (GitHub has no checksum of its file).
+Versions: Diskghost v0.17.0, Diskghost (the version before) v0.16.0, dust v1.2.8, dua v3.2.0, gdu v6.0.0, pdu 0.24.1, czkawka 12.0.2, fclones v0.35.0 (GitHub has no checksum of its file).
 
 </details>
 
@@ -86,13 +88,13 @@ Versions: Diskghost v0.16.0, Diskghost (the version before) v0.15.0, dust v1.2.8
 
 | Machine |  |
 | --- | --- |
-| Processor | AMD EPYC 7763 64-Core Processor (AMD64) |
+| Processor | AMD EPYC 9V45 96-Core Processor (AMD64) |
 | Cores | 4 for this run |
 | Memory | 16.0 GB |
 | System | Microsoft Windows Server 2025 Datacenter 10.0.26100 |
 | GitHub's image | win25-vs2026 20261213.340.1 |
-| Drive | a virtual disk of its own (VHDX) on Msft Virtual Disk, 17 GB, NTFS |
-| Measured | 2026-12-26 20:46 UTC |
+| Drive | a virtual disk of its own (VHDX) on Microsoft NVMe Direct Disk v2, 17 GB, NTFS |
+| Measured | 2026-12-27 04:57 UTC |
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="result/time-windows-dark.svg"><img alt="Time on Windows; the figures are in the tables below" src="result/time-windows-light.svg" width="860"></picture>
 
@@ -105,37 +107,37 @@ The middle one of all runs, in brackets the fastest and the slowest.
 
 | Many folders | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost scan** | 287 ms (275 ms … 340 ms) | 4.17 s (3.94 s … 4.35 s) | 26 MB |
-| dua | 377 ms (372 ms … 396 ms) | 4.12 s (4.05 s … 4.77 s) | 18 MB |
-| gdu | 493 ms (488 ms … 537 ms) | 4.33 s (4.24 s … 4.66 s) | 19 MB |
-| **Diskghost scan --mft** | 511 ms (503 ms … 536 ms) | 410 ms (398 ms … 435 ms) | 108 MB |
-| **Diskghost du** | 1.66 s (1.63 s … 1.71 s) | 8.15 s (8.03 s … 8.59 s) | 16 MB |
-| pdu | 2.24 s (2.21 s … 2.26 s) | 8.69 s (8.40 s … 8.77 s) | 5.1 MB |
-| dust | 2.44 s (2.39 s … 2.48 s) | 8.47 s (8.33 s … 9.34 s) | 50 MB |
+| **Diskghost scan** | 140 ms (137 ms … 148 ms) | 1.77 s (1.73 s … 1.84 s) | 26 MB |
+| dua | 170 ms (163 ms … 192 ms) | 1.79 s (1.71 s … 1.82 s) | 18 MB |
+| gdu | 214 ms (196 ms … 258 ms) | 1.89 s (1.79 s … 2.05 s) | 20 MB |
+| **Diskghost scan --mft** | 581 ms (568 ms … 600 ms) | 517 ms (512 ms … 521 ms) | 107 MB |
+| **Diskghost du** | 715 ms (699 ms … 766 ms) | 3.42 s (3.38 s … 3.64 s) | 18 MB |
+| pdu | 854 ms (828 ms … 865 ms) | 3.50 s (3.45 s … 3.56 s) | 5.1 MB |
+| dust | 968 ms (949 ms … 1.01 s) | 3.71 s (3.54 s … 3.75 s) | 51 MB |
 
 | Few folders, many files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| dua | 49 ms (44 ms … 51 ms) | 123 ms (115 ms … 130 ms) | 14 MB |
-| **Diskghost scan** | 52 ms (49 ms … 58 ms) | 133 ms (121 ms … 146 ms) | 20 MB |
-| gdu | 96 ms (95 ms … 104 ms) | 171 ms (157 ms … 182 ms) | 24 MB |
-| **Diskghost scan --mft** | 431 ms (396 ms … 442 ms) | 345 ms (333 ms … 394 ms) | 109 MB |
-| **Diskghost du** | 1.04 s (1.03 s … 1.06 s) | 3.87 s (3.87 s … 3.97 s) | 15 MB |
-| pdu | 1.35 s (1.34 s … 1.42 s) | 4.76 s (4.70 s … 5.31 s) | 5.0 MB |
-| dust | 1.46 s (1.41 s … 1.49 s) | 4.82 s (4.79 s … 4.87 s) | 24 MB |
+| dua | 31 ms (28 ms … 32 ms) | 57 ms (56 ms … 59 ms) | 14 MB |
+| **Diskghost scan** | 33 ms (30 ms … 38 ms) | 56 ms (54 ms … 58 ms) | 18 MB |
+| gdu | 58 ms (55 ms … 63 ms) | 83 ms (75 ms … 86 ms) | 24 MB |
+| **Diskghost du** | 486 ms (468 ms … 502 ms) | 1.59 s (1.53 s … 1.65 s) | 16 MB |
+| **Diskghost scan --mft** | 520 ms (510 ms … 527 ms) | 471 ms (466 ms … 481 ms) | 107 MB |
+| pdu | 534 ms (497 ms … 572 ms) | 1.90 s (1.87 s … 2.03 s) | 5.0 MB |
+| dust | 604 ms (549 ms … 650 ms) | 1.99 s (1.97 s … 2.02 s) | 25 MB |
 
 | Duplicates: many small files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost dupes** | 620 ms (536 ms … 647 ms) | 5.62 s (5.46 s … 5.88 s) | 23 MB |
-| czkawka | 805 ms (739 ms … 875 ms) | 8.60 s (8.34 s … 8.70 s) | 28 MB |
-| fclones | 1.29 s (1.20 s … 1.31 s) | 6.64 s (6.59 s … 6.92 s) | 19 MB |
+| **Diskghost dupes** | 297 ms (243 ms … 380 ms) | 2.30 s (2.19 s … 2.54 s) | 23 MB |
+| czkawka | 440 ms (378 ms … 544 ms) | 3.78 s (3.61 s … 3.93 s) | 27 MB |
+| fclones | 525 ms (420 ms … 661 ms) | 2.72 s (2.64 s … 2.76 s) | 19 MB |
 
 | Duplicates: few large files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost dupes** | 227 ms (223 ms … 239 ms) | 3.10 s (3.09 s … 3.11 s) | 9.8 MB |
-| fclones | 298 ms (285 ms … 312 ms) | 6.35 s (6.26 s … 6.90 s) | 10 MB |
-| czkawka | 334 ms (315 ms … 364 ms) | 3.15 s (3.11 s … 3.15 s) | 21 MB |
+| fclones | 98 ms (93 ms … 113 ms) | 2.49 s (2.44 s … 2.56 s) | 11 MB |
+| **Diskghost dupes** | 107 ms (102 ms … 133 ms) | 2.39 s (2.39 s … 2.45 s) | 9.7 MB |
+| czkawka | 200 ms (198 ms … 223 ms) | 2.47 s (2.46 s … 2.49 s) | 21 MB |
 
-Versions: Diskghost v0.16.0, Diskghost (the version before) v0.15.0, dust v1.2.8, dua v3.2.0, gdu v6.0.0, pdu 0.24.1, czkawka 12.0.2, fclones v0.35.0 (GitHub has no checksum of its file).
+Versions: Diskghost v0.17.0, Diskghost (the version before) v0.16.0, dust v1.2.8, dua v3.2.0, gdu v6.0.0, pdu 0.24.1, czkawka 12.0.2, fclones v0.35.0 (GitHub has no checksum of its file).
 
 </details>
 
@@ -149,7 +151,7 @@ Versions: Diskghost v0.16.0, Diskghost (the version before) v0.15.0, dust v1.2.8
 | System | macOS 26.7.3 |
 | GitHub's image | macos26 20261215.0569.1 |
 | Drive | SSD, 343 GB, APFS |
-| Measured | 2026-12-26 22:29 UTC |
+| Measured | 2026-12-27 05:02 UTC |
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="result/time-macos-dark.svg"><img alt="Time on macOS; the figures are in the tables below" src="result/time-macos-light.svg" width="860"></picture>
 
@@ -165,83 +167,83 @@ The middle one of all runs, in brackets the fastest and the slowest.
 
 | Many folders | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| dua | 327 ms (296 ms … 768 ms) | 283 ms (264 ms … 423 ms) | 9.2 MB |
-| **Diskghost scan** | 333 ms (279 ms … 428 ms) | 337 ms (307 ms … 444 ms) | 18 MB |
-| **Diskghost du** | 342 ms (289 ms … 454 ms) | 420 ms (323 ms … 454 ms) | 7.5 MB |
-| gdu | 433 ms (343 ms … 584 ms) | 463 ms (420 ms … 1.13 s) | 23 MB |
-| dust | 730 ms (567 ms … 1.20 s) | 806 ms (710 ms … 1.05 s) | 61 MB |
-| pdu | 1.25 s (1.09 s … 2.36 s) | 1.49 s (1.26 s … 1.67 s) | 5.9 MB |
+| dua | 459 ms (406 ms … 606 ms) | 513 ms (477 ms … 903 ms) | 9.2 MB |
+| **Diskghost scan** | 461 ms (407 ms … 549 ms) | 749 ms (631 ms … 1.51 s) | 18 MB |
+| **Diskghost du** | 536 ms (445 ms … 575 ms) | 656 ms (442 ms … 1.13 s) | 7.6 MB |
+| gdu | 691 ms (524 ms … 803 ms) | 721 ms (622 ms … 932 ms) | 23 MB |
+| dust | 1.10 s (901 ms … 1.42 s) | 2.22 s (1.21 s … 3.38 s) | 61 MB |
+| pdu | 1.96 s (1.65 s … 3.61 s) | 2.34 s (1.86 s … 4.04 s) | 5.9 MB |
 
 | Few folders, many files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost du** | 49 ms (48 ms … 61 ms) | 50 ms (49 ms … 51 ms) | 10 MB |
-| dua | 53 ms (51 ms … 75 ms) | 58 ms (52 ms … 81 ms) | 8.7 MB |
-| **Diskghost scan** | 59 ms (57 ms … 93 ms) | 63 ms (59 ms … 118 ms) | 19 MB |
-| gdu | 72 ms (65 ms … 121 ms) | 77 ms (67 ms … 105 ms) | 25 MB |
-| dust | 95 ms (94 ms … 112 ms) | 99 ms (95 ms … 121 ms) | 28 MB |
-| pdu | 366 ms (305 ms … 567 ms) | 482 ms (425 ms … 566 ms) | 6.3 MB |
+| dua | 110 ms (78 ms … 128 ms) | 132 ms (78 ms … 154 ms) | 8.8 MB |
+| **Diskghost du** | 112 ms (82 ms … 177 ms) | 116 ms (108 ms … 167 ms) | 10 MB |
+| **Diskghost scan** | 134 ms (105 ms … 150 ms) | 116 ms (99 ms … 168 ms) | 18 MB |
+| gdu | 136 ms (97 ms … 193 ms) | 155 ms (144 ms … 246 ms) | 25 MB |
+| dust | 220 ms (203 ms … 280 ms) | 165 ms (129 ms … 281 ms) | 28 MB |
+| pdu | 509 ms (459 ms … 733 ms) | 1.16 s (803 ms … 1.30 s) | 6.4 MB |
 
 | Duplicates: many small files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost dupes** | 358 ms (330 ms … 386 ms) | 1.11 s (1.00 s … 2.67 s) | 27 MB |
-| czkawka | 605 ms (456 ms … 691 ms) | 1.72 s (1.65 s … 1.91 s) | 28 MB |
+| **Diskghost dupes** | 652 ms (561 ms … 908 ms) | 3.13 s (2.19 s … 3.46 s) | 26 MB |
+| czkawka | 1.10 s (1.01 s … 1.35 s) | 3.71 s (2.84 s … 4.83 s) | 28 MB |
 
 | Duplicates: few large files | Read before | Read for the first time | Memory |
 | --- | ---: | ---: | ---: |
-| **Diskghost dupes** | 380 ms (348 ms … 496 ms) | 823 ms (516 ms … 1.64 s) | 8.9 MB |
-| czkawka | 1.07 s (899 ms … 1.40 s) | 1.58 s (1.20 s … 1.78 s) | 17 MB |
+| **Diskghost dupes** | 729 ms (581 ms … 1.12 s) | 1.23 s (890 ms … 1.94 s) | 9.0 MB |
+| czkawka | 1.61 s (1.27 s … 2.02 s) | 2.12 s (1.81 s … 2.25 s) | 17 MB |
 
-Versions: Diskghost v0.16.0, Diskghost (the version before) v0.15.0, dust v1.2.8, dua v3.2.0, gdu v6.0.0, pdu 0.24.1, czkawka 12.0.2.
+Versions: Diskghost v0.17.0, Diskghost (the version before) v0.16.0, dust v1.2.8, dua v3.2.0, gdu v6.0.0, pdu 0.24.1, czkawka 12.0.2.
 
 </details>
 
-## Diskghost v0.16.0 against v0.15.0
+## Diskghost v0.17.0 against v0.16.0
 
 Both ran by turns in the same measurement. **Bold** is what is certain: the middle values lie further apart than the fastest and the slowest run of either version, and more than 5 %, in at least five runs of each. *Not certain*: there are fewer runs, or they lie apart only where the fastest and the slowest run of each are left out, so a stray run, or chance, can be the reason. Only what is certain stands at the top of this page.
 
-<details>
+<details open>
 <summary><b>Each measurement</b></summary>
 
 | System | Folder |  | Command | Time | Memory |
 | --- | --- | --- | --- | --- | --- |
-| Linux | Many folders | read before | Diskghost du | 119 ms → 120 ms, the same | 4.4 MB → 4.6 MB, the same |
-| Linux | Many folders | read for the first time | Diskghost du | 461 ms → 453 ms, the same | – |
-| Linux | Few folders, many files | read before | Diskghost du | 55 ms → 55 ms, the same | 7.8 MB → 8.0 MB, the same |
-| Linux | Few folders, many files | read for the first time | Diskghost du | 223 ms → 231 ms, the same | – |
-| Linux | Duplicates: many small files | read before | Diskghost dupes | 212 ms → 181 ms, **▼ 15 % faster** | 27 MB → 19 MB, **▼ 29 % less** |
-| Linux | Duplicates: many small files | read for the first time | Diskghost dupes | 1.55 s → 1.04 s, **▼ 33 % faster** | – |
-| Linux | Duplicates: few large files | read before | Diskghost dupes | 138 ms → 120 ms, **▼ 13 % faster** | 142 MB → 6.0 MB, **▼ 96 % less** |
-| Linux | Duplicates: few large files | read for the first time | Diskghost dupes | 3.23 s → 3.25 s, the same | – |
-| Windows | Many folders | read before | Diskghost du | 1.69 s → 1.66 s, the same | 16 MB → 16 MB, the same |
-| Windows | Many folders | read before | Diskghost scan --mft | 596 ms → 511 ms, **▼ 14 % faster** | 105 MB → 108 MB, the same |
-| Windows | Many folders | read for the first time | Diskghost du | 8.15 s → 8.15 s, the same | – |
-| Windows | Many folders | read for the first time | Diskghost scan --mft | 415 ms → 410 ms, the same | – |
-| Windows | Few folders, many files | read before | Diskghost du | 1.06 s → 1.04 s, the same | 15 MB → 15 MB, the same |
-| Windows | Few folders, many files | read before | Diskghost scan --mft | 595 ms → 431 ms, **▼ 28 % faster** | 105 MB → 109 MB, the same |
-| Windows | Few folders, many files | read for the first time | Diskghost du | 3.89 s → 3.87 s, the same | – |
-| Windows | Few folders, many files | read for the first time | Diskghost scan --mft | 365 ms → 345 ms, the same | – |
-| Windows | Duplicates: many small files | read before | Diskghost dupes | 994 ms → 620 ms, **▼ 38 % faster** | 25 MB → 23 MB, **▼ 9 % less** |
-| Windows | Duplicates: many small files | read for the first time | Diskghost dupes | 10.06 s → 5.62 s, **▼ 44 % faster** | – |
-| Windows | Duplicates: few large files | read before | Diskghost dupes | 430 ms → 227 ms, **▼ 47 % faster** | 141 MB → 9.8 MB, **▼ 93 % less** |
-| Windows | Duplicates: few large files | read for the first time | Diskghost dupes | 3.11 s → 3.10 s, the same | – |
-| macOS | Many folders | read before | Diskghost du | 528 ms → 342 ms, the same | 7.5 MB → 7.5 MB, the same |
-| macOS | Many folders | read for the first time | Diskghost du | 683 ms → 420 ms, ▼ 39 % faster, not certain | – |
-| macOS | Few folders, many files | read before | Diskghost du | 80 ms → 49 ms, ▼ 38 % faster, not certain | 10 MB → 10 MB, the same |
-| macOS | Few folders, many files | read for the first time | Diskghost du | 100 ms → 50 ms, ▼ 50 % faster, not certain | – |
-| macOS | Duplicates: many small files | read before | Diskghost dupes | 388 ms → 358 ms, the same | 32 MB → 27 MB, **▼ 16 % less** |
-| macOS | Duplicates: many small files | read for the first time | Diskghost dupes | 1.51 s → 1.11 s, the same | – |
-| macOS | Duplicates: few large files | read before | Diskghost dupes | 369 ms → 380 ms, the same | 131 MB → 8.9 MB, **▼ 93 % less** |
-| macOS | Duplicates: few large files | read for the first time | Diskghost dupes | 1.02 s → 823 ms, the same | – |
+| Linux | Many folders | read before | Diskghost du | 115 ms → 115 ms, the same | 4.5 MB → 4.5 MB, the same |
+| Linux | Many folders | read for the first time | Diskghost du | 423 ms → 416 ms, the same | – |
+| Linux | Few folders, many files | read before | Diskghost du | 52 ms → 52 ms, the same | 8.0 MB → 8.0 MB, the same |
+| Linux | Few folders, many files | read for the first time | Diskghost du | 202 ms → 204 ms, the same | – |
+| Linux | Duplicates: many small files | read before | Diskghost dupes | 166 ms → 164 ms, the same | 19 MB → 19 MB, the same |
+| Linux | Duplicates: many small files | read for the first time | Diskghost dupes | 1.04 s → 1.04 s, the same | – |
+| Linux | Duplicates: few large files | read before | Diskghost dupes | 119 ms → 118 ms, the same | 6.0 MB → 6.0 MB, the same |
+| Linux | Duplicates: few large files | read for the first time | Diskghost dupes | 3.25 s → 3.25 s, the same | – |
+| Windows | Many folders | read before | Diskghost du | 724 ms → 715 ms, the same | 16 MB → 18 MB, **▲ 13 % more** |
+| Windows | Many folders | read before | Diskghost scan --mft | 534 ms → 581 ms, ▲ 9 % slower, not certain | 107 MB → 107 MB, the same |
+| Windows | Many folders | read for the first time | Diskghost du | 3.44 s → 3.42 s, the same | – |
+| Windows | Many folders | read for the first time | Diskghost scan --mft | 517 ms → 517 ms, the same | – |
+| Windows | Few folders, many files | read before | Diskghost du | 488 ms → 486 ms, the same | 15 MB → 16 MB, the same |
+| Windows | Few folders, many files | read before | Diskghost scan --mft | 479 ms → 520 ms, ▲ 9 % slower, not certain | 107 MB → 107 MB, the same |
+| Windows | Few folders, many files | read for the first time | Diskghost du | 1.66 s → 1.59 s, the same | – |
+| Windows | Few folders, many files | read for the first time | Diskghost scan --mft | 471 ms → 471 ms, the same | – |
+| Windows | Duplicates: many small files | read before | Diskghost dupes | 276 ms → 297 ms, the same | 22 MB → 23 MB, the same |
+| Windows | Duplicates: many small files | read for the first time | Diskghost dupes | 2.28 s → 2.30 s, the same | – |
+| Windows | Duplicates: few large files | read before | Diskghost dupes | 109 ms → 107 ms, the same | 9.9 MB → 9.7 MB, the same |
+| Windows | Duplicates: few large files | read for the first time | Diskghost dupes | 2.40 s → 2.39 s, the same | – |
+| macOS | Many folders | read before | Diskghost du | 536 ms → 536 ms, the same | 7.5 MB → 7.6 MB, the same |
+| macOS | Many folders | read for the first time | Diskghost du | 880 ms → 656 ms, the same | – |
+| macOS | Few folders, many files | read before | Diskghost du | 106 ms → 112 ms, the same | 10 MB → 10 MB, the same |
+| macOS | Few folders, many files | read for the first time | Diskghost du | 108 ms → 116 ms, the same | – |
+| macOS | Duplicates: many small files | read before | Diskghost dupes | 656 ms → 652 ms, the same | 27 MB → 26 MB, the same |
+| macOS | Duplicates: many small files | read for the first time | Diskghost dupes | 2.44 s → 3.13 s, the same | – |
+| macOS | Duplicates: few large files | read before | Diskghost dupes | 625 ms → 729 ms, the same | 9.0 MB → 9.0 MB, the same |
+| macOS | Duplicates: few large files | read for the first time | Diskghost dupes | 1.24 s → 1.23 s, the same | – |
 
 </details>
 
 ## Over time
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="result/over-time-linux-dark.svg"><img alt="Time over 2 results on Linux" src="result/over-time-linux-light.svg" width="860"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="result/over-time-linux-dark.svg"><img alt="Time over 3 results on Linux" src="result/over-time-linux-light.svg" width="860"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="result/over-time-windows-dark.svg"><img alt="Time over 2 results on Windows" src="result/over-time-windows-light.svg" width="860"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="result/over-time-windows-dark.svg"><img alt="Time over 3 results on Windows" src="result/over-time-windows-light.svg" width="860"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="result/over-time-macos-dark.svg"><img alt="Time over 2 results on macOS" src="result/over-time-macos-light.svg" width="860"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="result/over-time-macos-dark.svg"><img alt="Time over 3 results on macOS" src="result/over-time-macos-light.svg" width="860"></picture>
 
 ## How it is measured
 
@@ -284,4 +286,5 @@ Good programs, all of them. That times are drawn as bars, apart for folders read
 
 ## Earlier results
 
+- [2026-12-26 20-46-47](archived/2026-12-26_20-46-47/README.md)
 - [2026-12-26 14-43-11](archived/2026-12-26_14-43-11/README.md)

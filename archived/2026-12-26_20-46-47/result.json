@@ -1,0 +1,3713 @@
+{
+ "taken": "2026-12-26T20:46:47+00:00",
+ "why": [
+  "diskghost v0.15.0 \u2192 v0.16.0",
+  "macOS was not measured"
+ ],
+ "method": 1,
+ "versions": {
+  "diskghost": "v0.16.0",
+  "dust": "v1.2.8",
+  "dua": "v3.2.0",
+  "gdu": "v6.0.0",
+  "pdu": "0.24.1",
+  "czkawka": "12.0.2",
+  "fclones": "v0.35.0"
+ },
+ "plan": {
+  "diskghost": {
+   "version": "v0.16.0",
+   "published": "2026-12-26T20:43:55Z",
+   "files": {
+    "linux": {
+     "name": "diskghost-x86_64-unknown-linux-gnu",
+     "url": "https://github.com/kingchenc/diskghost/releases/download/v0.16.0/diskghost-x86_64-unknown-linux-gnu",
+     "size": 5856176,
+     "sha256": "bdb9a08f2750971281137794f73b7dff573348ce5ba9fc61634d25a6e29d230b"
+    },
+    "windows": {
+     "name": "diskghost-x86_64-pc-windows-msvc.exe",
+     "url": "https://github.com/kingchenc/diskghost/releases/download/v0.16.0/diskghost-x86_64-pc-windows-msvc.exe",
+     "size": 5791232,
+     "sha256": "b1772be7298ae155ad07b77a3ffcdfadd1893a1606ae8da1335bda01ba92bf36"
+    },
+    "macos": {
+     "name": "diskghost-aarch64-apple-darwin",
+     "url": "https://github.com/kingchenc/diskghost/releases/download/v0.16.0/diskghost-aarch64-apple-darwin",
+     "size": 4180560,
+     "sha256": "4735c84b8aca79c9be9a6671cedd98e5504871702b0be7e77cd14e5c6bd3ca60"
+    }
+   }
+  },
+  "diskghost-before": {
+   "version": "v0.15.0",
+   "published": "2026-12-26T13:36:11Z",
+   "files": {
+    "linux": {
+     "name": "diskghost-x86_64-unknown-linux-gnu",
+     "url": "https://github.com/kingchenc/diskghost/releases/download/v0.15.0/diskghost-x86_64-unknown-linux-gnu",
+     "size": 5450776,
+     "sha256": "af98819d0f24c9d2df86136c3dfb0e647cbcf1a7fdf5614a799fc5af1952f403"
+    },
+    "windows": {
+     "name": "diskghost-x86_64-pc-windows-msvc.exe",
+     "url": "https://github.com/kingchenc/diskghost/releases/download/v0.15.0/diskghost-x86_64-pc-windows-msvc.exe",
+     "size": 5225984,
+     "sha256": "cae4130103d2d99e8e66591f2fb830f726b0bd983de0b21908179ea99a272b7e"
+    },
+    "macos": {
+     "name": "diskghost-aarch64-apple-darwin",
+     "url": "https://github.com/kingchenc/diskghost/releases/download/v0.15.0/diskghost-aarch64-apple-darwin",
+     "size": 3816496,
+     "sha256": "99463ac16a3e10e8814d7d6f57c36ffae172fbad8e1e4f41aa922a5f03ade1c8"
+    }
+   }
+  },
+  "dust": {
+   "version": "v1.2.8",
+   "published": "2026-11-25T10:41:22Z",
+   "files": {
+    "linux": {
+     "name": "dust-v1.2.8-x86_64-unknown-linux-gnu.tar.gz",
+     "url": "https://github.com/bootandy/dust/releases/download/v1.2.8/dust-v1.2.8-x86_64-unknown-linux-gnu.tar.gz",
+     "size": 1197230,
+     "sha256": "e727d3c1d7891038a14443657c09586fa33ad77757816709129b0b06cd165c02"
+    },
+    "windows": {
+     "name": "dust-v1.2.8-x86_64-pc-windows-msvc.zip",
+     "url": "https://github.com/bootandy/dust/releases/download/v1.2.8/dust-v1.2.8-x86_64-pc-windows-msvc.zip",
+     "size": 1098572,
+     "sha256": "adfbdab0765c72e5e3a8c43ae9e92f4076cdb30c6364b68817301fb85fe44ecd"
+    },
+    "macos": {
+     "name": "dust-v1.2.8-aarch64-apple-darwin.tar.gz",
+     "url": "https://github.com/bootandy/dust/releases/download/v1.2.8/dust-v1.2.8-aarch64-apple-darwin.tar.gz",
+     "size": 1054151,
+     "sha256": "829b1223d968ec84b7e0f2374971f77a9b7443d99a7dfbbaa68bc374a0fe8a93"
+    }
+   }
+  },
+  "dua": {
+   "version": "v3.2.0",
+   "published": "2026-12-13T15:39:26Z",
+   "files": {
+    "linux": {
+     "name": "dua-v3.2.0-x86_64-unknown-linux-musl.tar.gz",
+     "url": "https://github.com/Byron/dua-cli/releases/download/v3.2.0/dua-v3.2.0-x86_64-unknown-linux-musl.tar.gz",
+     "size": 2509962,
+     "sha256": "063fc6dc41db74008445b79e4fe907afb6cbd93c2e00d5df987c8ae03d621398"
+    },
+    "windows": {
+     "name": "dua-v3.2.0-x86_64-pc-windows-msvc.zip",
+     "url": "https://github.com/Byron/dua-cli/releases/download/v3.2.0/dua-v3.2.0-x86_64-pc-windows-msvc.zip",
+     "size": 2177605,
+     "sha256": "08db5438aafa1fff8cf73eaf67cfb89ce4a164d3b7d0e8357dccd57489bf65db"
+    },
+    "macos": {
+     "name": "dua-v3.2.0-aarch64-apple-darwin.tar.gz",
+     "url": "https://github.com/Byron/dua-cli/releases/download/v3.2.0/dua-v3.2.0-aarch64-apple-darwin.tar.gz",
+     "size": 2132322,
+     "sha256": "a3ec2effc788733bb97c544f64278089bc6fc7ae29d025f9b6f93bf6967539f1"
+    }
+   }
+  },
+  "gdu": {
+   "version": "v6.0.0",
+   "published": "2026-12-07T21:50:22Z",
+   "files": {
+    "linux": {
+     "name": "gdu_linux_amd64.tgz",
+     "url": "https://github.com/dundee/gdu/releases/download/v6.0.0/gdu_linux_amd64.tgz",
+     "size": 8403550,
+     "sha256": "a65ac69f50eba435e3a095e1e83a6749e1c90674773c471887050bee9ea21e66"
+    },
+    "windows": {
+     "name": "gdu_windows_amd64.exe.zip",
+     "url": "https://github.com/dundee/gdu/releases/download/v6.0.0/gdu_windows_amd64.exe.zip",
+     "size": 8135421,
+     "sha256": "832cf6301fd61fdfabdb363c44bc6c4abd18f44d1a333c9e7620bfe459a79eb5"
+    },
+    "macos": {
+     "name": "gdu_darwin_arm64.tgz",
+     "url": "https://github.com/dundee/gdu/releases/download/v6.0.0/gdu_darwin_arm64.tgz",
+     "size": 7562208,
+     "sha256": "7c149764a74b7d153a0d192109fa6d35162ccaaa517e5661816949ff1c1b1933"
+    }
+   }
+  },
+  "pdu": {
+   "version": "0.24.1",
+   "published": "2026-11-22T18:33:26Z",
+   "files": {
+    "linux": {
+     "name": "pdu-x86_64-unknown-linux-gnu",
+     "url": "https://github.com/KSXGitHub/parallel-disk-usage/releases/download/0.24.1/pdu-x86_64-unknown-linux-gnu",
+     "size": 2197592,
+     "sha256": "072b138f3d5e8ec933cff6312b19837dba1cf1af548ab4eaf6bfe197fc68a1a1"
+    },
+    "windows": {
+     "name": "pdu-x86_64-pc-windows-msvc.exe",
+     "url": "https://github.com/KSXGitHub/parallel-disk-usage/releases/download/0.24.1/pdu-x86_64-pc-windows-msvc.exe",
+     "size": 1561088,
+     "sha256": "affc289834e9666330bad75c7eaf61048f4ade6909e71de57965e5aea53b019a"
+    },
+    "macos": {
+     "name": "pdu-x86_64-apple-darwin",
+     "url": "https://github.com/KSXGitHub/parallel-disk-usage/releases/download/0.24.1/pdu-x86_64-apple-darwin",
+     "size": 2043288,
+     "sha256": "185488ce9b5d5a5852659a79d4aac709dcc8bf23f8e5069a5d1132db827fed1f"
+    }
+   }
+  },
+  "czkawka": {
+   "version": "12.0.2",
+   "published": "2026-09-09T19:48:14Z",
+   "files": {
+    "linux": {
+     "name": "linux_czkawka_cli_x86_64",
+     "url": "https://github.com/qarmin/czkawka/releases/download/12.0.2/linux_czkawka_cli_x86_64",
+     "size": 32046032,
+     "sha256": "61e7e8ac3f42338957ddc0739df653b9df6ff2958cab3b4cce14663b39c40843"
+    },
+    "windows": {
+     "name": "windows_czkawka_cli.exe",
+     "url": "https://github.com/qarmin/czkawka/releases/download/12.0.2/windows_czkawka_cli.exe",
+     "size": 48670208,
+     "sha256": "eb7c2009d2dd49cf5202acbd65370caece0a3f819b9515e727cedb1ec088ed1a"
+    },
+    "macos": {
+     "name": "mac_czkawka_cli_arm64",
+     "url": "https://github.com/qarmin/czkawka/releases/download/12.0.2/mac_czkawka_cli_arm64",
+     "size": 27196272,
+     "sha256": "3362df5776b209b6365482768bc960e5a853f1b554787954c4a4c64e90bc2c75"
+    }
+   }
+  },
+  "fclones": {
+   "version": "v0.35.0",
+   "published": "2025-03-03T09:52:10Z",
+   "files": {
+    "linux": {
+     "name": "fclones-0.35.0-linux-glibc-x86_64.tar.gz",
+     "url": "https://github.com/pkolaczk/fclones/releases/download/v0.35.0/fclones-0.35.0-linux-glibc-x86_64.tar.gz",
+     "size": 1965008,
+     "sha256": null
+    },
+    "windows": {
+     "name": "fclones-0.35.0-windows-x86_64.zip",
+     "url": "https://github.com/pkolaczk/fclones/releases/download/v0.35.0/fclones-0.35.0-windows-x86_64.zip",
+     "size": 1974285,
+     "sha256": null
+    }
+   }
+  }
+ },
+ "systems": {
+  "linux": {
+   "taken": "2026-12-26T20:46:47+00:00",
+   "small": false,
+   "cold": "ok",
+   "machine": {
+    "cores": 4,
+    "memory": 16759398400,
+    "drive_size": 154993672192,
+    "processor": "AMD EPYC 9V74 80-Core Processor",
+    "architecture": "x86_64",
+    "system": "Ubuntu 26.04.1 LTS, Linux 7.0.0-1024-azure",
+    "image": "ubuntu26 20261214.36.1",
+    "drive": "MSFT NVMe Accelerator v1.0, SSD",
+    "file_system": "ext4"
+   },
+   "programs": {
+    "diskghost": {
+     "version": "v0.16.0",
+     "file": "diskghost-x86_64-unknown-linux-gnu",
+     "state": "ok",
+     "why": null,
+     "sha256": "bdb9a08f2750971281137794f73b7dff573348ce5ba9fc61634d25a6e29d230b",
+     "checked": true
+    },
+    "diskghost-before": {
+     "version": "v0.15.0",
+     "file": "diskghost-x86_64-unknown-linux-gnu",
+     "state": "ok",
+     "why": null,
+     "sha256": "af98819d0f24c9d2df86136c3dfb0e647cbcf1a7fdf5614a799fc5af1952f403",
+     "checked": true
+    },
+    "dust": {
+     "version": "v1.2.8",
+     "file": "dust-v1.2.8-x86_64-unknown-linux-gnu.tar.gz",
+     "state": "ok",
+     "why": null,
+     "sha256": "e727d3c1d7891038a14443657c09586fa33ad77757816709129b0b06cd165c02",
+     "checked": true
+    },
+    "dua": {
+     "version": "v3.2.0",
+     "file": "dua-v3.2.0-x86_64-unknown-linux-musl.tar.gz",
+     "state": "ok",
+     "why": null,
+     "sha256": "063fc6dc41db74008445b79e4fe907afb6cbd93c2e00d5df987c8ae03d621398",
+     "checked": true
+    },
+    "gdu": {
+     "version": "v6.0.0",
+     "file": "gdu_linux_amd64.tgz",
+     "state": "ok",
+     "why": null,
+     "sha256": "a65ac69f50eba435e3a095e1e83a6749e1c90674773c471887050bee9ea21e66",
+     "checked": true
+    },
+    "pdu": {
+     "version": "0.24.1",
+     "file": "pdu-x86_64-unknown-linux-gnu",
+     "state": "ok",
+     "why": null,
+     "sha256": "072b138f3d5e8ec933cff6312b19837dba1cf1af548ab4eaf6bfe197fc68a1a1",
+     "checked": true
+    },
+    "czkawka": {
+     "version": "12.0.2",
+     "file": "linux_czkawka_cli_x86_64",
+     "state": "ok",
+     "why": null,
+     "sha256": "61e7e8ac3f42338957ddc0739df653b9df6ff2958cab3b4cce14663b39c40843",
+     "checked": true
+    },
+    "fclones": {
+     "version": "v0.35.0",
+     "file": "fclones-0.35.0-linux-glibc-x86_64.tar.gz",
+     "state": "ok",
+     "why": null,
+     "sha256": "24631bca99e4c20707d12f24676e83a5f1169bd350924dd9852157b243246dff",
+     "checked": false
+    }
+   },
+   "sets": {
+    "many_folders": {
+     "files": 120000,
+     "bytes": 343519808,
+     "groups": null,
+     "redundant": null,
+     "redundant_bytes": null
+    },
+    "large_folders": {
+     "files": 80000,
+     "bytes": 19980724,
+     "groups": null,
+     "redundant": null,
+     "redundant_bytes": null
+    },
+    "many_small": {
+     "files": 19201,
+     "bytes": 448898500,
+     "groups": 2667,
+     "redundant": 3201,
+     "redundant_bytes": 74878500
+    },
+    "few_large": {
+     "files": 36,
+     "bytes": 1358954496,
+     "groups": 12,
+     "redundant": 12,
+     "redundant_bytes": 452984832
+    }
+   },
+   "runs": [
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.17953,
+      0.17932,
+      0.17547,
+      0.17695,
+      0.18416,
+      0.16115,
+      0.17712,
+      0.17658,
+      0.16474
+     ],
+     "memory": [
+      51875840,
+      49487872,
+      49754112,
+      51191808,
+      53047296,
+      31272960,
+      46956544,
+      43888640,
+      32198656
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-du",
+     "seconds": [
+      0.1183,
+      0.11858,
+      0.12103,
+      0.11922,
+      0.11963,
+      0.12016,
+      0.1209,
+      0.11852,
+      0.11976
+     ],
+     "memory": [
+      4886528,
+      4866048,
+      4689920,
+      4837376,
+      4935680,
+      4689920,
+      4554752,
+      4808704,
+      4689920
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.11865,
+      0.11853,
+      0.11949,
+      0.11896,
+      0.11935,
+      0.11888,
+      0.11948,
+      0.11865,
+      0.12032
+     ],
+     "memory": [
+      4677632,
+      4612096,
+      4542464,
+      4571136,
+      4722688,
+      4567040,
+      4628480,
+      4739072,
+      4648960
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "dust",
+     "seconds": [
+      0.20574,
+      0.20556,
+      0.20697,
+      0.20514,
+      0.20599,
+      0.20555,
+      0.20726,
+      0.20586,
+      0.20531
+     ],
+     "memory": [
+      56197120,
+      56377344,
+      56352768,
+      56115200,
+      56315904,
+      56233984,
+      56295424,
+      56332288,
+      56221696
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "dua",
+     "seconds": [
+      0.27312,
+      0.27244,
+      0.27053,
+      0.27616,
+      0.27824,
+      0.27654,
+      0.27457,
+      0.27331,
+      0.26989
+     ],
+     "memory": [
+      3989504,
+      3989504,
+      3985408,
+      3858432,
+      4120576,
+      3858432,
+      3727360,
+      3985408,
+      3858432
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "gdu",
+     "seconds": [
+      0.14551,
+      0.13952,
+      0.14152,
+      0.14654,
+      0.14412,
+      0.14563,
+      0.13987,
+      0.14327,
+      0.14043
+     ],
+     "memory": [
+      22065152,
+      21540864,
+      20910080,
+      22011904,
+      22298624,
+      22134784,
+      21966848,
+      21868544,
+      21463040
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "pdu",
+     "seconds": [
+      0.15813,
+      0.15756,
+      0.15699,
+      0.15922,
+      0.15868,
+      0.15757,
+      0.15735,
+      0.1609,
+      0.15985
+     ],
+     "memory": [
+      4042752,
+      3850240,
+      3907584,
+      4042752,
+      4075520,
+      3911680,
+      3911680,
+      4100096,
+      4042752
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      0.4655,
+      0.56526,
+      0.49979,
+      0.49627,
+      0.48639
+     ],
+     "memory": [
+      15908864,
+      16277504,
+      16203776,
+      16113664,
+      16330752
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-du",
+     "seconds": [
+      0.45839,
+      0.42134,
+      0.45928,
+      0.45304,
+      0.43299
+     ],
+     "memory": [
+      4796416,
+      4591616,
+      4837376,
+      4747264,
+      4870144
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.4256,
+      0.4608,
+      0.44039,
+      0.47035,
+      0.46843
+     ],
+     "memory": [
+      4513792,
+      4636672,
+      4661248,
+      4624384,
+      4521984
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "dust",
+     "seconds": [
+      0.82037,
+      0.84423,
+      0.805,
+      0.79333,
+      0.79796
+     ],
+     "memory": [
+      56479744,
+      56238080,
+      56348672,
+      56127488,
+      56352768
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "dua",
+     "seconds": [
+      0.8172,
+      0.80888,
+      0.80858,
+      0.81118,
+      0.84124
+     ],
+     "memory": [
+      3801088,
+      3661824,
+      3923968,
+      3792896,
+      3792896
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "gdu",
+     "seconds": [
+      0.82488,
+      0.58531,
+      0.59474,
+      0.58079,
+      0.5984
+     ],
+     "memory": [
+      21872640,
+      22016000,
+      21491712,
+      21921792,
+      21680128
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "pdu",
+     "seconds": [
+      0.76167,
+      1.00319,
+      0.79046,
+      0.76265,
+      0.77201
+     ],
+     "memory": [
+      4096000,
+      3846144,
+      3977216,
+      3928064,
+      3870720
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.07804,
+      0.0738,
+      0.07364,
+      0.07374,
+      0.07471,
+      0.07367,
+      0.07424,
+      0.07444,
+      0.07298
+     ],
+     "memory": [
+      15560704,
+      15740928,
+      16392192,
+      15839232,
+      15114240,
+      15671296,
+      16388096,
+      14565376,
+      15523840
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-du",
+     "seconds": [
+      0.05457,
+      0.05334,
+      0.05463,
+      0.05585,
+      0.05407,
+      0.05472,
+      0.05357,
+      0.05384,
+      0.05585
+     ],
+     "memory": [
+      8376320,
+      8425472,
+      8478720,
+      8404992,
+      8323072,
+      8335360,
+      8658944,
+      8331264,
+      8282112
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.05351,
+      0.05434,
+      0.05653,
+      0.05489,
+      0.05641,
+      0.05589,
+      0.05406,
+      0.05748,
+      0.05382
+     ],
+     "memory": [
+      8273920,
+      8212480,
+      8077312,
+      8105984,
+      8151040,
+      8269824,
+      8024064,
+      8212480,
+      8196096
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "dust",
+     "seconds": [
+      0.08782,
+      0.08913,
+      0.08712,
+      0.08873,
+      0.08821,
+      0.08743,
+      0.08924,
+      0.08745,
+      0.08761
+     ],
+     "memory": [
+      25497600,
+      25452544,
+      25767936,
+      25268224,
+      25624576,
+      25759744,
+      25292800,
+      25694208,
+      25710592
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "dua",
+     "seconds": [
+      0.13989,
+      0.13787,
+      0.13657,
+      0.14213,
+      0.13167,
+      0.13699,
+      0.13558,
+      0.14123,
+      0.13445
+     ],
+     "memory": [
+      4718592,
+      4718592,
+      4587520,
+      4849664,
+      4587520,
+      4587520,
+      4849664,
+      4718592,
+      4714496
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "gdu",
+     "seconds": [
+      0.0792,
+      0.08086,
+      0.08094,
+      0.08002,
+      0.08663,
+      0.08329,
+      0.08076,
+      0.08167,
+      0.08039
+     ],
+     "memory": [
+      21307392,
+      21012480,
+      21561344,
+      21864448,
+      21053440,
+      21360640,
+      21028864,
+      20979712,
+      22388736
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "pdu",
+     "seconds": [
+      0.06951,
+      0.06828,
+      0.06834,
+      0.10403,
+      0.06885,
+      0.06918,
+      0.06855,
+      0.06867,
+      0.0686
+     ],
+     "memory": [
+      4149248,
+      4173824,
+      4173824,
+      4304896,
+      4210688,
+      4112384,
+      4206592,
+      4210688,
+      4173824
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      0.24235,
+      0.23542,
+      0.27342,
+      0.23941,
+      0.23664
+     ],
+     "memory": [
+      12189696,
+      12558336,
+      12791808,
+      12587008,
+      12124160
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-du",
+     "seconds": [
+      0.23122,
+      0.216,
+      0.43728,
+      0.23163,
+      0.22281
+     ],
+     "memory": [
+      8527872,
+      8232960,
+      8101888,
+      8298496,
+      8232960
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.24668,
+      0.21971,
+      0.21757,
+      0.23877,
+      0.22349
+     ],
+     "memory": [
+      8036352,
+      8253440,
+      8167424,
+      8179712,
+      8298496
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "dust",
+     "seconds": [
+      0.2629,
+      0.27381,
+      0.27052,
+      0.53747,
+      0.26963
+     ],
+     "memory": [
+      25776128,
+      25325568,
+      25686016,
+      25632768,
+      25677824
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "dua",
+     "seconds": [
+      0.32271,
+      0.2812,
+      0.28824,
+      0.27726,
+      0.29561
+     ],
+     "memory": [
+      4325376,
+      4587520,
+      4587520,
+      4587520,
+      4587520
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "gdu",
+     "seconds": [
+      0.27104,
+      0.25244,
+      0.24522,
+      0.24088,
+      0.25859
+     ],
+     "memory": [
+      21909504,
+      20819968,
+      22077440,
+      21491712,
+      21200896
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "pdu",
+     "seconds": [
+      0.23678,
+      0.24692,
+      0.69264,
+      0.24114,
+      0.23879
+     ],
+     "memory": [
+      4243456,
+      4206592,
+      4194304,
+      4132864,
+      4173824
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.18394,
+      0.18053,
+      0.17815,
+      0.18083,
+      0.18161,
+      0.1811,
+      0.17843,
+      0.17914,
+      0.18085
+     ],
+     "memory": [
+      19914752,
+      19931136,
+      20115456,
+      19914752,
+      20541440,
+      20000768,
+      20000768,
+      19808256,
+      20111360
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "diskghost-before",
+     "seconds": [
+      0.20677,
+      0.21311,
+      0.21032,
+      0.20714,
+      0.21172,
+      0.21029,
+      0.21235,
+      0.21341,
+      0.2154
+     ],
+     "memory": [
+      28483584,
+      28270592,
+      28643328,
+      28172288,
+      27877376,
+      27103232,
+      28655616,
+      27398144,
+      26685440
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "czkawka",
+     "seconds": [
+      0.20718,
+      0.20663,
+      0.20613,
+      0.20756,
+      0.20666,
+      0.20639,
+      0.20756,
+      0.2064,
+      0.20661
+     ],
+     "memory": [
+      22130688,
+      22831104,
+      22261760,
+      22188032,
+      22212608,
+      22454272,
+      22642688,
+      22372352,
+      22560768
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "fclones",
+     "seconds": [
+      0.27025,
+      0.24494,
+      0.24899,
+      0.23982,
+      0.24754,
+      0.24983,
+      0.24668,
+      0.26182,
+      0.24698
+     ],
+     "memory": [
+      15392768,
+      15106048,
+      15138816,
+      15376384,
+      14909440,
+      15372288,
+      15433728,
+      15187968,
+      15339520
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      1.03748,
+      1.04833,
+      1.0473,
+      1.04042,
+      1.04041
+     ],
+     "memory": [
+      19570688,
+      19537920,
+      19677184,
+      19623936,
+      19816448
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "diskghost-before",
+     "seconds": [
+      1.53924,
+      1.55003,
+      1.58114,
+      1.5165,
+      1.55578
+     ],
+     "memory": [
+      27602944,
+      27168768,
+      27287552,
+      27734016,
+      28119040
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "czkawka",
+     "seconds": [
+      1.75006,
+      1.7226,
+      1.7674,
+      1.73107,
+      1.77317
+     ],
+     "memory": [
+      22507520,
+      22441984,
+      22130688,
+      22384640,
+      22306816
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "fclones",
+     "seconds": [
+      1.50694,
+      1.52979,
+      1.5605,
+      1.55725,
+      1.51801
+     ],
+     "memory": [
+      15245312,
+      15437824,
+      15028224,
+      15462400,
+      15429632
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.11954,
+      0.11958,
+      0.11757,
+      0.12288,
+      0.12219,
+      0.12015,
+      0.12292,
+      0.12053,
+      0.11813
+     ],
+     "memory": [
+      6332416,
+      6291456,
+      6295552,
+      6381568,
+      6332416,
+      6221824,
+      6250496,
+      6131712,
+      6082560
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "diskghost-before",
+     "seconds": [
+      0.14084,
+      0.13651,
+      0.13938,
+      0.14311,
+      0.13607,
+      0.13649,
+      0.13829,
+      0.13777,
+      0.14012
+     ],
+     "memory": [
+      160722944,
+      155942912,
+      154349568,
+      144715776,
+      148709376,
+      143978496,
+      166686720,
+      142237696,
+      137252864
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "czkawka",
+     "seconds": [
+      0.24273,
+      0.22474,
+      0.24206,
+      0.24681,
+      0.22258,
+      0.24307,
+      0.26237,
+      0.22307,
+      0.22368
+     ],
+     "memory": [
+      19193856,
+      18747392,
+      18616320,
+      19058688,
+      18493440,
+      19021824,
+      18726912,
+      18706432,
+      18472960
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "fclones",
+     "seconds": [
+      0.18507,
+      0.18281,
+      0.18422,
+      0.18385,
+      0.19164,
+      0.18474,
+      0.18553,
+      0.1842,
+      0.18567
+     ],
+     "memory": [
+      7659520,
+      7462912,
+      7614464,
+      7442432,
+      8069120,
+      7868416,
+      7565312,
+      7925760,
+      7467008
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      3.04419,
+      3.25076,
+      3.22556,
+      3.26033,
+      3.24755
+     ],
+     "memory": [
+      6238208,
+      6127616,
+      6320128,
+      6205440,
+      6135808
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "diskghost-before",
+     "seconds": [
+      3.23302,
+      3.2551,
+      3.23002,
+      3.22726,
+      3.23157
+     ],
+     "memory": [
+      139309056,
+      164544512,
+      153870336,
+      163774464,
+      137867264
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "czkawka",
+     "seconds": [
+      3.30422,
+      3.28537,
+      3.30424,
+      3.28636,
+      3.28718
+     ],
+     "memory": [
+      18857984,
+      18563072,
+      18841600,
+      19070976,
+      18612224
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "fclones",
+     "seconds": [
+      3.21694,
+      3.22524,
+      3.22043,
+      3.23885,
+      3.24147
+     ],
+     "memory": [
+      7729152,
+      7991296,
+      7835648,
+      8175616,
+      8097792
+     ]
+    }
+   ],
+   "notes": [
+    {
+     "set": "many_folders",
+     "task": "diskghost-before",
+     "failed": "it ended with code 2: error: unexpected argument '--no-mft' found"
+    },
+    {
+     "set": "large_folders",
+     "task": "diskghost-before",
+     "failed": "it ended with code 2: error: unexpected argument '--no-mft' found"
+    }
+   ]
+  },
+  "windows": {
+   "taken": "2026-12-26T20:46:52+00:00",
+   "small": false,
+   "cold": "ok",
+   "machine": {
+    "cores": 4,
+    "memory": 17174360064,
+    "drive_size": 16775114752,
+    "processor": "AMD EPYC 7763 64-Core Processor",
+    "architecture": "AMD64",
+    "system": "Microsoft Windows Server 2025 Datacenter 10.0.26100",
+    "image": "win25-vs2026 20261213.340.1",
+    "drive": "a virtual disk of its own (VHDX) on Msft Virtual Disk",
+    "file_system": "NTFS"
+   },
+   "programs": {
+    "diskghost": {
+     "version": "v0.16.0",
+     "file": "diskghost-x86_64-pc-windows-msvc.exe",
+     "state": "ok",
+     "why": null,
+     "sha256": "b1772be7298ae155ad07b77a3ffcdfadd1893a1606ae8da1335bda01ba92bf36",
+     "checked": true
+    },
+    "diskghost-before": {
+     "version": "v0.15.0",
+     "file": "diskghost-x86_64-pc-windows-msvc.exe",
+     "state": "ok",
+     "why": null,
+     "sha256": "cae4130103d2d99e8e66591f2fb830f726b0bd983de0b21908179ea99a272b7e",
+     "checked": true
+    },
+    "dust": {
+     "version": "v1.2.8",
+     "file": "dust-v1.2.8-x86_64-pc-windows-msvc.zip",
+     "state": "ok",
+     "why": null,
+     "sha256": "adfbdab0765c72e5e3a8c43ae9e92f4076cdb30c6364b68817301fb85fe44ecd",
+     "checked": true
+    },
+    "dua": {
+     "version": "v3.2.0",
+     "file": "dua-v3.2.0-x86_64-pc-windows-msvc.zip",
+     "state": "ok",
+     "why": null,
+     "sha256": "08db5438aafa1fff8cf73eaf67cfb89ce4a164d3b7d0e8357dccd57489bf65db",
+     "checked": true
+    },
+    "gdu": {
+     "version": "v6.0.0",
+     "file": "gdu_windows_amd64.exe.zip",
+     "state": "ok",
+     "why": null,
+     "sha256": "832cf6301fd61fdfabdb363c44bc6c4abd18f44d1a333c9e7620bfe459a79eb5",
+     "checked": true
+    },
+    "pdu": {
+     "version": "0.24.1",
+     "file": "pdu-x86_64-pc-windows-msvc.exe",
+     "state": "ok",
+     "why": null,
+     "sha256": "affc289834e9666330bad75c7eaf61048f4ade6909e71de57965e5aea53b019a",
+     "checked": true
+    },
+    "czkawka": {
+     "version": "12.0.2",
+     "file": "windows_czkawka_cli.exe",
+     "state": "ok",
+     "why": null,
+     "sha256": "eb7c2009d2dd49cf5202acbd65370caece0a3f819b9515e727cedb1ec088ed1a",
+     "checked": true
+    },
+    "fclones": {
+     "version": "v0.35.0",
+     "file": "fclones-0.35.0-windows-x86_64.zip",
+     "state": "ok",
+     "why": null,
+     "sha256": "cbbc14167d93d3c550af5e38b617437b9c89b8eb3a5aaf8903a9ea6e5b551424",
+     "checked": false
+    }
+   },
+   "sets": {
+    "many_folders": {
+     "files": 120000,
+     "bytes": 343519808,
+     "groups": null,
+     "redundant": null,
+     "redundant_bytes": null
+    },
+    "large_folders": {
+     "files": 80000,
+     "bytes": 19980724,
+     "groups": null,
+     "redundant": null,
+     "redundant_bytes": null
+    },
+    "many_small": {
+     "files": 19201,
+     "bytes": 448898500,
+     "groups": 2667,
+     "redundant": 3201,
+     "redundant_bytes": 74878500
+    },
+    "few_large": {
+     "files": 36,
+     "bytes": 1358954496,
+     "groups": 12,
+     "redundant": 12,
+     "redundant_bytes": 452984832
+    }
+   },
+   "runs": [
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.29611,
+      0.27542,
+      0.27939,
+      0.27919,
+      0.28839,
+      0.29368,
+      0.3397,
+      0.28683,
+      0.28327
+     ],
+     "memory": [
+      29208576,
+      27074560,
+      27226112,
+      28438528,
+      25133056,
+      26292224,
+      29052928,
+      26329088,
+      26411008
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-du",
+     "seconds": [
+      1.66612,
+      1.68051,
+      1.63332,
+      1.65677,
+      1.70568,
+      1.67492,
+      1.66021,
+      1.65398,
+      1.66199
+     ],
+     "memory": [
+      17108992,
+      16535552,
+      16965632,
+      17227776,
+      16801792,
+      17309696,
+      16560128,
+      16998400,
+      16650240
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-du-before",
+     "seconds": [
+      1.66776,
+      1.70953,
+      1.68026,
+      1.70023,
+      1.71172,
+      1.6805,
+      1.67082,
+      1.68814,
+      1.68869
+     ],
+     "memory": [
+      16535552,
+      16629760,
+      16932864,
+      17145856,
+      17391616,
+      17006592,
+      16605184,
+      16269312,
+      17190912
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-mft",
+     "seconds": [
+      0.52293,
+      0.5364,
+      0.5139,
+      0.51073,
+      0.50766,
+      0.5186,
+      0.50722,
+      0.50312,
+      0.50391
+     ],
+     "memory": [
+      113123328,
+      112828416,
+      111058944,
+      113725440,
+      110116864,
+      114302976,
+      110059520,
+      113971200,
+      113803264
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-mft-before",
+     "seconds": [
+      0.56537,
+      0.54865,
+      0.59857,
+      0.5624,
+      0.52516,
+      0.59836,
+      0.59593,
+      0.59756,
+      0.60027
+     ],
+     "memory": [
+      110944256,
+      110993408,
+      109502464,
+      110424064,
+      108412928,
+      109572096,
+      109789184,
+      110333952,
+      109535232
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "dust",
+     "seconds": [
+      2.43812,
+      2.39352,
+      2.4794,
+      2.43791,
+      2.45843,
+      2.39851,
+      2.41225,
+      2.45228,
+      2.41479
+     ],
+     "memory": [
+      52813824,
+      53559296,
+      52989952,
+      53104640,
+      52494336,
+      52748288,
+      52736000,
+      53157888,
+      52506624
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "dua",
+     "seconds": [
+      0.37665,
+      0.37372,
+      0.3717,
+      0.37345,
+      0.37245,
+      0.38228,
+      0.38024,
+      0.3916,
+      0.39629
+     ],
+     "memory": [
+      19091456,
+      18903040,
+      18776064,
+      19046400,
+      18919424,
+      19025920,
+      18878464,
+      18690048,
+      18612224
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "gdu",
+     "seconds": [
+      0.4877,
+      0.49966,
+      0.49691,
+      0.49315,
+      0.48849,
+      0.49291,
+      0.4921,
+      0.50672,
+      0.5368
+     ],
+     "memory": [
+      20004864,
+      20930560,
+      20074496,
+      21090304,
+      20168704,
+      20221952,
+      20422656,
+      20357120,
+      20209664
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "pdu",
+     "seconds": [
+      2.25547,
+      2.25169,
+      2.21196,
+      2.21577,
+      2.21833,
+      2.24994,
+      2.24994,
+      2.24315,
+      2.21089
+     ],
+     "memory": [
+      5398528,
+      5308416,
+      5484544,
+      5300224,
+      5324800,
+      5316608,
+      5308416,
+      5283840,
+      5378048
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      4.17227,
+      4.29005,
+      4.06615,
+      4.34974,
+      3.93898
+     ],
+     "memory": [
+      22126592,
+      22204416,
+      22118400,
+      22192128,
+      22188032
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-du",
+     "seconds": [
+      8.05429,
+      8.26471,
+      8.03427,
+      8.591,
+      8.14526
+     ],
+     "memory": [
+      16609280,
+      16961536,
+      17289216,
+      16805888,
+      16818176
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-du-before",
+     "seconds": [
+      8.01768,
+      8.25376,
+      7.98247,
+      8.36316,
+      8.14797
+     ],
+     "memory": [
+      17149952,
+      17170432,
+      16441344,
+      17252352,
+      16891904
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-mft",
+     "seconds": [
+      0.40297,
+      0.43536,
+      0.40978,
+      0.39788,
+      0.41806
+     ],
+     "memory": [
+      114397184,
+      113717248,
+      114638848,
+      115089408,
+      113774592
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-mft-before",
+     "seconds": [
+      0.41267,
+      0.42457,
+      0.41709,
+      0.38582,
+      0.41452
+     ],
+     "memory": [
+      106188800,
+      110592000,
+      110026752,
+      110452736,
+      111591424
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "dust",
+     "seconds": [
+      8.47002,
+      8.89969,
+      8.32964,
+      8.38303,
+      9.33843
+     ],
+     "memory": [
+      52609024,
+      52535296,
+      52142080,
+      52985856,
+      52715520
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "dua",
+     "seconds": [
+      4.12192,
+      4.1055,
+      4.04762,
+      4.13455,
+      4.77394
+     ],
+     "memory": [
+      18321408,
+      18432000,
+      18059264,
+      18231296,
+      18022400
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "gdu",
+     "seconds": [
+      4.32805,
+      4.42878,
+      4.27822,
+      4.2358,
+      4.66443
+     ],
+     "memory": [
+      20680704,
+      20107264,
+      20172800,
+      20111360,
+      20357120
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "pdu",
+     "seconds": [
+      8.50577,
+      8.68756,
+      8.39598,
+      8.76552,
+      8.76805
+     ],
+     "memory": [
+      5234688,
+      5255168,
+      5206016,
+      5214208,
+      5193728
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.05178,
+      0.05107,
+      0.05234,
+      0.04864,
+      0.05728,
+      0.04918,
+      0.05227,
+      0.05702,
+      0.05847
+     ],
+     "memory": [
+      20119552,
+      20500480,
+      21303296,
+      19480576,
+      22700032,
+      20680704,
+      20066304,
+      22200320,
+      23695360
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-du",
+     "seconds": [
+      1.05341,
+      1.02952,
+      1.03605,
+      1.0426,
+      1.0411,
+      1.03568,
+      1.05157,
+      1.06282,
+      1.04393
+     ],
+     "memory": [
+      15896576,
+      16191488,
+      15826944,
+      16023552,
+      15986688,
+      15998976,
+      16240640,
+      15822848,
+      15880192
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-du-before",
+     "seconds": [
+      1.05858,
+      1.05435,
+      1.04513,
+      1.06605,
+      1.05629,
+      1.04827,
+      1.05028,
+      1.07583,
+      1.05834
+     ],
+     "memory": [
+      16171008,
+      15904768,
+      15462400,
+      16199680,
+      16068608,
+      15814656,
+      15810560,
+      15794176,
+      15409152
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-mft",
+     "seconds": [
+      0.39571,
+      0.43551,
+      0.44114,
+      0.44172,
+      0.4361,
+      0.42882,
+      0.4233,
+      0.431,
+      0.42849
+     ],
+     "memory": [
+      114577408,
+      114601984,
+      114647040,
+      114167808,
+      110145536,
+      114221056,
+      114376704,
+      113786880,
+      110776320
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-mft-before",
+     "seconds": [
+      0.60332,
+      0.59665,
+      0.59513,
+      0.59315,
+      0.4394,
+      0.59595,
+      0.59691,
+      0.59211,
+      0.59509
+     ],
+     "memory": [
+      109813760,
+      109764608,
+      109731840,
+      109731840,
+      110419968,
+      110002176,
+      109490176,
+      109752320,
+      109821952
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "dust",
+     "seconds": [
+      1.46154,
+      1.48714,
+      1.47006,
+      1.47332,
+      1.40502,
+      1.43465,
+      1.47379,
+      1.41627,
+      1.4648
+     ],
+     "memory": [
+      24969216,
+      25333760,
+      25784320,
+      25661440,
+      25473024,
+      24633344,
+      24604672,
+      25972736,
+      26722304
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "dua",
+     "seconds": [
+      0.04605,
+      0.04407,
+      0.04508,
+      0.04984,
+      0.04854,
+      0.04992,
+      0.04524,
+      0.04861,
+      0.05146
+     ],
+     "memory": [
+      15015936,
+      15204352,
+      14798848,
+      15093760,
+      15089664,
+      14823424,
+      15044608,
+      14888960,
+      14917632
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "gdu",
+     "seconds": [
+      0.09964,
+      0.09551,
+      0.09538,
+      0.09979,
+      0.09989,
+      0.09632,
+      0.09553,
+      0.10434,
+      0.09589
+     ],
+     "memory": [
+      25473024,
+      24735744,
+      24694784,
+      25501696,
+      22913024,
+      23859200,
+      26034176,
+      24879104,
+      25018368
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "pdu",
+     "seconds": [
+      1.36354,
+      1.33735,
+      1.34697,
+      1.33726,
+      1.34916,
+      1.33913,
+      1.42478,
+      1.34641,
+      1.34611
+     ],
+     "memory": [
+      5201920,
+      5189632,
+      5214208,
+      5230592,
+      5197824,
+      5431296,
+      5214208,
+      5349376,
+      5423104
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      0.14648,
+      0.13262,
+      0.14232,
+      0.12126,
+      0.12673
+     ],
+     "memory": [
+      18157568,
+      18075648,
+      18546688,
+      18378752,
+      18337792
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-du",
+     "seconds": [
+      3.86781,
+      3.86818,
+      3.94833,
+      3.87325,
+      3.96569
+     ],
+     "memory": [
+      16433152,
+      16404480,
+      16068608,
+      15937536,
+      16252928
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-du-before",
+     "seconds": [
+      3.8574,
+      3.88321,
+      3.88773,
+      3.97727,
+      3.89946
+     ],
+     "memory": [
+      15982592,
+      16117760,
+      16044032,
+      15728640,
+      15859712
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-mft",
+     "seconds": [
+      0.33262,
+      0.39379,
+      0.34489,
+      0.34617,
+      0.3439
+     ],
+     "memory": [
+      114266112,
+      115421184,
+      109510656,
+      114925568,
+      114524160
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-mft-before",
+     "seconds": [
+      0.33145,
+      0.3833,
+      0.36521,
+      0.32937,
+      0.37888
+     ],
+     "memory": [
+      111075328,
+      106975232,
+      110813184,
+      111513600,
+      108093440
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "dust",
+     "seconds": [
+      4.86754,
+      4.82784,
+      4.78691,
+      4.81891,
+      4.81488
+     ],
+     "memory": [
+      24895488,
+      24715264,
+      24715264,
+      24936448,
+      24944640
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "dua",
+     "seconds": [
+      0.12297,
+      0.12952,
+      0.12999,
+      0.11499,
+      0.11718
+     ],
+     "memory": [
+      14614528,
+      14663680,
+      14827520,
+      14540800,
+      14565376
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "gdu",
+     "seconds": [
+      0.17896,
+      0.16534,
+      0.18231,
+      0.15732,
+      0.17102
+     ],
+     "memory": [
+      22286336,
+      22151168,
+      25358336,
+      23326720,
+      24719360
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "pdu",
+     "seconds": [
+      4.78155,
+      4.74955,
+      4.70051,
+      5.31214,
+      4.75726
+     ],
+     "memory": [
+      5242880,
+      4927488,
+      4923392,
+      4960256,
+      5197824
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.63505,
+      0.61965,
+      0.53995,
+      0.54838,
+      0.53881,
+      0.64683,
+      0.64329,
+      0.64391,
+      0.53599
+     ],
+     "memory": [
+      24072192,
+      23953408,
+      23949312,
+      23605248,
+      24027136,
+      24096768,
+      23633920,
+      23826432,
+      23965696
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "diskghost-before",
+     "seconds": [
+      0.88302,
+      0.98271,
+      1.00397,
+      1.00071,
+      1.00053,
+      1.01898,
+      0.93003,
+      0.88809,
+      0.9937
+     ],
+     "memory": [
+      26443776,
+      26509312,
+      25894912,
+      26505216,
+      26411008,
+      26775552,
+      27045888,
+      26353664,
+      26439680
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "czkawka",
+     "seconds": [
+      0.87008,
+      0.76542,
+      0.805,
+      0.84239,
+      0.7466,
+      0.82904,
+      0.7464,
+      0.87526,
+      0.73929
+     ],
+     "memory": [
+      28905472,
+      28860416,
+      28475392,
+      29073408,
+      29347840,
+      29143040,
+      29102080,
+      28307456,
+      28241920
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "fclones",
+     "seconds": [
+      1.29029,
+      1.29025,
+      1.28653,
+      1.28688,
+      1.29137,
+      1.19936,
+      1.30709,
+      1.30996,
+      1.27516
+     ],
+     "memory": [
+      20045824,
+      20656128,
+      20365312,
+      20000768,
+      19968000,
+      19857408,
+      20557824,
+      20418560,
+      19857408
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      5.87234,
+      5.61665,
+      5.46102,
+      5.60349,
+      5.87509
+     ],
+     "memory": [
+      23416832,
+      23326720,
+      23306240,
+      23367680,
+      23392256
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "diskghost-before",
+     "seconds": [
+      10.05699,
+      10.03837,
+      10.17121,
+      9.95628,
+      10.20208
+     ],
+     "memory": [
+      26279936,
+      25833472,
+      25780224,
+      25567232,
+      25481216
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "czkawka",
+     "seconds": [
+      8.6022,
+      8.66925,
+      8.33685,
+      8.69614,
+      8.5706
+     ],
+     "memory": [
+      27234304,
+      27807744,
+      27828224,
+      28446720,
+      28561408
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "fclones",
+     "seconds": [
+      6.64339,
+      6.9207,
+      6.6254,
+      6.59104,
+      6.80171
+     ],
+     "memory": [
+      19980288,
+      19881984,
+      19853312,
+      20238336,
+      19767296
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.23911,
+      0.2247,
+      0.23723,
+      0.22779,
+      0.22701,
+      0.2226,
+      0.22684,
+      0.2371,
+      0.22702
+     ],
+     "memory": [
+      10309632,
+      10301440,
+      10264576,
+      10309632,
+      10326016,
+      10371072,
+      10260480,
+      10280960,
+      10248192
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "diskghost-before",
+     "seconds": [
+      0.4241,
+      0.41812,
+      0.412,
+      0.42964,
+      0.43356,
+      0.42567,
+      0.43099,
+      0.43404,
+      0.43
+     ],
+     "memory": [
+      159608832,
+      139481088,
+      163291136,
+      147439616,
+      159907840,
+      155123712,
+      143323136,
+      146677760,
+      143200256
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "czkawka",
+     "seconds": [
+      0.32857,
+      0.36412,
+      0.33376,
+      0.34942,
+      0.31459,
+      0.32838,
+      0.33437,
+      0.33387,
+      0.34434
+     ],
+     "memory": [
+      21938176,
+      21921792,
+      21970944,
+      21929984,
+      21921792,
+      21893120,
+      21901312,
+      21962752,
+      21962752
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "fclones",
+     "seconds": [
+      0.29611,
+      0.29886,
+      0.30241,
+      0.29856,
+      0.29546,
+      0.2984,
+      0.2851,
+      0.31223,
+      0.28463
+     ],
+     "memory": [
+      11169792,
+      11231232,
+      10878976,
+      10727424,
+      11165696,
+      10801152,
+      11386880,
+      10784768,
+      10870784
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      3.10316,
+      3.09006,
+      3.10529,
+      3.10078,
+      3.08766
+     ],
+     "memory": [
+      10285056,
+      10285056,
+      10268672,
+      10309632,
+      10338304
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "diskghost-before",
+     "seconds": [
+      3.13154,
+      3.12251,
+      3.10393,
+      3.09601,
+      3.11091
+     ],
+     "memory": [
+      143953920,
+      122216448,
+      112508928,
+      136806400,
+      143183872
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "czkawka",
+     "seconds": [
+      3.14743,
+      3.10678,
+      3.12938,
+      3.14687,
+      3.15224
+     ],
+     "memory": [
+      21889024,
+      21901312,
+      21909504,
+      21872640,
+      21852160
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "fclones",
+     "seconds": [
+      6.26933,
+      6.89813,
+      6.76322,
+      6.26187,
+      6.34669
+     ],
+     "memory": [
+      11378688,
+      11493376,
+      11403264,
+      11505664,
+      11374592
+     ]
+    }
+   ],
+   "notes": [
+    {
+     "set": "many_folders",
+     "task": "diskghost-before",
+     "failed": "it ended with code 2: error: unexpected argument '--no-mft' found"
+    },
+    {
+     "set": "large_folders",
+     "task": "diskghost-before",
+     "failed": "it ended with code 2: error: unexpected argument '--no-mft' found"
+    }
+   ]
+  },
+  "macos": {
+   "taken": "2026-12-26T22:29:26+00:00",
+   "small": false,
+   "cold": "ok",
+   "machine": {
+    "cores": 3,
+    "memory": 7516192768,
+    "drive_size": 343073095680,
+    "processor": "Apple M1 (Virtual)",
+    "architecture": "arm64",
+    "system": "macOS 26.7.3",
+    "image": "macos26 20261215.0569.1",
+    "drive": "SSD",
+    "file_system": "APFS"
+   },
+   "programs": {
+    "diskghost": {
+     "version": "v0.16.0",
+     "file": "diskghost-aarch64-apple-darwin",
+     "state": "ok",
+     "why": null,
+     "sha256": "4735c84b8aca79c9be9a6671cedd98e5504871702b0be7e77cd14e5c6bd3ca60",
+     "checked": true
+    },
+    "diskghost-before": {
+     "version": "v0.15.0",
+     "file": "diskghost-aarch64-apple-darwin",
+     "state": "ok",
+     "why": null,
+     "sha256": "99463ac16a3e10e8814d7d6f57c36ffae172fbad8e1e4f41aa922a5f03ade1c8",
+     "checked": true
+    },
+    "dust": {
+     "version": "v1.2.8",
+     "file": "dust-v1.2.8-aarch64-apple-darwin.tar.gz",
+     "state": "ok",
+     "why": null,
+     "sha256": "829b1223d968ec84b7e0f2374971f77a9b7443d99a7dfbbaa68bc374a0fe8a93",
+     "checked": true
+    },
+    "dua": {
+     "version": "v3.2.0",
+     "file": "dua-v3.2.0-aarch64-apple-darwin.tar.gz",
+     "state": "ok",
+     "why": null,
+     "sha256": "a3ec2effc788733bb97c544f64278089bc6fc7ae29d025f9b6f93bf6967539f1",
+     "checked": true
+    },
+    "gdu": {
+     "version": "v6.0.0",
+     "file": "gdu_darwin_arm64.tgz",
+     "state": "ok",
+     "why": null,
+     "sha256": "7c149764a74b7d153a0d192109fa6d35162ccaaa517e5661816949ff1c1b1933",
+     "checked": true
+    },
+    "pdu": {
+     "version": "0.24.1",
+     "file": "pdu-x86_64-apple-darwin",
+     "state": "ok",
+     "why": null,
+     "sha256": "185488ce9b5d5a5852659a79d4aac709dcc8bf23f8e5069a5d1132db827fed1f",
+     "checked": true
+    },
+    "czkawka": {
+     "version": "12.0.2",
+     "file": "mac_czkawka_cli_arm64",
+     "state": "ok",
+     "why": null,
+     "sha256": "3362df5776b209b6365482768bc960e5a853f1b554787954c4a4c64e90bc2c75",
+     "checked": true
+    },
+    "fclones": {
+     "version": "v0.35.0",
+     "file": null,
+     "state": "no build",
+     "why": null,
+     "sha256": null,
+     "checked": null
+    }
+   },
+   "sets": {
+    "many_folders": {
+     "files": 120000,
+     "bytes": 343519808,
+     "groups": null,
+     "redundant": null,
+     "redundant_bytes": null
+    },
+    "large_folders": {
+     "files": 80000,
+     "bytes": 19980724,
+     "groups": null,
+     "redundant": null,
+     "redundant_bytes": null
+    },
+    "many_small": {
+     "files": 19201,
+     "bytes": 448898500,
+     "groups": 2667,
+     "redundant": 3201,
+     "redundant_bytes": 74878500
+    },
+    "few_large": {
+     "files": 36,
+     "bytes": 1358954496,
+     "groups": 12,
+     "redundant": 12,
+     "redundant_bytes": 452984832
+    }
+   },
+   "runs": [
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.33291,
+      0.27929,
+      0.42764,
+      0.34261,
+      0.40477,
+      0.29419,
+      0.3563,
+      0.32992,
+      0.29808
+     ],
+     "memory": [
+      20987904,
+      18890752,
+      18776064,
+      18808832,
+      18317312,
+      20660224,
+      22822912,
+      19136512,
+      20217856
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-du",
+     "seconds": [
+      0.33064,
+      0.2887,
+      0.34206,
+      0.36875,
+      0.41096,
+      0.45369,
+      0.30591,
+      0.30724,
+      0.34768
+     ],
+     "memory": [
+      7913472,
+      7815168,
+      7897088,
+      7897088,
+      7979008,
+      7979008,
+      7815168,
+      7929856,
+      7847936
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "diskghost-du-before",
+     "seconds": [
+      1.13445,
+      0.52109,
+      0.43401,
+      0.63959,
+      0.68371,
+      0.59089,
+      0.52823,
+      0.45151,
+      0.51246
+     ],
+     "memory": [
+      7847936,
+      7798784,
+      7847936,
+      7798784,
+      7847936,
+      7831552,
+      7864320,
+      7913472,
+      7798784
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "dust",
+     "seconds": [
+      1.1992,
+      0.56747,
+      0.72958,
+      0.82573,
+      0.78903,
+      1.12047,
+      0.59369,
+      0.68756,
+      0.67368
+     ],
+     "memory": [
+      63520768,
+      63569920,
+      63520768,
+      63520768,
+      63586304,
+      63569920,
+      63520768,
+      63504384,
+      63586304
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "dua",
+     "seconds": [
+      0.33853,
+      0.29681,
+      0.33704,
+      0.48696,
+      0.76811,
+      0.32743,
+      0.29572,
+      0.30148,
+      0.31357
+     ],
+     "memory": [
+      9650176,
+      9764864,
+      9748480,
+      9650176,
+      9666560,
+      9682944,
+      9682944,
+      9699328,
+      9650176
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "gdu",
+     "seconds": [
+      0.43252,
+      0.3639,
+      0.49268,
+      0.58363,
+      0.49476,
+      0.44781,
+      0.38105,
+      0.3982,
+      0.34265
+     ],
+     "memory": [
+      24854528,
+      24346624,
+      24313856,
+      24297472,
+      24903680,
+      24395776,
+      25640960,
+      24756224,
+      24592384
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "warm",
+     "task": "pdu",
+     "seconds": [
+      1.13237,
+      1.25422,
+      1.32566,
+      1.42776,
+      1.63815,
+      1.1495,
+      1.09391,
+      2.36012,
+      1.08989
+     ],
+     "memory": [
+      6189056,
+      6172672,
+      6156288,
+      6107136,
+      6168576,
+      6148096,
+      6164480,
+      6180864,
+      6135808
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      0.35388,
+      0.33723,
+      0.44405,
+      0.31849,
+      0.30693
+     ],
+     "memory": [
+      19218432,
+      20217856,
+      18841600,
+      18874368,
+      18792448
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-du",
+     "seconds": [
+      0.41962,
+      0.32275,
+      0.42633,
+      0.45414,
+      0.41776
+     ],
+     "memory": [
+      7864320,
+      7929856,
+      7929856,
+      7864320,
+      7815168
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.87542,
+      0.68332,
+      0.72037,
+      0.52279,
+      0.39908
+     ],
+     "memory": [
+      7766016,
+      7716864,
+      7815168,
+      7798784,
+      7733248
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "dust",
+     "seconds": [
+      0.70955,
+      0.76494,
+      0.80631,
+      1.05242,
+      0.87065
+     ],
+     "memory": [
+      63520768,
+      63619072,
+      63471616,
+      63553536,
+      63553536
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "dua",
+     "seconds": [
+      0.28322,
+      0.34501,
+      0.26402,
+      0.27599,
+      0.42271
+     ],
+     "memory": [
+      9732096,
+      9617408,
+      9715712,
+      9633792,
+      9682944
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "gdu",
+     "seconds": [
+      0.50103,
+      0.42062,
+      0.42005,
+      0.46298,
+      1.13018
+     ],
+     "memory": [
+      24870912,
+      25395200,
+      24526848,
+      24264704,
+      24428544
+     ]
+    },
+    {
+     "set": "many_folders",
+     "mode": "cold",
+     "task": "pdu",
+     "seconds": [
+      1.25883,
+      1.50869,
+      1.31485,
+      1.48938,
+      1.66594
+     ],
+     "memory": [
+      6127616,
+      6119424,
+      6123520,
+      6184960,
+      6123520
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.06734,
+      0.0747,
+      0.06057,
+      0.05932,
+      0.05877,
+      0.05714,
+      0.0577,
+      0.05822,
+      0.09313
+     ],
+     "memory": [
+      20201472,
+      20594688,
+      19791872,
+      20267008,
+      19529728,
+      21381120,
+      19038208,
+      20201472,
+      18415616
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-du",
+     "seconds": [
+      0.04903,
+      0.04962,
+      0.05152,
+      0.04975,
+      0.04759,
+      0.04911,
+      0.0489,
+      0.04875,
+      0.06081
+     ],
+     "memory": [
+      10403840,
+      10387456,
+      10616832,
+      10764288,
+      10600448,
+      10715136,
+      10600448,
+      10174464,
+      11141120
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.08007,
+      0.07855,
+      0.09882,
+      0.07849,
+      0.08321,
+      0.07965,
+      0.07977,
+      0.07923,
+      0.11141
+     ],
+     "memory": [
+      10813440,
+      10715136,
+      10469376,
+      10649600,
+      10469376,
+      10747904,
+      10649600,
+      10715136,
+      10387456
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "dust",
+     "seconds": [
+      0.09999,
+      0.09692,
+      0.10978,
+      0.094,
+      0.09519,
+      0.09451,
+      0.0936,
+      0.09423,
+      0.11176
+     ],
+     "memory": [
+      29261824,
+      29769728,
+      29720576,
+      29442048,
+      29556736,
+      29425664,
+      29769728,
+      29605888,
+      29556736
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "dua",
+     "seconds": [
+      0.05278,
+      0.05185,
+      0.05844,
+      0.06529,
+      0.05165,
+      0.05111,
+      0.05234,
+      0.05366,
+      0.07523
+     ],
+     "memory": [
+      9125888,
+      9142272,
+      9142272,
+      9732096,
+      9060352,
+      9158656,
+      8994816,
+      9322496,
+      9469952
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "gdu",
+     "seconds": [
+      0.06797,
+      0.07175,
+      0.07744,
+      0.06479,
+      0.07333,
+      0.06496,
+      0.0722,
+      0.06466,
+      0.12098
+     ],
+     "memory": [
+      26673152,
+      26148864,
+      26951680,
+      25608192,
+      25919488,
+      25690112,
+      26230784,
+      25444352,
+      26034176
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "warm",
+     "task": "pdu",
+     "seconds": [
+      0.30543,
+      0.42392,
+      0.37767,
+      0.34907,
+      0.36554,
+      0.37397,
+      0.30635,
+      0.33481,
+      0.56701
+     ],
+     "memory": [
+      6606848,
+      6807552,
+      6586368,
+      6606848,
+      6676480,
+      6598656,
+      6606848,
+      6680576,
+      6725632
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      0.07212,
+      0.11774,
+      0.05901,
+      0.06326,
+      0.06221
+     ],
+     "memory": [
+      19120128,
+      20234240,
+      20054016,
+      19677184,
+      19169280
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-du",
+     "seconds": [
+      0.04881,
+      0.05144,
+      0.04966,
+      0.04962,
+      0.04917
+     ],
+     "memory": [
+      10600448,
+      10338304,
+      10862592,
+      10715136,
+      10764288
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "diskghost-du-before",
+     "seconds": [
+      0.08385,
+      0.09988,
+      0.08039,
+      0.09974,
+      0.16961
+     ],
+     "memory": [
+      10305536,
+      10256384,
+      10321920,
+      10518528,
+      10633216
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "dust",
+     "seconds": [
+      0.09596,
+      0.09922,
+      0.11229,
+      0.09548,
+      0.12127
+     ],
+     "memory": [
+      29540352,
+      29687808,
+      29966336,
+      29671424,
+      29425664
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "dua",
+     "seconds": [
+      0.05759,
+      0.07987,
+      0.08094,
+      0.05249,
+      0.05322
+     ],
+     "memory": [
+      9076736,
+      9469952,
+      9289728,
+      9306112,
+      9093120
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "gdu",
+     "seconds": [
+      0.07747,
+      0.06912,
+      0.06709,
+      0.09065,
+      0.10495
+     ],
+     "memory": [
+      26607616,
+      26312704,
+      25722880,
+      26476544,
+      27901952
+     ]
+    },
+    {
+     "set": "large_folders",
+     "mode": "cold",
+     "task": "pdu",
+     "seconds": [
+      0.49745,
+      0.48161,
+      0.47574,
+      0.56641,
+      0.42456
+     ],
+     "memory": [
+      6602752,
+      6602752,
+      6594560,
+      6631424,
+      6606848
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.34972,
+      0.32977,
+      0.34136,
+      0.33428,
+      0.35761,
+      0.37523,
+      0.3587,
+      0.35923,
+      0.38551
+     ],
+     "memory": [
+      28622848,
+      28459008,
+      28852224,
+      28311552,
+      27983872,
+      27656192,
+      28327936,
+      27869184,
+      29130752
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "diskghost-before",
+     "seconds": [
+      0.48885,
+      0.35079,
+      0.38759,
+      0.36023,
+      0.47486,
+      0.37429,
+      0.37811,
+      0.46882,
+      0.44406
+     ],
+     "memory": [
+      34537472,
+      33505280,
+      33652736,
+      33210368,
+      34783232,
+      34930688,
+      33636352,
+      35094528,
+      33521664
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "warm",
+     "task": "czkawka",
+     "seconds": [
+      0.61192,
+      0.55012,
+      0.5147,
+      0.45598,
+      0.60506,
+      0.60955,
+      0.69066,
+      0.55142,
+      0.60739
+     ],
+     "memory": [
+      29573120,
+      29474816,
+      29294592,
+      29294592,
+      29278208,
+      29425664,
+      29261824,
+      29327360,
+      29425664
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      1.99882,
+      1.02106,
+      2.66997,
+      1.10985,
+      1.00311
+     ],
+     "memory": [
+      28901376,
+      28311552,
+      29114368,
+      28278784,
+      29065216
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "diskghost-before",
+     "seconds": [
+      1.54701,
+      1.45802,
+      1.38038,
+      1.65628,
+      1.50549
+     ],
+     "memory": [
+      34881536,
+      33341440,
+      33669120,
+      34586624,
+      34914304
+     ]
+    },
+    {
+     "set": "many_small",
+     "mode": "cold",
+     "task": "czkawka",
+     "seconds": [
+      1.83274,
+      1.71824,
+      1.65326,
+      1.90831,
+      1.66917
+     ],
+     "memory": [
+      29491200,
+      29442048,
+      29474816,
+      29196288,
+      29196288
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "diskghost",
+     "seconds": [
+      0.34791,
+      0.36994,
+      0.35065,
+      0.34806,
+      0.37981,
+      0.45625,
+      0.38325,
+      0.41945,
+      0.49583
+     ],
+     "memory": [
+      9404416,
+      9371648,
+      9404416,
+      9371648,
+      9453568,
+      9404416,
+      9371648,
+      9371648,
+      9338880
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "diskghost-before",
+     "seconds": [
+      0.36697,
+      0.37329,
+      0.36742,
+      0.3585,
+      0.34708,
+      0.41268,
+      0.43747,
+      0.36942,
+      0.48821
+     ],
+     "memory": [
+      150306816,
+      142311424,
+      144883712,
+      136527872,
+      125747200,
+      143376384,
+      137412608,
+      133791744,
+      134234112
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "warm",
+     "task": "czkawka",
+     "seconds": [
+      1.21119,
+      1.06732,
+      1.17139,
+      1.04656,
+      1.18923,
+      1.057,
+      1.05231,
+      1.39909,
+      0.89946
+     ],
+     "memory": [
+      18104320,
+      18104320,
+      18087936,
+      18087936,
+      18120704,
+      18153472,
+      18087936,
+      18104320,
+      18038784
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "diskghost",
+     "seconds": [
+      0.82289,
+      0.56949,
+      1.0463,
+      1.63589,
+      0.51637
+     ],
+     "memory": [
+      9355264,
+      9388032,
+      9355264,
+      9420800,
+      9388032
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "diskghost-before",
+     "seconds": [
+      1.73824,
+      1.01815,
+      1.69524,
+      0.90267,
+      0.80409
+     ],
+     "memory": [
+      126697472,
+      115310592,
+      125829120,
+      122339328,
+      118013952
+     ]
+    },
+    {
+     "set": "few_large",
+     "mode": "cold",
+     "task": "czkawka",
+     "seconds": [
+      1.65824,
+      1.4982,
+      1.77726,
+      1.57737,
+      1.20026
+     ],
+     "memory": [
+      18169856,
+      18104320,
+      18104320,
+      18006016,
+      18038784
+     ]
+    }
+   ],
+   "notes": [
+    {
+     "set": "many_folders",
+     "task": "diskghost-before",
+     "failed": "it ended with code 2: error: unexpected argument '--no-mft' found"
+    },
+    {
+     "set": "large_folders",
+     "task": "diskghost-before",
+     "failed": "it ended with code 2: error: unexpected argument '--no-mft' found"
+    }
+   ]
+  }
+ }
+}
