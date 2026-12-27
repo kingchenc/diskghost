@@ -9,9 +9,11 @@ go on.
 """
 
 import argparse
+import collections
 import ctypes
 import datetime
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -607,15 +609,35 @@ def known_words(program, task, env, out):
     return [w for w in task["if_known"] if w.encode() in help_.stdout]
 
 
-def in_turn(them, nth):
-    """Their order in this round. What ran just before a program can change what it needs, by
-    a tenth and more: were it the same one each time, that would look like the program's own.
-    So each stands behind each other one, equally often in as many rounds as there are
-    programs, or in twice as many where their number is odd."""
-    n = len(them)
-    # 0, 1, -1, 2, -2 ...: no two steps are alike.
-    order = [them[(nth + (k + 1) // 2 * (1 if k % 2 else -1)) % n] for k in range(n)]
-    return order[::-1] if n % 2 and nth % 2 else order
+def in_turn(n, rounds):
+    """The order of `n` programs in each round, as their places. What ran just before a
+    program can change what it needs, by a tenth and more: were it the same one each time,
+    that would look like the program's own. So each stands behind each other one about
+    equally often, the first of a round behind the last of the round before."""
+    if n <= 6:
+        choice = [list(p) for p in itertools.permutations(range(n))]
+    else:
+        # All would be too many. Among these, 0, 1, -1, 2, -2 ... from each start, forwards
+        # and backwards, is nearly always one that is as fair.
+        steps = [(k + 1) // 2 * (1 if k % 2 else -1) for k in range(n)]
+        choice = [[(start + s) % n for s in steps] for start in range(n)]
+        choice += [order[::-1] for order in choice]
+    behind, last, out = collections.Counter(), [], []
+
+    def pairs(order):
+        return list(zip(last + order, order if last else order[1:]))
+
+    for _ in range(rounds):
+
+        def unfair(order):
+            so_far = [behind[pair] for pair in pairs(order)]
+            return last == order[:1], max(so_far, default=0), sum(so_far)
+
+        order = min(choice, key=unfair)
+        behind.update(pairs(order))
+        last = order[-1:]
+        out.append(order)
+    return out
 
 
 def measure(defined, plan, base, small, load=load):
@@ -715,8 +737,8 @@ def measure(defined, plan, base, small, load=load):
                 rounds.append(("cold", TIMES["cold"]))
             for mode, times in rounds:
                 seen = {key: {"seconds": [], "memory": []} for key, *_ in running}
-                for i in range(times):
-                    for key, task, program in in_turn(running, i):
+                for order in in_turn(len(running), times):
+                    for key, task, program in [running[at] for at in order]:
                         if key not in seen or (clock.over() and seen[key]["seconds"]):
                             continue
                         if mode == "cold" and place.cold is None:

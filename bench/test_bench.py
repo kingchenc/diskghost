@@ -641,15 +641,19 @@ class Said(unittest.TestCase):
         result, _ = two_rounds(self, says, [task], ("diskghost", "diskghost-before"))
         self.assertEqual({r["task"] for r in result["runs"]}, {"diskghost", "diskghost-before"}, result["notes"])
 
-    def test_each_runs_behind_each_other_one_equally_often(self):
-        for n in range(14):
-            behind, rounds = collections.Counter(), n * (1 + n % 2)
-            for nth in range(rounds):
-                order = measure.in_turn(range(n), nth)
-                self.assertEqual(sorted(order), list(range(n)))
-                behind.update(zip(order, order[1:]))
-            self.assertEqual(len(behind), n * (n - 1) if n else 0)
-            self.assertLessEqual(len(set(behind.values())), 1, behind)
+    def test_each_runs_behind_each_other_one_about_equally_often(self):
+        for n in range(2, 24):
+            for rounds in {*measure.TIMES.values(), 2, 21}:
+                orders = measure.in_turn(n, rounds)
+                self.assertEqual([sorted(o) for o in orders], [list(range(n))] * rounds)
+                # From one round into the next too.
+                ran = [at for order in orders for at in order]
+                behind = collections.Counter(zip(ran, ran[1:]))
+                self.assertFalse([p for p in behind if p[0] == p[1]], (n, rounds))
+                # The least there can be; one more where not every order is looked at.
+                least = -(-rounds // (n - 1)) + (n > 6)
+                self.assertLessEqual(max(behind.values()), least, (n, rounds))
+        self.assertEqual((measure.in_turn(0, 2), measure.in_turn(1, 2)), ([[], []], [[0], [0]]))
 
     def test_the_rounds_are_measured_in_that_order(self):
         says = """
@@ -663,7 +667,7 @@ class Said(unittest.TestCase):
         tasks = [{"id": k, "program": k, "args": ["{folder}"], "reads": "first_number"} for k in keys]
         _, ran = two_rounds(self, says, tasks, keys)
         # The first time is not measured.
-        want = keys + measure.in_turn(keys, 0) + measure.in_turn(keys, 1)
+        want = keys + [keys[at] for order in measure.in_turn(4, 2) for at in order]
         self.assertEqual(ran[: len(want)], want)
         self.assertNotEqual(want[4:8], want[8:12])
 
