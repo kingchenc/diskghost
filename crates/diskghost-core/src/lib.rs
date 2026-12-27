@@ -992,28 +992,22 @@ impl Listed {
     }
 
     /// The figures of what is not there any more, after the trash answered with an
-    /// error for `path`: a part may have gone before. In doubt it is still there.
-    fn no_longer_there(&self, path: &Path) -> Figures {
+    /// error for `path`: a part may have gone before. `at` is where that is, by
+    /// [`place_of`] from before the trash was asked. In doubt it is still there.
+    fn no_longer_there(&self, path: &Path, at: &Path) -> Figures {
         let gone = |p: &Path| {
             let looked = std::fs::symlink_metadata(p);
             looked.is_err_and(|e| careful::Why::from(e) == careful::Why::Gone)
         };
-        // As the system names it, each name below is taken as it is: Windows else
-        // looks for `a` where `a.` is asked for.
-        let Ok(top) = path.canonicalize() else {
+        if gone(at) {
             // A drive that was pulled out took nothing to the trash.
-            let above = match path.parent() {
-                Some(p) if p.as_os_str().is_empty() => Path::new("."),
-                Some(p) => p,
-                None => return (0, 0, 0),
-            };
-            return match gone(path) && above.is_dir() {
+            return match at.parent().is_some_and(Path::is_dir) {
                 true => self.all(),
                 false => (0, 0, 0),
             };
-        };
+        }
         let gone = |p: &Path| match p.strip_prefix(path) {
-            Ok(below) if !below.as_os_str().is_empty() => gone(&top.join(below)),
+            Ok(below) if !below.as_os_str().is_empty() => gone(&at.join(below)),
             _ => false,
         };
         let of = self.files.par_iter().filter(|(f, _)| gone(f));
@@ -1022,6 +1016,22 @@ impl Listed {
             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1.saturating_add(b.1)));
         let dirs = self.dirs.par_iter().filter(|d| gone(d)).count();
         (files, dirs as u64, bytes)
+    }
+}
+
+/// Where `path` is, whatever the current directory is later: Windows takes the program
+/// out of a folder that it is to move to the trash. A link is not followed. As the
+/// system names it, each name below is taken as it is: Windows else looks for `a`
+/// where `a.` is asked for.
+fn place_of(path: &Path) -> Option<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(above), Some(name)) => {
+            let here = above.as_os_str().is_empty();
+            let above = if here { Path::new(".") } else { above };
+            Some(above.canonicalize().ok()?.join(name))
+        }
+        // `.`, `..` and the like: a folder.
+        _ => path.canonicalize().ok(),
     }
 }
 
@@ -1119,11 +1129,12 @@ pub fn remove_path(
 
     let went = match mode {
         RemoveMode::Trash => {
+            let at = place_of(path);
             let went = match the_trash().delete(path) {
                 Ok(()) => listed.all(),
                 Err(e) => {
                     errors.push(format!("{}: {}", path.display(), not_trashed(&e, path)));
-                    listed.no_longer_there(path)
+                    at.map_or((0, 0, 0), |at| listed.no_longer_there(path, &at))
                 }
             };
             progress.files.fetch_add(went.0, Ordering::Relaxed);
@@ -2143,17 +2154,36 @@ mod tests {
                 several: vec![several(2), several(3)],
             }
         };
+        let at = place_of(&t).unwrap();
+        let gone = || listed().no_longer_there(&t, &at);
         assert_eq!(listed().all(), (4, 3, 520));
-        assert_eq!(listed().no_longer_there(&t), (0, 0, 0));
+        assert_eq!(gone(), (0, 0, 0));
         std::fs::remove_dir_all(t.join("a")).unwrap();
-        assert_eq!(listed().no_longer_there(&t), (2, 1, 20));
+        assert_eq!(gone(), (2, 1, 20));
         std::fs::remove_file(t.join("b/3.bin")).unwrap();
-        assert_eq!(listed().no_longer_there(&t), (3, 1, 520));
+        assert_eq!(gone(), (3, 1, 520));
         std::fs::remove_dir_all(&t).unwrap();
-        assert_eq!(listed().no_longer_there(&t), (4, 3, 520));
+        assert_eq!(gone(), (4, 3, 520));
         // With the drive it was on nothing went to the trash.
         std::fs::remove_dir_all(&d).unwrap();
-        assert_eq!(listed().no_longer_there(&t), (0, 0, 0));
+        assert_eq!(gone(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_place_is_whole_and_a_link_is_not_followed() {
+        let d = tmpdir("rmplace");
+        std::fs::create_dir_all(d.join("real/sub")).unwrap();
+        let real = d.join("real").canonicalize().unwrap();
+        assert_eq!(place_of(&d.join("real")), Some(real.clone()));
+        assert_eq!(place_of(&d.join("real/sub/..")), Some(real.clone()));
+        let here = Path::new(".").canonicalize().unwrap();
+        assert_eq!(place_of(Path::new(".")), Some(here.clone()));
+        assert_eq!(place_of(Path::new("name")), Some(here.join("name")));
+        lead(&d.join("link"), &d.join("real"));
+        let link = real.with_file_name("link");
+        assert_eq!(place_of(&d.join("link")), Some(link));
+        assert_eq!(place_of(&d.join("nowhere/name")), None);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// Windows itself makes no such names, but other programs do.
@@ -2168,9 +2198,10 @@ mod tests {
             dirs: vec![d.clone()],
             several: Vec::new(),
         };
-        assert_eq!(listed.no_longer_there(&d), (0, 0, 0));
-        std::fs::remove_file(d.canonicalize().unwrap().join("a.")).unwrap();
-        assert_eq!(listed.no_longer_there(&d), (1, 0, 1));
+        let at = place_of(&d).unwrap();
+        assert_eq!(listed.no_longer_there(&d, &at), (0, 0, 0));
+        std::fs::remove_file(at.join("a.")).unwrap();
+        assert_eq!(listed.no_longer_there(&d, &at), (1, 0, 1));
         std::fs::remove_dir_all(&d).ok();
     }
 

@@ -827,6 +827,64 @@ fn rm_counts_what_went() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// The trash refuses the folder that a terminal stands in, and Windows takes the
+/// program out of it all the same: `.` is another folder then.
+#[test]
+fn rm_of_the_folder_one_stands_in_says_that_all_is_still_there() {
+    let d = scratch("rmhere");
+    let name = format!("diskghost-{}-here", std::process::id());
+    let folder = d.join(&name);
+    for f in ["1.bin", "sub/2.bin", "sub/deep/3.bin"] {
+        std::fs::create_dir_all(folder.join(f).parent().unwrap()).unwrap();
+        std::fs::write(folder.join(f), [1u8; 5000]).unwrap();
+    }
+    // As a terminal holds it: nobody else may move it away.
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut open = std::fs::OpenOptions::new();
+        let open = open.read(true).share_mode(3);
+        let open = open.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        open.open(&folder).unwrap()
+    };
+    // Elsewhere that is no reason, but a folder above that nothing may be taken out of.
+    #[cfg(unix)]
+    let rights = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    {
+        rights(0o555);
+        // Nothing is kept from root.
+        if std::fs::write(d.join("new"), b"").is_ok() {
+            return;
+        }
+    }
+    let up = std::path::Path::new("..").join(&name);
+    for path in [std::path::Path::new("."), &up, &folder] {
+        let out = diskghost()
+            .current_dir(&folder)
+            .arg("rm")
+            .arg(path)
+            .args(["--trash", "--apply", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert!(!out.status.success(), "{v}");
+        let went = (&v["files"], &v["dirs"], &v["bytes"]);
+        assert_eq!(went, (&0.into(), &0.into(), &0.into()), "{path:?}: {v}");
+        assert_eq!(v["errors"].as_array().unwrap().len(), 1, "{v}");
+        assert!(folder.join("1.bin").exists() && folder.join("sub/deep/3.bin").exists());
+    }
+    #[cfg(unix)]
+    rights(0o755);
+    #[cfg(windows)]
+    drop(_held);
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn a_file_with_two_names_counts_once_and_both_are_listed() {
     let d = scratch("names");
