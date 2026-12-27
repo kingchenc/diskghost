@@ -1034,6 +1034,37 @@ fn place_of(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Delete a file or a link, never what a link leads to.
+fn delete_entry(path: &Path) -> std::io::Result<()> {
+    let Err(as_file) = std::fs::remove_file(path) else {
+        return Ok(());
+    };
+    // A junction, or a link to a folder on Windows, goes only as a folder.
+    let Err(as_folder) = std::fs::remove_dir(path) else {
+        return Ok(());
+    };
+    // Each has its reason from the way it can go: a file in use is no folder.
+    Err(if is_folder_entry(path) {
+        as_folder
+    } else {
+        as_file
+    })
+}
+
+/// Whether what is at `path` itself goes as a folder does.
+fn is_folder_entry(path: &Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        std::os::windows::fs::MetadataExt::file_attributes(&m) & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+    #[cfg(not(windows))]
+    m.is_dir()
+}
+
 /// Remove a file or an entire directory tree — permanently, or to the OS trash.
 ///
 /// Symlinks and junctions are never followed, so the operation can never escape
@@ -1140,9 +1171,8 @@ pub fn remove_path(
             went
         }
         RemoveMode::Delete => {
-            // Unlink files in parallel. `remove_file` handles files and file/dir
-            // symlinks on Unix; the `remove_dir` fallback covers Windows dir
-            // junctions, which the walk reports as entries, not directories.
+            // Unlink files in parallel, and links: the walk reports those as entries,
+            // not directories, junctions too.
             let (files, bytes) = (AtomicU64::new(0), AtomicU64::new(0));
             let file_errors: Vec<String> = listed
                 .files
@@ -1151,7 +1181,7 @@ pub fn remove_path(
                     if progress.cancelled() {
                         return None;
                     }
-                    match std::fs::remove_file(f).or_else(|_| std::fs::remove_dir(f)) {
+                    match delete_entry(f) {
                         Ok(()) => {
                             progress.files.fetch_add(1, Ordering::Relaxed);
                             files.fetch_add(1, Ordering::Relaxed);
@@ -2124,6 +2154,65 @@ mod tests {
         assert_eq!(progress.files(), 0);
         drop(kept);
         assert!(std::fs::read(&file).unwrap() == [1; 3000]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Not that of the second try, as a folder: "not a directory".
+    #[test]
+    fn a_file_that_stays_has_its_own_reason() {
+        let d = tmpdir("rmreason");
+        let file = d.join("t").join("shut").join("1.bin");
+        write(&file, &[1; 1000]);
+        let Some(kept) = Kept::new(&file) else { return };
+        // ERROR_SHARING_VIOLATION, EACCES
+        let reason = format!("(os error {})", if cfg!(windows) { 32 } else { 13 });
+        for path in [&file, &d.join("t")] {
+            let r = remove_path(path, RemoveMode::Delete, false, &Progress::default());
+            let of_file = format!("{}: ", file.display());
+            let said = r.errors.iter().find(|e| e.starts_with(&of_file)).unwrap();
+            assert!(said.ends_with(&reason), "{said}");
+            assert!(file.exists());
+        }
+        drop(kept);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A junction goes as a folder does, so that way has the reason: as a file it is
+    /// refused each time.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_that_stays_has_the_reason_of_a_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT: the junction itself.
+        const ITSELF: u32 = 0x0200_0000 | 0x0020_0000;
+        let d = tmpdir("rmjunction");
+        write(&d.join("real/1.bin"), &[1; 1000]);
+        std::fs::create_dir(d.join("t")).unwrap();
+        let link = d.join("t").join("link");
+        lead(&link, &d.join("real"));
+        let as_file = std::fs::remove_file(&link).unwrap_err();
+        assert_eq!(as_file.raw_os_error(), Some(5));
+        let mut open = std::fs::OpenOptions::new();
+        let open = open.read(true).share_mode(1).custom_flags(ITSELF);
+        let held = open.open(&link).unwrap();
+        let go = || {
+            remove_path(
+                &d.join("t"),
+                RemoveMode::Delete,
+                false,
+                &Progress::default(),
+            )
+        };
+        let r = go();
+        let of_link = format!("{}: ", link.display());
+        let said = r.errors.iter().find(|e| e.starts_with(&of_link)).unwrap();
+        assert!(said.ends_with("(os error 32)"), "{said}");
+        assert_eq!(figures(&r), (0, 0, 0));
+
+        drop(held);
+        let r = go();
+        assert_eq!((figures(&r), r.errors.len()), ((1, 1, 0), 0), "{r:?}");
+        assert!(!d.join("t").exists() && d.join("real/1.bin").exists());
         std::fs::remove_dir_all(&d).ok();
     }
 
